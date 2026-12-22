@@ -1,6 +1,7 @@
 import { SCHEMA_VERSION, canonicalJson } from '../../shared/conversation/schemas/index.js';
 import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
+import { createWritingTask } from './writing-task.js';
 
 export const writingKinds = new Map([
     ['original', '原创'],
@@ -63,6 +64,16 @@ function readWork(conversation, id) {
     };
 }
 
+// 演绎时按资源 ID 选人，顺序与作品内的角色编组一致。
+function readCharacters({ conversation, resources = [] }) {
+    const { characterId, groupId } = conversation.settings;
+    const ids = resources.find(item => item.kind === 'group' && item.id === groupId)?.data?.members || [characterId];
+    return ids.flatMap(id => {
+        const item = resources.find(value => value.kind === 'character' && value.id === id && !value.missing);
+        return item ? [{ id, name: item.name }] : [];
+    });
+}
+
 function creationBody(draft) {
     const { kind, brief, sources, scenes, activeSceneId } = draft.writing;
     return {
@@ -108,7 +119,21 @@ export function createWritingActions({ apiFetch }) {
 
     async function open(id) {
         const snapshot = await request(path(id));
-        return readWork(snapshot?.conversation, id);
+        return { ...readWork(snapshot?.conversation, id), characters: readCharacters(snapshot) };
+    }
+
+    // 新建接口不返回素材资源，首次选人时再读取。
+    async function characters(id) {
+        return (await open(id)).characters;
+    }
+
+    // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
+    function createTask({ id, baseline }, spec) {
+        return createWritingTask({
+            request,
+            readSnapshot: workId => request(path(workId)),
+            isCurrent: conversation => workBaseline(conversation) === baseline,
+        }, id, spec);
     }
 
     async function preview(draft) {
@@ -147,7 +172,7 @@ export function createWritingActions({ apiFetch }) {
         }
     }
 
-    return { works, connections, open, preview, create, save };
+    return { works, connections, open, characters, preview, create, save, createTask };
 }
 
 export function writingProblem(error) {

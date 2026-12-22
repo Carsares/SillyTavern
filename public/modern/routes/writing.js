@@ -2,6 +2,7 @@ import { newScene, newWork, writingProblem } from '../actions/writing.js';
 import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList } from '../components/writing.js';
 import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
+import { createDirector } from './writing-director.js';
 import { createSourcePicker } from './writing-sources.js';
 
 const progress = {
@@ -51,6 +52,8 @@ function createWorkspace(ctx, ownerDocument) {
         draft: null, works: [], connections: [], busy: '', dirty: false,
         error: '', preview: null, conflict: false, remote: null,
     };
+    const director = createDirector({ find, api, view, adopt: adoptText, pendingChanged: guardUnload });
+    let unloadGuarded = false;
     let activeScene;
     let edits = 0;
     let listRequest;
@@ -93,11 +96,18 @@ function createWorkspace(ctx, ownerDocument) {
         event.returnValue = true;
     }
 
-    function setDirty(value) {
-        if (view.dirty === value) return;
-        view.dirty = value;
-        if (value) window.addEventListener('beforeunload', beforeUnload);
+    // 未保存的修改和未处理的生成结果共用一个离开提示。
+    function guardUnload() {
+        const needed = view.dirty || director.pending;
+        if (unloadGuarded === needed) return;
+        unloadGuarded = needed;
+        if (needed) window.addEventListener('beforeunload', beforeUnload);
         else window.removeEventListener('beforeunload', beforeUnload);
+    }
+
+    function setDirty(value) {
+        view.dirty = value;
+        guardUnload();
     }
 
     function updateFeedback() {
@@ -123,6 +133,41 @@ function createWorkspace(ctx, ownerDocument) {
             button('new').disabled = Boolean(busy);
         }
         if (draft) button('back').disabled = Boolean(busy);
+        director.refresh();
+    }
+
+    // 演绎以已保存的场景为准。等待模型时服务器不接受保存，整轮结束前也不切换场景。
+    function directorBlocks(action, blocked = director.generating) {
+        if (!blocked) return false;
+        ctx.showToast('导演还在推进这个场景', `请等待完成，或在「导演」中停止后再${action}。`);
+        return true;
+    }
+
+    function adoptText(value) {
+        const text = field('text');
+        activeScene.text = value;
+        text.value = value;
+        showLength();
+        changed();
+        text.focus({ preventScroll: true });
+        text.setSelectionRange(value.length, value.length);
+        text.scrollTop = text.scrollHeight;
+    }
+
+    function showLength() {
+        find('[data-writing-length]').textContent = `${formatNumber(activeScene.text.length)} 字符`;
+    }
+
+    function showTab(name) {
+        for (const id of ['sources', 'director']) {
+            const tab = find(`[data-writing-tab="${id}"]`);
+            const selected = id === name;
+            tab.setAttribute('aria-selected', String(selected));
+            tab.classList.toggle('active', selected);
+            tab.tabIndex = selected ? 0 : -1;
+            find(`#writing-panel-${id}`).hidden = !selected;
+        }
+        if (name === 'director') director.open();
     }
 
     function changed() {
@@ -132,6 +177,7 @@ function createWorkspace(ctx, ownerDocument) {
         view.preview = null;
         if (!view.conflict) view.error = '';
         if (refresh) updateFeedback();
+        else director.refresh();
     }
 
     function showWorks() {
@@ -163,6 +209,7 @@ function createWorkspace(ctx, ownerDocument) {
     function showList() {
         setDirty(false);
         activeScene = null;
+        director.setWork(null);
         picker.update(null);
         Object.assign(view, { draft: null, error: '', conflict: false, remote: null, preview: null });
         page.innerHTML = renderWritingList(ctx);
@@ -183,6 +230,7 @@ function createWorkspace(ctx, ownerDocument) {
     function showConnections() {
         field('connection').innerHTML = renderConnections(view, ctx);
         showConnectionNote();
+        director.showConnections();
     }
 
     async function loadConnections() {
@@ -216,7 +264,7 @@ function createWorkspace(ctx, ownerDocument) {
         const position = scenePositions.get(activeScene);
         if (position) text.setSelectionRange(position.start, position.end);
         text.scrollTop = position?.top || 0;
-        find('[data-writing-length]').textContent = `${formatNumber(activeScene.text.length)} 字符`;
+        showLength();
     }
 
     function showWork(work, notices = []) {
@@ -229,6 +277,7 @@ function createWorkspace(ctx, ownerDocument) {
         page.innerHTML = work.id ? renderEditor(work, notices) : renderNewWork(work, ctx);
         field('brief').value = work.writing.brief;
         showScene();
+        director.setWork(work);
         picker.update(work);
         if (reuseConnections) showConnections();
         else void loadConnections();
@@ -263,7 +312,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     async function submit(action) {
-        if (view.busy || view.conflict) return;
+        if (view.busy || view.conflict || directorBlocks('保存')) return;
         const { draft } = view;
         if (!draft.title.trim() || draft.title.length > 256) {
             const hint = find('#writing-title-error');
@@ -297,7 +346,7 @@ function createWorkspace(ctx, ownerDocument) {
     function chooseScene(selectedButton = null) {
         const { writing } = view.draft;
         const id = selectedButton?.dataset.writingScene;
-        if (id === writing.activeSceneId) return;
+        if (id === writing.activeSceneId || directorBlocks('切换场景', director.active)) return;
         const text = field('text');
         scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
         if (!id) {
@@ -332,12 +381,16 @@ function createWorkspace(ctx, ownerDocument) {
     async function handleClick(event) {
         const target = event.target.closest('button');
         if (!target || !root.contains(target)) return false;
-        const { writingAction: action, writingOpen, writingScene, writingMore, writingRemove } = target.dataset;
+        const { writingAction: action, writingOpen, writingScene, writingMore, writingRemove, writingTab, directorAction } = target.dataset;
         if (target.hasAttribute('data-writing-source-link')) {
             state.query = '';
             return false; // 交给 Modern 现有的资源跳转处理器。
         }
-        if (writingOpen) {
+        if (directorAction) {
+            await director.handleAction(directorAction);
+        } else if (writingTab) {
+            showTab(writingTab);
+        } else if (writingOpen) {
             await run('open', async () => showWork(await api.open(writingOpen)));
         } else if (writingScene) {
             chooseScene(target);
@@ -354,7 +407,9 @@ function createWorkspace(ctx, ownerDocument) {
         } else if (action === 'refresh') {
             await loadWorks();
         } else if (action === 'back') {
-            if (view.dirty && !window.confirm('作品还有未保存的内容，确定放弃这些修改并返回列表吗？')) return;
+            if (directorBlocks('离开')) return;
+            const losing = [view.dirty && '未保存的内容', director.pending && '未采纳的生成结果'].filter(Boolean).join('和');
+            if (losing && !window.confirm(`作品还有${losing}，确定放弃并返回列表吗？`)) return;
             showList();
             root.scrollIntoView?.({ block: 'start' });
         } else if (action === 'compare') {
@@ -363,6 +418,7 @@ function createWorkspace(ctx, ownerDocument) {
                 view.error = '请对照服务器版本，选择要保留的内容。';
             });
         } else if (action === 'use-remote') {
+            if (director.generating) return;
             if (window.confirm('载入服务器版本将替换本页所有未保存的修改，确定继续吗？')) showWork(view.remote);
         } else if (action === 'keep-local') {
             keepLocal();
@@ -394,7 +450,7 @@ function createWorkspace(ctx, ownerDocument) {
             if (draft.id) find('[data-writing-scene][aria-current="true"] strong').textContent = value || '未命名场景';
         } else if (name === 'text') {
             activeScene.text = value;
-            if (draft.id) find('[data-writing-length]').textContent = `${formatNumber(value.length)} 字符`;
+            if (draft.id) showLength();
         } else {
             return false;
         }
@@ -402,13 +458,15 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleChange({ target }) {
-        const { writingField, writingSource } = target.dataset;
+        const { writingField, writingSource, directorField, directorCast } = target.dataset;
         if (!view.draft) return false;
+        if (directorField || directorCast !== undefined) return director.handleChange(target);
         if (writingSource) return picker.select(writingSource, target.value, target.checked);
         if (writingField === 'connection') {
             view.draft.useWorkspaceConnection = target.value === 'workspace';
             view.draft.connectionId = target.value.startsWith('agent:') ? target.value.slice(6) : '';
             showConnectionNote();
+            director.showConnections();
         } else if (writingField === 'kind') {
             view.draft.writing.kind = target.value;
         } else {
@@ -418,10 +476,23 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleKeydown(event) {
+        const tab = event.target.dataset?.writingTab;
+        if (tab && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+            event.preventDefault();
+            const next = tab === 'director' ? 'sources' : 'director';
+            showTab(next);
+            find(`[data-writing-tab="${next}"]`).focus();
+            return;
+        }
         if (!view.draft?.id || event.isComposing || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return false;
         event.preventDefault();
         if (!button('save').disabled) void submit('save');
     }
 
-    return { mount, handleClick, handleInput, handleChange, handleKeydown, dispose: () => setDirty(false) };
+    function dispose() {
+        director.dispose();
+        setDirty(false);
+    }
+
+    return { mount, handleClick, handleInput, handleChange, handleKeydown, dispose };
 }

@@ -248,8 +248,8 @@ test('preserves the draft after a conflict and requires an explicit save against
     expect(writing.store.getConversation(work.id).conversation.settings.writing.scenes[0].text).toBe('本地未寄出的信。');
 });
 
-async function expectNarrowLayout(page) {
-    for (const selector of ['html', '#content']) {
+async function expectNarrowLayout(page, ...panels) {
+    for (const selector of ['html', '#content', ...panels]) {
         const overflow = await page.locator(selector).evaluate(element => element.scrollWidth - element.clientWidth);
         expect(overflow, `${selector} should fit the viewport`).toBeLessThanOrEqual(1);
     }
@@ -279,4 +279,269 @@ test('keeps the new-work form, manuscript and library usable on a narrow screen'
     await expectNarrowLayout(page);
     await item.click();
     await expect(field(page, '场景正文')).toHaveValue('她提着灯，沿岸走去。');
+});
+
+const opening = '风停了，灯塔刚刚亮起。';
+const brief = '全篇不出现日期。';
+const direction = '从远处的船笛声写起。';
+const stopAt = '听到第三声船笛就停笔。';
+const actor = page => page.getByRole('combobox', { name: '由谁推进' });
+const preview = page => page.getByRole('group', { name: '预览正文' });
+
+async function openDirector(page, writing, { cast = false, connected = true } = {}) {
+    const agent = connected && writing.addAgentConnection();
+    await startWork(page, '海雾来信');
+    if (agent) await connection(page).selectOption(`agent:${agent.id}`);
+    await field(page, '创作简述').fill(brief);
+    await page.getByText('开篇场景（可选）', { exact: true }).click();
+    await field(page, '场景标题').fill('雾港夜航');
+    await field(page, '场景正文').fill(opening);
+    if (cast) {
+        await page.getByRole('checkbox', { name: /Alice Fixture/ }).check();
+        await page.getByRole('checkbox', { name: /Bruno Fixture/ }).check();
+        await page.getByRole('checkbox', { name: '港口志' }).check();
+    }
+    const work = await createWork(page, writing);
+    await page.getByRole('tab', { name: '导演' }).click();
+    await expect(page.locator('textarea[aria-label="导演指令"]')).toBeVisible();
+    return work;
+}
+
+function expectSavedWorkUnchanged(writing, work) {
+    const snapshot = writing.store.getConversation(work.id);
+    expect(snapshot.messages).toEqual([]);
+    expect(snapshot.conversation.settings.writing).toEqual(work.settings.writing);
+    expect(writing.requests.commands).toEqual([]);
+}
+
+test('directs a selected actor immediately after creation and discards the preview without editing the scene', async ({ page, writing }) => {
+    const work = await openDirector(page, writing, { cast: true });
+    const [, bruno] = writing.store.getResource(work.settings.groupId).data.members;
+    const reply = '第一声船笛掠过水面。';
+    writing.model.reply(reply);
+    await actor(page).selectOption(bruno);
+    await field(page, '导演指令').fill(direction);
+    await field(page, '停笔要求').fill(stopAt);
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText(reply);
+    await expect(button(page, '采纳')).toBeEnabled();
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+
+    expect(writing.requests.turns).toHaveLength(1);
+    const [request] = writing.requests.turns;
+    expect(request).toMatchObject({
+        schemaVersion: 1, type: 'auxiliary', expectedContentRevision: work.contentRevision,
+        writingTask: { kind: 'direct', sceneId: work.settings.writing.activeSceneId, actorId: bruno },
+    });
+    for (const text of [brief, '雾港夜航', opening, direction, stopAt]) expect(request.content).toContain(text);
+    expect(request.content).not.toContain('visible description.');
+    expect(writing.model.calls).toHaveLength(1);
+    const prompt = JSON.stringify(writing.model.calls[0].messages);
+    expect(prompt).toContain('Bruno visible description.');
+    expect(prompt).not.toContain('Alice visible description.');
+    expect(prompt).toContain('港口志的灯塔');
+    expect(writing.store.getTurn(writing.requests.reads.at(-1))).toMatchObject({ status: 'completed', content: reply });
+    await button(page, '放弃').click();
+    await expect(preview(page)).toBeHidden();
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expectSavedWorkUnchanged(writing, work);
+});
+
+test('composes as narrator on a narrow screen and appends only the accepted preview to the draft', async ({ page, writing }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    const alternate = writing.addAgentConnection('短篇专用', 'fake-story');
+    const work = await openDirector(page, writing, { cast: true });
+    const story = '第二声船笛响起。\n\n码头上只剩下那封信。';
+    writing.model.reply(story);
+    await actor(page).selectOption({ label: '自由叙述（全体角色）' });
+    await page.getByRole('combobox', { name: '本次使用' }).selectOption(alternate.id);
+    await field(page, '导演指令').fill('写一个有结局的海港故事。');
+    await page.getByRole('spinbutton', { name: '目标字数' }).fill('650');
+    await field(page, '停笔要求').fill(stopAt);
+    await expectNarrowLayout(page, '#writing-panel-director');
+    await button(page, '生成短篇').click();
+    await expect(preview(page)).toContainText(story);
+    await expectNarrowLayout(page, '#writing-panel-director');
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expect(writing.requests.turns).toHaveLength(1);
+    const [request] = writing.requests.turns;
+    expect(request.type).toBe('auxiliary');
+    expect(request.writingTask).toEqual({ kind: 'compose', sceneId: work.settings.writing.activeSceneId, connectionId: alternate.id });
+    for (const text of [opening, '650', stopAt]) expect(request.content).toContain(text);
+    expect(writing.model.calls[0].model).toBe('fake-story');
+    const prompt = JSON.stringify(writing.model.calls[0].messages);
+    expect(prompt).toContain('Alice visible description.');
+    expect(prompt).toContain('Bruno visible description.');
+    await button(page, '采纳').click();
+    await expect(field(page, '场景正文')).toHaveValue(`${opening}\n\n${story}`);
+    await expect(page.locator('[data-writing-status]')).toContainText('未保存');
+    expectSavedWorkUnchanged(writing, work);
+    await saveWork(page);
+    const snapshot = writing.store.getConversation(work.id);
+    expect(snapshot.conversation.settings.connectionId).toBe(work.settings.connectionId);
+    expect(snapshot.conversation.settings.writing.scenes[0].text).toBe(`${opening}\n\n${story}`);
+    expect(snapshot.messages).toEqual([]);
+});
+
+test('rotates actors across steps and uses the intervening direction and earlier preview', async ({ page, writing }) => {
+    const work = await openDirector(page, writing, { cast: true });
+    const members = writing.store.getResource(work.settings.groupId).data.members;
+    const lines = ['她把信压在航海图下。', '他伸手移开了航海图。'];
+    const change = '让他发现信角露了出来。';
+    writing.model.reply(...lines);
+    await actor(page).selectOption({ label: '多人轮换' });
+    await page.getByRole('checkbox', { name: 'Alice Fixture' }).check();
+    await page.getByRole('checkbox', { name: 'Bruno Fixture' }).check();
+    await page.getByRole('checkbox', { name: '叙述者' }).uncheck();
+    const steps = page.getByRole('spinbutton', { name: '连续步数' });
+    await expect(steps).toHaveAttribute('min', '1');
+    await expect(steps).toHaveAttribute('max', '6');
+    await steps.fill('7');
+    await button(page, '连续演绎').click();
+    await expect(page.getByRole('alert')).toContainText(/连续步数.*1 到 6/);
+    expect(writing.requests.turns).toEqual([]);
+    await steps.fill('2');
+    await page.getByRole('checkbox', { name: '连续演绎时每步后暂停' }).check();
+    await field(page, '导演指令').fill(direction);
+    await button(page, '连续演绎').click();
+    await expect(preview(page)).toContainText(lines[0]);
+    await expect(button(page, '继续下一步')).toBeVisible();
+    expect(writing.requests.turns).toHaveLength(1);
+    await field(page, '导演指令').fill(change);
+    await button(page, '继续下一步').click();
+    await expect(preview(page).locator('article p')).toHaveText(lines);
+    expect(writing.requests.turns.map(item => item.writingTask.actorId)).toEqual(members);
+    const [first, second] = writing.requests.turns;
+    expect(first.content).toContain(direction);
+    expect(second.content).toContain(change);
+    expect(second.content).toContain(lines[0]);
+    expect(second.content).toContain(opening);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    await button(page, '采纳').click();
+    await expect(field(page, '场景正文')).toHaveValue([opening, ...lines].join('\n\n'));
+    expectSavedWorkUnchanged(writing, work);
+});
+
+test('uses the newly saved scene and keeps previous-scene context out of an actor viewpoint', async ({ page, writing }) => {
+    const work = await openDirector(page, writing, { cast: true });
+    const current = '远在内陆的车站，一只提箱被遗忘在长椅上。';
+    await button(page, '新增场景').click();
+    await field(page, '场景正文').fill(current);
+    await expect(button(page, '推进一步')).toBeDisabled();
+    await saveWork(page);
+    const { activeSceneId } = writing.store.getConversation(work.id).conversation.settings.writing;
+    expect(activeSceneId).not.toBe(work.settings.writing.activeSceneId);
+    const [alice] = writing.store.getResource(work.settings.groupId).data.members;
+    writing.model.reply('她走近提箱。', '提箱上印着港口的名字。');
+    await actor(page).selectOption(alice);
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('她走近提箱。');
+    await button(page, '放弃').click();
+    await actor(page).selectOption('');
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('提箱上印着港口的名字。');
+    const [character, narrator] = writing.requests.turns;
+    expect(character.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId, actorId: alice });
+    expect(narrator.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId });
+    expect(character.content).toContain(current);
+    expect(character.content).not.toContain(opening);
+    expect(narrator.content).toContain(current);
+    expect(narrator.content).toContain(opening);
+    expect(narrator.content).not.toContain('她走近提箱。');
+    await expect(field(page, '场景正文')).toHaveValue(current);
+});
+
+test('stops a running turn on the server and prevents concurrent generation on the same work', async ({ page, writing }) => {
+    const work = await openDirector(page, writing);
+    const first = '雾里走来两个人。';
+    writing.model.reply(first);
+    writing.model.hold();
+    await field(page, '导演指令').fill(direction);
+    await page.getByRole('spinbutton', { name: '连续步数' }).fill('3');
+    await button(page, '连续演绎').click();
+    await expect.poll(() => writing.model.calls.length).toBe(2);
+    const turnId = writing.store.getConversation(work.id).conversation.activeTurnId;
+    expect(turnId).toBeTruthy();
+    await expect(button(page, '推进一步')).toBeDisabled();
+    await expect(button(page, '生成短篇')).toBeDisabled();
+    await button(page, '停止').click();
+    await expect.poll(() => writing.store.getTurn(turnId).status).toBe('stopped');
+    expect(writing.requests.stops).toEqual([turnId]);
+    expect(writing.model.calls[1].signal.aborted).toBe(true);
+    await expect(button(page, '推进一步')).toBeEnabled();
+    await expect(preview(page).locator('article p')).toHaveText([first]);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expect(writing.requests.turns).toHaveLength(2);
+    expectSavedWorkUnchanged(writing, work);
+});
+
+test('rejects failed and empty results without offering to insert them', async ({ page, writing }) => {
+    const work = await openDirector(page, writing);
+    writing.model.reply(new Error('synthetic failure'), '  \n ');
+    await field(page, '导演指令').fill(direction);
+    for (const message of [/模型调用失败/, /模型未返回有效文本|模型返回了空内容/]) {
+        await button(page, '推进一步').click();
+        await expect(page.getByRole('alert')).toContainText(message);
+        await expect(field(page, '场景正文')).toHaveValue(opening);
+        await expect(button(page, '采纳')).toBeHidden();
+    }
+    expect(writing.requests.turns).toHaveLength(2);
+    expectSavedWorkUnchanged(writing, work);
+});
+
+test('checks the existing turn after a lost status response without generating twice', async ({ page, writing }) => {
+    const work = await openDirector(page, writing);
+    writing.model.reply('第三声船笛落入雾里。');
+    await page.route('**/turns/*', route => route.abort(), { times: 1 });
+    await button(page, '推进一步').click();
+    await expect(page.getByRole('alert')).toContainText('尚未确认');
+    await expect(button(page, '生成短篇')).toBeDisabled();
+    await button(page, '检查状态').click();
+    await expect(preview(page)).toContainText('第三声船笛落入雾里。');
+    expect(writing.requests.turns).toHaveLength(1);
+    expect(writing.model.calls).toHaveLength(1);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expectSavedWorkUnchanged(writing, work);
+});
+
+test('keeps local edits made during generation and requires saving before the next request', async ({ page, writing }) => {
+    const work = await openDirector(page, writing);
+    const manuscript = field(page, '场景正文');
+    const edited = opening + '她拆开了那封信。';
+    const release = writing.model.hold();
+    await button(page, '推进一步').click();
+    await expect.poll(() => writing.model.calls.length).toBe(1);
+    await manuscript.fill(edited);
+    release('信封依然完好。');
+    await expect(preview(page)).toContainText('信封依然完好。');
+    await expect(page.getByText(/已过时，不能采纳/)).toBeVisible();
+    await expect(manuscript).toHaveValue(edited);
+    await expect(button(page, '推进一步')).toBeDisabled();
+    await expect(button(page, '采纳')).toBeDisabled();
+    await button(page, '放弃').click();
+    await expect(page.getByText(/请先保存作品/)).toBeVisible();
+    await expect(button(page, '推进一步')).toBeDisabled();
+    await expect(page.locator('[data-writing-status]')).toContainText('未保存');
+    expectSavedWorkUnchanged(writing, work);
+    await saveWork(page);
+    writing.model.reply('纸上是熟悉的笔迹。');
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('纸上是熟悉的笔迹。');
+    expect(writing.requests.turns).toHaveLength(2);
+    expect(writing.requests.turns[1].content).toContain(edited);
+    expect(writing.requests.turns[1].content).not.toContain('信封依然完好。');
+    await expect(manuscript).toHaveValue(edited);
+});
+
+test('explains the missing model and leaves a handwritten work editable', async ({ page, writing }) => {
+    const work = await openDirector(page, writing, { connected: false });
+    await expect(page.locator('[data-director="hint"]')).toContainText('选择模型连接');
+    for (const action of ['推进一步', '连续演绎', '生成短篇']) {
+        await expect(button(page, action)).toBeDisabled();
+    }
+    await field(page, '场景正文').fill('我自己写完了这个故事。');
+    await saveWork(page);
+    expect(writing.store.getConversation(work.id).conversation.settings.writing.scenes[0].text).toBe('我自己写完了这个故事。');
+    expect(writing.requests.turns).toEqual([]);
+    expect(writing.model.calls).toEqual([]);
 });

@@ -1,6 +1,7 @@
 import { writingKinds } from '../actions/writing.js';
 import { getEffectiveConnection } from '../core/connection-labels.js';
 import { escapeHtml, formatDate, formatNumber, normalizeText } from '../core/utils.js';
+import { renderDirector } from './writing-director.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
 
 const backButton = `
@@ -179,16 +180,23 @@ export function renderEditor(work, notices) {
                 </div>
                 <textarea data-writing-field="text" aria-label="场景正文" placeholder="在这里写下这个场景…" spellcheck="false"></textarea>
             </section>
-            <aside class="panel writing-settings">
-                <details open>
-                    <summary>作品信息</summary>
-                    <div class="writing-details">${workFields(work)}</div>
-                </details>
-                <details open>
-                    <summary>素材来源</summary>
-                    <div class="writing-links" data-writing-links></div>
-                    ${notices.length ? `<p class="panel-subtitle">创建时的提示</p>${renderNotices(notices)}` : ''}
-                </details>
+            <aside class="panel writing-settings" aria-label="创作工具">
+                <div class="segmented-control writing-tabs" role="tablist" aria-label="创作工具">
+                    <button type="button" class="active" role="tab" id="writing-tab-sources" data-writing-tab="sources" aria-controls="writing-panel-sources" aria-selected="true">资料</button>
+                    <button type="button" role="tab" id="writing-tab-director" data-writing-tab="director" aria-controls="writing-panel-director" aria-selected="false" tabindex="-1">导演</button>
+                </div>
+                <div role="tabpanel" id="writing-panel-sources" aria-labelledby="writing-tab-sources">
+                    <details open>
+                        <summary>作品信息</summary>
+                        <div class="writing-details">${workFields(work)}</div>
+                    </details>
+                    <details open>
+                        <summary>素材来源</summary>
+                        <div class="writing-links" data-writing-links></div>
+                        ${notices.length ? `<p class="panel-subtitle">创建时的提示</p>${renderNotices(notices)}` : ''}
+                    </details>
+                </div>
+                <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
             </aside>
         </div>`;
 }

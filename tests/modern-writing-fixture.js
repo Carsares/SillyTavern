@@ -7,9 +7,7 @@ import { expect, test as base } from '@playwright/test';
 import express from 'express';
 import { write as writeCard } from '../src/character-card-parser.js';
 import { createRouter } from '../src/conversation/api/index.js';
-import { getCapabilities } from '../src/conversation/capabilities/core/index.js';
-import { createResourceService } from '../src/conversation/resources/index.js';
-import { createStore } from '../src/conversation/store/index.js';
+import { createConversationServices } from '../src/conversation/composition/index.js';
 import { createWorkspaceRouter } from '../src/conversation/workspace-resources.js';
 import { createModernResourceFixture, mockModernWorkspace } from './modern-test-utils.js';
 
@@ -18,15 +16,55 @@ const api = '/api/conversation/v1';
 const books = ['港口志', '航线图', 'ModernLore', '正则词条'];
 const modelUrl = 'http://127.0.0.1:9/v1';
 
-function addAgentConnection(resources) {
+function addAgentConnection(resources, name = '合成写作连接', model = 'fake-agent') {
     return resources.createResource({
         kind: 'connection',
-        name: '合成写作连接',
+        name,
         data: {
-            provider: 'openai-compatible', executor: 'pi', type: 'chat', model: 'fake-agent', baseUrl: modelUrl,
+            provider: 'openai-compatible', executor: 'pi', type: 'chat', model, baseUrl: modelUrl,
             contextWindow: 8192, maxOutputTokens: 512, workingBudget: 7000,
         },
     });
+}
+
+// Queue responses in turn order. A held reply lets the browser edit or stop a real
+// in-flight turn without relying on network latency or sleeping in the test.
+function createWritingModel(errors) {
+    const calls = [];
+    const replies = [];
+    return {
+        calls,
+        reply(...values) { replies.push(...values); },
+        hold() {
+            const gate = Promise.withResolvers();
+            replies.push(gate);
+            return gate.resolve;
+        },
+        async runTurn({ connection, requestPlan, beforeRequest, onEvent, signal }) {
+            const { messages } = requestPlan;
+            await beforeRequest({ messages });
+            calls.push({ model: connection.model, messages, signal });
+            if (!replies.length) {
+                errors.push('Unexpected model call');
+                throw new Error('Unexpected model call');
+            }
+            const reply = replies.shift();
+            if (reply instanceof Error) throw reply;
+            let content = reply;
+            if (typeof reply !== 'string') {
+                signal.throwIfAborted();
+                signal.addEventListener('abort', reply.resolve, { once: true });
+                try {
+                    content = await reply.promise;
+                } finally {
+                    signal.removeEventListener('abort', reply.resolve);
+                }
+            }
+            signal.throwIfAborted();
+            if (content) await onEvent({ type: 'text.delta', text: content });
+            return { content, usage: { input: 1, output: 1 }, finishReason: 'stop' };
+        },
+    };
 }
 
 async function configureWorkspaceModel(root, settings) {
@@ -67,8 +105,8 @@ function createWritingServer(directories, services) {
     return app.listen(0, '127.0.0.1');
 }
 
-// Only the conversation API hits the throwaway account. Nothing in this fixture installs
-// a runtime, issues a model request, or reads the application's configured data root.
+// Only the conversation API hits the throwaway account. Run its normal services
+// with an in-process model and block all provider traffic.
 export const test = base.extend({
     writingOrigin: [async ({}, use, { project }) => {
         if (project.use.baseURL) return use(project.use.baseURL);
@@ -78,21 +116,27 @@ export const test = base.extend({
     baseURL: async ({ writingOrigin }, use) => use(writingOrigin),
     writing: async ({ page, baseURL }, use) => {
         const root = await mkdtemp(join(tmpdir(), 'modern-writing-'));
-        let store, server;
+        let services, server;
         try {
             const fixture = createModernResourceFixture({
                 worldbooks: books.map(name => ({ file_id: name, name: name === '航线图' ? '北海航线' : name })),
                 settingsBundle: { world_names: books },
             });
             const directories = await prepareSources(root, fixture);
-            store = createStore({ directory: join(root, 'conversation-v1') });
-            const resources = createResourceService({ store });
-            server = createWritingServer(directories, { store, resources, capabilities: getCapabilities });
+            const errors = [];
+            const model = createWritingModel(errors);
+            services = createConversationServices({
+                directory: join(root, 'conversation-v1'), executor: model,
+                fetch: () => {
+                    errors.push('Unexpected provider request');
+                    throw new Error('Unexpected provider request');
+                },
+            });
+            server = createWritingServer(directories, services);
             await once(server, 'listening');
             const origin = `http://127.0.0.1:${server.address().port}`;
             const appOrigin = new URL(baseURL).origin;
-            const errors = [];
-            const requests = { previews: [], creates: [], commands: [], opens: [] };
+            const requests = { previews: [], creates: [], commands: [], opens: [], turns: [], reads: [], stops: [] };
             let loseCreateResponse = false;
             page.on('pageerror', error => errors.push(error.message));
             page.on('response', response => {
@@ -112,12 +156,17 @@ export const test = base.extend({
             await mockModernWorkspace(page, fixture);
             await page.route(`**${api}/**`, async route => {
                 const request = route.request();
-                const { pathname, search } = new URL(request.url());
+                const url = new URL(request.url());
+                if (url.origin !== appOrigin) return route.fallback();
+                const { pathname, search } = url;
                 const path = pathname.slice(api.length);
                 if (request.method() === 'GET' && /^\/conversations\/[^/]+$/.test(path)) requests.opens.push(path.split('/').pop());
                 else if (request.method() === 'POST' && path === '/workspace/writing/preview') requests.previews.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/create') requests.creates.push(request.postDataJSON());
                 else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/commands$/.test(path)) requests.commands.push(request.postDataJSON());
+                else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/turns$/.test(path)) requests.turns.push(request.postDataJSON());
+                else if (request.method() === 'GET' && /^\/turns\/[^/]+$/.test(path)) requests.reads.push(path.split('/')[2]);
+                else if (request.method() === 'POST' && /^\/turns\/[^/]+\/stop$/.test(path)) requests.stops.push(path.split('/')[2]);
                 else if (request.method() !== 'GET' || !['/conversations', '/resources'].includes(path)) return route.fallback();
                 const response = await route.fetch({ url: origin + pathname + search, maxRedirects: 0, timeout: 5000 });
                 if (loseCreateResponse && path === '/workspace/writing/create' && response.ok()) {
@@ -127,8 +176,8 @@ export const test = base.extend({
                 await route.fulfill({ response });
             });
             await use({
-                store, requests,
-                addAgentConnection: () => addAgentConnection(resources),
+                store: services.store, requests, model,
+                addAgentConnection: (name, modelId) => addAgentConnection(services.resources, name, modelId),
                 configureWorkspaceModel: () => configureWorkspaceModel(root, fixture.settings),
                 loseNextCreateResponse: () => { loseCreateResponse = true; },
             });
@@ -140,8 +189,11 @@ export const test = base.extend({
                 await page.close();
             } finally {
                 if (server?.listening) await new Promise(resolve => server.close(resolve));
-                store?.close();
-                await rm(root, { recursive: true, force: true });
+                try {
+                    await services?.close();
+                } finally {
+                    await rm(root, { recursive: true, force: true });
+                }
             }
         }
     },

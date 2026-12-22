@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
+import { prepareWritingTask } from './writing.js';
 
 /** Owns business turns, not the SDK's model/tool loop. All dependencies are injected. */
 export function createRuntime({ store, executor, compile, memory, retrieval, tools, trace, groups, capabilities }) {
@@ -34,6 +35,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
     }
     // Store delivers committed events only; callbacks enqueue work outside the transaction.
     const unsubscribe = store.subscribe?.(event => {
+        if (active.get(event.turnId)?.writing) return;
         if (['conversation.changed', 'memory.updated', 'resource.updated', 'resource.deleted', 'turn.completed', 'turn.failed', 'turn.stopped', 'turn.interrupted'].includes(event.type)) scheduleRetrieval(event.conversationId);
     });
 
@@ -80,7 +82,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         }
         const { connection, capability, chosen } = preflight(snapshot, request);
         let preparedSnapshot = snapshot;
-        const definitions = tools?.definitions({ type: request.type, enabled: snapshot.settings.tools }) ?? [];
+        const definitions = request.writingTask ? [] : tools?.definitions({ type: request.type, enabled: snapshot.settings.tools }) ?? [];
         const enabledTools = capability.tools === false ? [] : definitions;
         const separateDraft = ['auxiliary', 'impersonate'].includes(request.type);
         const query = separateDraft && request.content?.trim() ? request.content
@@ -116,7 +118,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                     requestPlan = compile(preparedSnapshot, compileOptions);
                     break;
                 } catch (error) {
-                    if (error.code !== 'budget-blocked' || !memory || attempt === 2) throw error;
+                    if (error.code !== 'budget-blocked' || request.writingTask || !memory || attempt === 2) throw error;
                     await compress(error.details?.budget ?? connection.workingBudget);
                 }
             }
@@ -153,7 +155,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         let result;
         for (;;) {
             phase(turn, 'generating');
-            tools?.bindTurn?.({ turnId: turn.id, snapshot: preparedSnapshot, requestPlan, onFatal(error) { fatalError ??= error; fatalController.abort(fatalError); } });
+            if (!request.writingTask) tools?.bindTurn?.({ turnId: turn.id, snapshot: preparedSnapshot, requestPlan, onFatal(error) { fatalError ??= error; fatalController.abort(fatalError); } });
             traceId = trace?.begin?.({ conversationId: turn.conversationId, turnId: turn.id, memberRunId: member?.id, requestPlan, connection });
             callNumber = 0;
             let dispatched = false;
@@ -190,6 +192,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                         trace?.record?.(traceId, event);
                     },
                 });
+                if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
                 break;
             } catch (error) {
                 const failure = fatalError ?? tools?.fatalError?.(turn.id) ?? error;
@@ -197,7 +200,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 // Executors measure their own wire format only at the request boundary, so a plan that fits the compiled
                 // budget can still be blocked there. A first request blocked before any output was never dispatched:
                 // compress and recompile once, exactly like a compile-time block. Runs that already compressed do not retry.
-                if (failure !== error || error?.code !== 'budget-blocked' || dispatched || callNumber > 1 || proposals.length || !memory?.prepareCompact) throw failure;
+                if (failure !== error || error?.code !== 'budget-blocked' || request.writingTask || dispatched || callNumber > 1 || proposals.length || !memory?.prepareCompact) throw failure;
                 check();
                 await compress(requestPlan.budget ?? connection.workingBudget);
                 await prepare();
@@ -206,6 +209,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         check();
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
         trace?.finish?.(traceId, result);
+        if (request.writingTask) return { content: result.content, reasoning: result.reasoning, usage: result.usage };
         const preset = preparedSnapshot.resources.find(resource => resource.id === preparedSnapshot.settings.presetId && resource.kind === 'preset');
         result.content = applyRegex(result.content ?? '', preset?.data?.regex ?? [], { stage: 'output', role: request.type === 'impersonate' ? 'user' : 'assistant' });
         const media = [...new Map([...(result.media ?? []), ...(tools?.toolArtifacts?.(turn.id, member?.id) ?? [])]
@@ -239,11 +243,12 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 }
                 result = { content: '', reasoning: '', usage: { members: usages }, memoryProposals: proposals };
             } else result = await runMember(turn, snapshot, request, controller.signal);
-            if (tools?.memoryProposals) result.memoryProposals = tools.memoryProposals(turn.id);
+            if (!request.writingTask && tools?.memoryProposals) result.memoryProposals = tools.memoryProposals(turn.id);
             const toolFailure = tools?.fatalError?.(turn.id);
             if (toolFailure) throw toolFailure;
             phase(turn, 'finalizing');
             store.finishTurn(turn.id, { status: 'completed', ...result }, turn.attemptEpoch);
+            if (request.writingTask) return;
             // Do not keep a DB transaction open across any background model work.
             if (memory && !closing) {
                 const task = Promise.resolve().then(() => memory.schedule(turn.conversationId)).then(() => memory.drain?.({ signal: backgroundController.signal })).catch(() => {
@@ -280,13 +285,22 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         start(conversationId, request) {
             invariant(!closing, 'service-closing', 'Service is shutting down', 503);
             validateTurnRequest(request);
-            const accepted = store.beginTurn(conversationId, request, preflight);
+            let writing;
+            const accepted = store.beginTurn(conversationId, request, (snapshot, input) => {
+                if (input.writingTask !== undefined) writing = prepareWritingTask(store, snapshot, input);
+                return preflight(writing ?? snapshot, input);
+            });
             const { turn, snapshot, replayed } = accepted;
             if (!replayed) {
+                // Keep the exact resources (including an optional connection override) checked at acceptance.
+                if (writing) {
+                    writing.id = snapshot.id;
+                    writing.conversation.activeTurnId = turn.id;
+                }
                 const controller = new AbortController();
-                const task = { controller, promise: null };
+                const task = { controller, promise: null, writing: Boolean(writing) };
                 active.set(turn.id, task);
-                task.promise = Promise.resolve().then(() => execute(turn, snapshot, request, controller));
+                task.promise = Promise.resolve().then(() => execute(turn, writing ?? snapshot, writing ? turn.request : request, controller));
             }
             const events = store.events(conversationId, 0);
             return { turnId: turn.id, status: turn.status, contentRevision: store.getConversation(conversationId).conversation.contentRevision, eventCursor: events.at(-1)?.seq ?? 0, replayed };

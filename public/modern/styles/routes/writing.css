@@ -437,6 +437,103 @@
     padding-top: 14px;
 }
 
+.writing-tabs {
+    grid-auto-columns: minmax(0, 1fr);
+    margin-bottom: 14px;
+}
+
+.writing-director-numbers,
+.writing-director-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.writing-director-actions button {
+    padding-inline: 8px;
+}
+
+.writing-cast {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+    margin: 0;
+    padding: 8px 12px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.writing-cast legend {
+    padding: 0 4px;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.writing-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.writing-check input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
+}
+
+#writing-panel-director :is(p, .writing-error) {
+    margin: 0;
+}
+
+#writing-panel-director :is([data-director="hint"], [data-director="error"]):empty {
+    display: none;
+}
+
+.writing-director-hint {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.writing-director-hint.is-warning {
+    color: var(--accent-strong);
+    font-weight: 680;
+}
+
+.writing-result {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+.writing-result-text {
+    max-height: 45vh;
+    padding: 10px 12px;
+    overflow: auto;
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    line-height: 1.8;
+}
+
+.writing-result-text h3 {
+    margin: 0 0 4px;
+    font-size: 13px;
+}
+
+.writing-result-text p {
+    white-space: pre-wrap;
+}
+
+.writing-result-text article:not(:last-child),
+.writing-result-text div:not(:empty):has(+ p:not([hidden])) {
+    margin-bottom: 12px;
+}
+
 .writing-link {
     display: flex;
     align-items: center;
@@ -522,6 +619,13 @@
     .writing-manuscript textarea {
         padding: 14px 18px 32px;
         font-size: 16px;
+    }
+}
+
+/* 窄屏使用导演时压低正文区，让操作留在稿件旁边。 */
+@container writing (max-width: 760px) {
+    .writing-editor:has(#writing-panel-director:not([hidden])) .writing-manuscript {
+        height: max(260px, 42dvh);
     }
 }
 
