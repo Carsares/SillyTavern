@@ -11,6 +11,18 @@ export const writingKinds = new Map([
     ['continuation', '续写'],
 ]);
 
+export const searchProviders = new Map([['tavily', 'Tavily'], ['serpapi', 'SerpApi']]);
+
+export function sourceUrl(value) {
+    if (typeof value !== 'string' || value.length > 2048 || !/^https?:\/\/[^\s/]+\S*$/i.test(value)) return '';
+    try {
+        const url = new URL(value);
+        return !url.username && !url.password ? value : '';
+    } catch {
+        return '';
+    }
+}
+
 export function newScene(number) {
     // 局域网 HTTP 页面也应能手写，randomUUID 只在安全上下文提供。
     const id = globalThis.crypto?.randomUUID?.() || `scene-${Date.now().toString(36)}-${number}`;
@@ -172,7 +184,38 @@ export function createWritingActions({ apiFetch }) {
         }
     }
 
-    return { works, connections, open, characters, preview, create, save, createTask };
+    // 搜索独立于作品和模型请求，始终只发送作者手填的问题。
+    async function searchResearch(provider, question) {
+        const query = question.trim();
+        if (!query || !searchProviders.has(provider)) throw new Error('请选择来源并填写公开问题。');
+        const tavily = provider === 'tavily';
+        const data = await apiFetch(`/api/search/${provider}`, {
+            method: 'POST', body: { query }, signal: AbortSignal.timeout(30000),
+        });
+        const results = tavily ? data?.results : data?.organic_results;
+        const at = new Date().toISOString();
+        const clean = (value, limit) => {
+            const text = typeof value === 'string' ? value.trim() : '';
+            return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+        };
+        return Array.isArray(results) ? results.flatMap(item => {
+            const source = clean(item?.title, 512);
+            const quote = clean(tavily ? item?.content : item?.snippet, 8000);
+            const url = sourceUrl(tavily ? item?.url : item?.link);
+            return source || quote ? [{ source, quote, url, at }] : [];
+        }) : [];
+    }
+
+    async function writeSearchKey(provider, secret) {
+        const value = secret.trim();
+        if (!value || !searchProviders.has(provider)) throw new Error('请选择来源并填写密钥。');
+        const result = await apiFetch('/api/secrets/write', {
+            method: 'POST', body: { key: `api_key_${provider}`, value, activate: true }, signal: AbortSignal.timeout(30000),
+        });
+        if (!result?.id) throw new Error('未收到密钥保存确认。');
+    }
+
+    return { works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey };
 }
 
 export function writingProblem(error) {

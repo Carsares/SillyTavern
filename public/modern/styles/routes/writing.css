@@ -442,6 +442,45 @@
     margin-bottom: 14px;
 }
 
+.writing-tabs button {
+    min-width: 0;
+    padding-inline: 2px;
+}
+
+#writing-panel-research .writing-details {
+    gap: 8px;
+}
+
+#writing-panel-research :is(.writing-director-hint, .writing-audit-issues):empty {
+    display: none;
+}
+
+#writing-panel-research .writing-director-hint {
+    margin: 0 0 8px;
+}
+
+#writing-panel-research .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+#writing-panel-research .writing-audit-issues {
+    max-height: 50dvh;
+    overflow: auto;
+}
+
+.writing-key-dialog {
+    width: min(360px, 92vw);
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.writing-key-dialog::backdrop {
+    background: rgb(0 0 0 / 40%);
+}
+
 .writing-director-numbers,
 .writing-director-actions {
     display: grid;
@@ -485,7 +524,7 @@
     accent-color: var(--accent);
 }
 
-:is(#writing-panel-director, #writing-panel-review) :is(p, .writing-error) {
+:is(#writing-panel-director, #writing-panel-review, #writing-panel-research) :is(p, .writing-error) {
     margin: 0;
 }
 
@@ -713,9 +752,9 @@
     }
 }
 
-/* 窄屏使用导演或审稿时压低正文区，让操作留在稿件旁边。 */
+/* 窄屏使用创作工具时压低正文区，让操作留在稿件旁边。 */
 @container writing (max-width: 760px) {
-    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review):not([hidden])) .writing-manuscript {
+    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review, #writing-panel-research):not([hidden])) .writing-manuscript {
         height: max(260px, 42dvh);
     }
 }

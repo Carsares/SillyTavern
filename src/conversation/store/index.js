@@ -430,7 +430,10 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             } else {
                 check(c.contentRevision, cmd.expectedContentRevision);
                 if (cmd.type === 'conversation.configure') {
-                    checkWritingUpdate(c, cmd);
+                    checkWritingUpdate(c, cmd, rid => {
+                        const record = s.resources[rid];
+                        return record && !record.deletedAt ? record.versions[record.revision] : undefined;
+                    });
                     const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
                     c.settings = { ...c.settings, ...copy(cmd.settings) };
                     c.settings.worldInfo = { ...c.settings.worldInfo, turnIndex };

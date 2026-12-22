@@ -60,7 +60,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
 
     // 单独比对审稿依据，不把控制项拼进正文或作品资料。更换模型不影响已有结果。
     function reviewBasis({ instructions, checks }) {
-        return JSON.stringify({ instructions, checks });
+        return JSON.stringify({ instructions, checks, research: work.writing.research });
     }
 
     function staleReason(settings = readSettings(work.writing)) {
@@ -70,7 +70,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (scene.id !== run.sceneId) return `场景已切换，这份结果属于「${run.sceneTitle || '未命名场景'}」，不能在此采纳。`;
         if (scene.text !== run.original) return `正文已在审稿后修改，${outdated}`;
         if (reviewContext() !== run.context) return `作品资料已在审稿后变动，${outdated}`;
-        if (reviewBasis(settings) !== run.basis) return `审稿要求或维度已变动，${outdated}`;
+        if (reviewBasis(settings) !== run.basis) return `审稿要求、维度或考据已变动，${outdated}`;
         if (view.conflict) return '服务器上的作品已有更新，请先处理版本冲突。';
         return '';
     }

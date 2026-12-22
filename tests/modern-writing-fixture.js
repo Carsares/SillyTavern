@@ -116,11 +116,13 @@ export const test = base.extend({
         await serveModernAssets(use);
     }, { scope: 'worker' }],
     baseURL: async ({ writingOrigin }, use) => use(writingOrigin),
-    writing: async ({ page, baseURL }, use) => {
+    writingCharacters: [undefined, { option: true }],
+    writing: async ({ page, baseURL, writingCharacters }, use) => {
         const root = await mkdtemp(join(tmpdir(), 'modern-writing-'));
         let services, server;
         try {
             const fixture = createModernResourceFixture({
+                characters: writingCharacters,
                 worldbooks: books.map(name => ({ file_id: name, name: name === '航线图' ? '北海航线' : name })),
                 settingsBundle: { world_names: books },
             });

@@ -11,7 +11,7 @@ import express from 'express';
 import webpack from 'webpack';
 
 export default defineConfig({
-    testMatch: /modern-writing(?:-review)?\.e2e\.js$/,
+    testMatch: /modern-writing(?:-review|-research)?\.e2e\.js$/,
     workers: 1,
     retries: 0,
     globalTimeout: 180000,

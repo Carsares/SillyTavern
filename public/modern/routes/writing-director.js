@@ -57,7 +57,9 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         const blocked = blockReason();
         const stale = staleReason();
         const hint = part('hint');
-        hint.textContent = busy ? '' : blocked || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。`;
+        const reminder = work.writing.research?.strict && field('actor').value
+            ? '严格视角下，角色自己的卡片、当前正文和续稿、导演指令、停笔要求及公开简述仍会传给模型。' : '';
+        hint.textContent = busy ? '' : blocked || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。${reminder}`;
         hint.classList.toggle('is-warning', Boolean(blocked));
         for (const action of ['step', 'continuous']) {
             button(action).disabled = Boolean(busy || blocked || stale || run?.mode === 'compose');
@@ -186,7 +188,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         const { title, writing } = work;
         const index = writing.scenes.findIndex(scene => scene.id === current.scene.id);
         const content = directorContent({
-            mode: current.mode, work: { title, kind: writing.kind, brief: writing.brief },
+            mode: current.mode, work: { title, kind: writing.kind, brief: writing.brief, research: writing.research },
             scene: current.scene, previous: writing.scenes[index - 1], steps: current.steps, actor,
             directive: field('directive').value.trim(), ending: field('ending').value.trim(),
             words: readNumber('words', '目标字数'),

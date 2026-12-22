@@ -1,0 +1,349 @@
+import { expect } from '@playwright/test';
+import { gotoModern } from './modern-test-utils.js';
+import { button, connection, createWork, expectSubmission, field, saveWork, startWork, test } from './modern-writing-fixture.js';
+
+const cast = [
+    { avatar: 'lin.png', name: '林舟', description: '守塔人随身带一枚铜哨。' },
+    { avatar: 'shen.png', name: '沈遥', description: '来客藏着一把银钥匙。' },
+].map(({ avatar, name, description }) => ({ avatar, name, description, data: { name, description } }));
+
+test.describe.configure({ mode: 'default', timeout: 30000 });
+test.use({
+    serviceWorkers: 'block',
+    writingCharacters: [cast, { scope: 'test' }],
+});
+
+const title = '雨夜来信';
+const brief = '密令来自失踪的船长。';
+const sceneTitle = '暗号揭晓';
+const opening = '灯塔下，雨水打湿了信封。';
+const publicBrief = '雨中有位来客送信。';
+const directive = '留意门外的动静。';
+const alias = '沈女士';
+const surname = '林舟只知道来客姓沈。';
+const receipt = '收据是伪造的。';
+const card = '林舟曾看过沈遥名片，知道真名。';
+const rumor = '有人说渡轮已经沉没。';
+const tab = (page, name) => page.getByRole('tab', { name, exact: true });
+const panel = page => page.getByRole('tabpanel', { name: '考据' });
+const prompt = writing => JSON.stringify(writing.model.calls.at(-1).messages);
+
+async function openResearch(page, writing, text = opening) {
+    const agent = writing.addAgentConnection();
+    await startWork(page, title);
+    await connection(page).selectOption(`agent:${agent.id}`);
+    await field(page, '创作简述').fill(brief);
+    for (const { name } of cast) await page.getByRole('checkbox', { name: new RegExp(name) }).check();
+    await page.getByRole('checkbox', { name: '港口志' }).check();
+    await page.getByText('开篇场景（可选）', { exact: true }).click();
+    await field(page, '场景标题').fill(sceneTitle);
+    await field(page, '场景正文').fill(text);
+    const work = await createWork(page, writing);
+    const [lin, shen] = writing.store.getResource(work.settings.groupId).data.members;
+    await tab(page, '考据').click();
+    return { id: work.id, lin, shen, saved: () => writing.store.getConversation(work.id).conversation.settings.writing };
+}
+
+async function reopen(page, id) {
+    await gotoModern(page, 'writing', '创作工作台');
+    await page.locator(`[data-writing-open="${id}"]`).click();
+    await tab(page, '考据').click();
+}
+
+async function setPublicDetails(page) {
+    const research = panel(page);
+    await research.getByText('角色视角与公开称呼', { exact: true }).click();
+    await expect(research).toContainText(/卡片.*正文.*导演指令.*公开简述.*传给模型/);
+    await research.getByLabel('严格角色视角').check();
+    await field(research, '公开简述').fill(publicBrief);
+    await field(research, '沈遥 的公开称呼').fill(alias);
+}
+
+async function addFact(page, { kind = 'canon', text, source, quote, url, visibleTo = null, fromSceneId, overrides }) {
+    const research = panel(page);
+    const editor = research.locator('[data-research="editor"]');
+    if (await editor.getAttribute('open') === null) await editor.locator('summary').click();
+    await editor.getByLabel('条目类型').selectOption(kind);
+    if (overrides) await editor.getByLabel('关联原作').selectOption(overrides);
+    await field(editor, '事实或疑点').fill(text);
+    if (source) await field(editor, '书名、章节或来源标题').fill(source);
+    if (quote) await field(editor, '原文摘录').fill(quote);
+    if (url) await editor.getByLabel('来源链接').fill(url);
+    if (fromSceneId) await editor.getByLabel('从何时开始').selectOption(fromSceneId);
+    await editor.getByLabel('知情范围').selectOption(visibleTo === null ? 'public' : visibleTo.length ? 'selected' : 'author');
+    for (const name of visibleTo || []) await editor.getByRole('checkbox', { name, exact: true }).check();
+    await button(editor, '加入条目').click();
+    await expect(research.locator('[data-research="facts"]')).toContainText(text);
+}
+
+async function direct(page, writing, actorId, kind = 'direct') {
+    const reply = '屋檐落下一串水珠。';
+    writing.model.reply(reply);
+    await page.getByRole('combobox', { name: '由谁推进' }).selectOption(actorId);
+    await field(page, '导演指令').fill(directive);
+    await button(page, kind === 'compose' ? '生成短篇' : '推进一步').click();
+    await expect(page.getByRole('group', { name: '预览正文' })).toContainText(reply);
+    await button(page, '放弃').click();
+    const request = writing.requests.turns.at(-1);
+    expect(request.writingTask.kind).toBe(kind);
+    expect(request.writingTask.actorId).toBe(actorId || undefined);
+    return prompt(writing);
+}
+
+test('limits each actor to public and personal knowledge while the narrator and composer retain the work constraints', async ({ page, writing }) => {
+    const { id, lin, shen, saved } = await openResearch(page, writing);
+    const common = '门口挂着一盏红灯。';
+    const privateNote = '信封里夹着航海图。';
+    await button(page, '新增场景').click();
+    await field(page, '场景标题').fill('次日清晨');
+    await field(page, '场景正文').fill('天亮了。');
+    await page.getByRole('button', { name: new RegExp(sceneTitle) }).click();
+    await saveWork(page);
+    const [, next] = saved().scenes;
+    await setPublicDetails(page);
+    await addFact(page, { text: common });
+    await addFact(page, { text: surname, visibleTo: ['林舟'] });
+    await addFact(page, { text: receipt, visibleTo: ['沈遥'] });
+    await addFact(page, { text: privateNote, visibleTo: [] });
+    await addFact(page, { text: rumor, kind: 'pending' });
+    await addFact(page, { text: card, kind: 'adaptation', visibleTo: ['林舟'], fromSceneId: next.id, overrides: { label: surname } });
+    await saveWork(page);
+    expect(saved().research).toMatchObject({
+        strict: true, publicBrief, aliases: [{ actorId: shen, label: alias }],
+        facts: [
+            { text: common, visibleTo: null }, { text: surname, visibleTo: [lin] },
+            { text: receipt, visibleTo: [shen] }, { text: privateNote, visibleTo: [] }, { text: rumor, kind: 'pending' },
+            { text: card, kind: 'adaptation', visibleTo: [lin], fromSceneId: next.id },
+        ],
+    });
+
+    await reopen(page, id);
+    await expect(panel(page).getByRole('listitem').filter({ hasText: card })).toContainText('本场未生效');
+    await panel(page).getByText('角色视角与公开称呼', { exact: true }).click();
+    await expect(field(page, '沈遥 的公开称呼')).toHaveValue(alias);
+    await expect(field(page, '公开简述')).toHaveValue(publicBrief);
+    await tab(page, '导演').click();
+    const first = await direct(page, writing, lin);
+    const [{ content }] = writing.requests.turns;
+    for (const text of [publicBrief, opening, directive]) expect(content).toContain(text);
+    for (const text of [title, sceneTitle, brief, common, surname, receipt, alias]) expect(content).not.toContain(text);
+    for (const text of [publicBrief, opening, directive, cast[0].description, common, surname, alias]) expect(first).toContain(text);
+    for (const text of ['沈遥', cast[1].description, receipt]) expect(first).not.toContain(text);
+    const second = await direct(page, writing, shen);
+    for (const text of [cast[1].description, receipt, common]) expect(second).toContain(text);
+    for (const text of [cast[0].description, surname]) expect(second).not.toContain(text);
+    for (const message of [first, second]) {
+        for (const text of [title, sceneTitle, brief, privateNote, rumor, card, '港口志的灯塔']) expect(message).not.toContain(text);
+    }
+    for (const kind of ['direct', 'compose']) {
+        const message = await direct(page, writing, '', kind);
+        for (const text of [brief, common, surname, receipt, privateNote, '港口志的灯塔']) expect(message).toContain(text);
+        expect(message).not.toContain(rumor);
+        expect(message).not.toContain(card);
+    }
+    await page.getByRole('button', { name: /次日清晨/ }).click();
+    await saveWork(page);
+    const later = await direct(page, writing, lin);
+    expect(later).toContain(card);
+    expect(later).not.toContain(surname);
+    expect(later).not.toContain(receipt);
+    expect(writing.requests.turns.at(-1).writingTask.sceneId).toBe(next.id);
+    expect(saved().scenes[0].text).toBe(opening);
+});
+
+test('reviews a premature use of the real name and preserves canon when a business card explains the knowledge', async ({ page, writing }) => {
+    const quote = '沈遥，你来晚了。';
+    const original = `${opening}林舟说：“${quote}”`;
+    const { lin, saved } = await openResearch(page, writing, original);
+    const source = '雨夜来信 · 第二章';
+    const excerpt = '她只留了一个沈字。';
+    const url = 'https://example.org/book/2';
+    await addFact(page, { text: surname, source, quote: excerpt, url, visibleTo: ['林舟'] });
+    await addFact(page, { text: rumor, kind: 'pending' });
+    await saveWork(page);
+    const [canon] = saved().research.facts;
+    expect(canon).toEqual({
+        id: expect.any(String), kind: 'canon', text: surname, source, quote: excerpt, url, at: expect.any(String),
+        fromSceneId: '', visibleTo: [lin], overrides: '',
+    });
+    expect(new Date(canon.at).toISOString()).toBe(canon.at);
+
+    const issue = { quote, evidence: '林舟只知道姓氏，不能叫出全名。', suggestion: '改称沈女士。' };
+    writing.model.reply(JSON.stringify({ status: 'fail', issues: [issue] }), JSON.stringify({ status: 'pass', issues: [] }));
+    const report = page.getByRole('region', { name: '审稿结果' });
+    await tab(page, '审稿').click();
+    await button(page, '只审稿').click();
+    await expect(report).toContainText(issue.evidence);
+    for (const text of [surname, rumor, excerpt, url]) expect(writing.requests.turns[0].content).not.toContain(text);
+    const before = prompt(writing);
+    for (const text of [original, surname, rumor]) expect(before).toContain(text);
+    expect(before).toContain('待确认');
+    expect(before).not.toContain(card);
+
+    await tab(page, '考据').click();
+    await addFact(page, { kind: 'adaptation', text: card, visibleTo: ['林舟'], overrides: canon.id });
+    await saveWork(page);
+    const { facts } = saved().research;
+    expect(facts).toHaveLength(3);
+    expect(facts[0]).toEqual(canon);
+    expect(facts[2]).toMatchObject({ kind: 'adaptation', text: card, overrides: canon.id, visibleTo: [lin] });
+    await tab(page, '审稿').click();
+    await expect(report).toContainText('已过时');
+    await button(page, '只审稿').click();
+    await expect(report).toContainText('通过');
+    expect(writing.requests.turns.map(turn => turn.writingTask.kind)).toEqual(['review', 'review']);
+    const after = prompt(writing);
+    for (const text of [surname, source, excerpt, url, card, '作者改编']) expect(after).toContain(text);
+    await expect(field(page, '场景正文')).toHaveValue(original);
+    expect(saved().scenes[0].text).toBe(original);
+});
+
+test('protects local evidence when another editor changes only the research', async ({ page, writing }) => {
+    const { id, saved } = await openResearch(page, writing);
+    await addFact(page, { text: receipt, visibleTo: ['沈遥'] });
+    const remote = { strict: true, publicBrief: '另一位作者的背景资料。', aliases: [], facts: [] };
+    const { contentRevision } = writing.store.getConversation(id).conversation;
+    writing.store.command(id, {
+        schemaVersion: 1, type: 'conversation.configure', expectedContentRevision: contentRevision,
+        settings: { writing: { ...saved(), research: remote } },
+    });
+    await expectSubmission(page, '保存作品', '/commands', 409);
+    await expect(page.locator('[data-writing-feedback]')).toContainText('版本冲突');
+    await expect(button(page, '保存作品')).toBeDisabled();
+    await expect(panel(page)).toContainText(receipt);
+    expect(saved().research).toEqual(remote);
+    expect(writing.requests.commands).toHaveLength(1);
+    await button(page, '查看最新版本').click();
+    await expect(page.locator('[data-writing-feedback]')).toContainText(remote.publicBrief);
+    await button(page, '保留本地稿继续编辑').click();
+    await saveWork(page);
+    expect(saved().research.facts).toMatchObject([{ text: receipt }]);
+});
+
+test('sends only a public question and promotes a checked search result on a narrow screen', async ({ page, writing, baseURL }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    const query = '旧式灯塔如何报时？';
+    const source = '沿海灯塔手册';
+    const quote = '整点敲钟一次。';
+    const url = 'https://example.org/chapter/' + 'a'.repeat(100);
+    const unsafe = { title: '<img src=x alt=伪造标题>', url: 'javascript:alert(1)', content: '未经核实的摘录' };
+    const searches = [];
+    await page.route(/\/api\/search\//, route => {
+        const request = route.request();
+        searches.push({ url: request.url(), method: request.method(), body: request.postDataJSON() });
+        if (searches.length === 1) return route.fulfill({ status: 400, body: 'Bad Request' });
+        if (request.url().endsWith('/serpapi')) {
+            return route.fulfill({ json: { organic_results: [{ title: source, link: url, snippet: quote }] } });
+        }
+        return route.fulfill({ json: { results: [unsafe, { title: source, url, content: quote }] } });
+    });
+    const { id, saved } = await openResearch(page, writing);
+    const research = panel(page);
+    await setPublicDetails(page);
+    await addFact(page, { text: receipt, visibleTo: ['沈遥'] });
+    await research.getByText('搜索公开资料', { exact: true }).click();
+    await research.getByLabel('搜索来源').selectOption('tavily');
+    await research.getByLabel('公开问题').fill(query);
+    expect(searches).toEqual([]);
+    await button(research, '搜索').click();
+    await expect(research.locator('[data-research="search-status"]')).toContainText(/密钥|搜索失败/);
+    await expect(research.getByLabel('公开问题')).toHaveValue(query);
+    await expect(button(research, '记为待确认')).toHaveCount(0);
+    await button(research, '搜索').click();
+    await expect(research).toContainText(quote);
+    await expect(research).toContainText(unsafe.title);
+    await expect(research.locator('img, a[href^="javascript:" i]')).toHaveCount(0);
+    await expect(research.locator('a').filter({ hasText: source })).toHaveAttribute('href', url);
+    await expectNarrow(page);
+
+    await research.getByLabel('搜索来源').selectOption('serpapi');
+    await research.getByLabel('公开问题').fill(query);
+    await button(research, '搜索').click();
+    await expect(research).not.toContainText(unsafe.title);
+    await expect(research).toContainText(quote);
+    await button(research, '记为待确认').click();
+    await expect(research.locator('[data-research="facts"]')).toContainText('仅审稿疑点');
+    await saveWork(page);
+    const { facts } = saved().research;
+    expect(facts).toHaveLength(2);
+    const [, pending] = facts;
+    expect(pending).toMatchObject({
+        kind: 'pending', text: quote, source, quote, url, visibleTo: [], fromSceneId: '', overrides: '',
+    });
+    expect(new Date(pending.at).toISOString()).toBe(pending.at);
+
+    await reopen(page, id);
+    await button(research, '确认为原作').click();
+    await saveWork(page);
+    expect(saved().research.facts).toEqual([facts[0], { ...pending, kind: 'canon' }]);
+    await expectNarrow(page);
+    expect(writing.model.calls).toEqual([]);
+    expect(searches).toEqual(['tavily', 'tavily', 'serpapi'].map(provider => ({
+        url: new URL(`/api/search/${provider}`, baseURL).href, method: 'POST', body: { query },
+    })));
+});
+
+test('keeps provider keys out of research, searches and generation', async ({ page, writing }) => {
+    const writes = [];
+    const searches = [];
+    const leaks = [];
+    const marker = /invalid-(cancelled|fixture-)/;
+    page.on('request', request => {
+        if (marker.test(request.url()) || marker.test(JSON.stringify(request.headers()))
+            || (!request.url().endsWith('/api/secrets/write') && marker.test(request.postData() || ''))) {
+            leaks.push(new URL(request.url()).pathname);
+        }
+    });
+    await page.route('**/api/secrets/write', route => {
+        writes.push(route.request().postDataJSON());
+        return route.fulfill({ json: { id: 'mock-key' } });
+    });
+    await page.route('**/api/search/*', route => {
+        searches.push(route.request().postDataJSON());
+        return route.fulfill({ json: { results: [], organic_results: [] } });
+    });
+    const { lin, saved } = await openResearch(page, writing);
+    const research = panel(page);
+    const dialog = page.locator('.writing-key-dialog');
+    const password = dialog.locator('input[type="password"]');
+    const status = research.locator('[data-research="search-status"]');
+    const query = '灯塔如何报时？';
+    await research.getByText('搜索公开资料', { exact: true }).click();
+    await button(research, '配置搜索密钥').click();
+    await password.fill('invalid-cancelled');
+    await button(dialog, '取消').click();
+    await expect(dialog).toBeHidden();
+    await expect(password).toHaveValue('');
+    expect(writes).toEqual([]);
+
+    for (const provider of ['tavily', 'serpapi']) {
+        await research.getByLabel('搜索来源').selectOption(provider);
+        await button(research, '配置搜索密钥').click();
+        await password.fill(`invalid-fixture-${provider}`);
+        await button(dialog, '保存并激活').click();
+        await expect(dialog).toBeHidden();
+        await expect(password).toHaveValue('');
+        await expect(status).toContainText('已激活');
+        await research.getByLabel('公开问题').fill(query);
+        await button(research, '搜索').click();
+        await expect(status).toContainText('未找到可核实的结果');
+    }
+    expect(writes).toEqual(['tavily', 'serpapi'].map(provider => ({
+        key: `api_key_${provider}`, value: `invalid-fixture-${provider}`, activate: true,
+    })));
+    expect(searches).toEqual([{ query }, { query }]);
+    await addFact(page, { text: surname });
+    await saveWork(page);
+    expect(saved().research.facts.map(fact => fact.text)).toEqual([surname]);
+    await tab(page, '导演').click();
+    await direct(page, writing, lin);
+    expect(leaks).toEqual([]);
+    expect(JSON.stringify([saved(), writing.requests, writing.model.calls])).not.toMatch(marker);
+});
+
+async function expectNarrow(page) {
+    for (const area of [page.locator('html'), page.locator('#content'), panel(page)]) {
+        const overflow = await area.evaluate(element => element.scrollWidth - element.clientWidth);
+        expect(overflow).toBeLessThanOrEqual(1);
+    }
+}
