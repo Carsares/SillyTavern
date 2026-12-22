@@ -1,0 +1,422 @@
+import { writingKinds, writingProblem } from '../actions/writing.js';
+import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
+import {
+    renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderVersions, reviewModels,
+} from '../components/writing-review.js';
+import { escapeHtml } from '../core/utils.js';
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const stepLabels = { review: '审稿', revise: '局部返修', polish: '润色' };
+
+// 旧作品没有设置，外部写入的值也可能无效，逐项退回默认值。
+function readSettings({ review }) {
+    const defaults = newReviewSettings();
+    if (!isObject(review)) return defaults;
+    const { checks, instructions, maxRounds, polish, models } = review;
+    for (const [key] of reviewModels) {
+        if (typeof models?.[key] === 'string') defaults.models[key] = models[key];
+    }
+    return {
+        checks: Array.isArray(checks) ? [...reviewChecks.keys()].filter(key => checks.includes(key)) : defaults.checks,
+        instructions: typeof instructions === 'string' ? instructions : defaults.instructions,
+        maxRounds: [0, 1, 2].includes(maxRounds) ? maxRounds : defaults.maxRounds,
+        polish: typeof polish === 'boolean' ? polish : defaults.polish,
+        models: defaults.models,
+    };
+}
+
+// 一个作品同时只有一次审修。run 保存起审时的原文和资料，采纳前不接触草稿。
+// phase：running 调用中，unknown 结果未确认，ready 已结束（complete 表示流程走完）。
+export function createReview({ find, api, view, locked, replaceText, changed, stateChanged }) {
+    const part = name => find(`[data-review="${name}"]`);
+    const field = name => find(`[data-review-field="${name}"]`);
+    const button = action => find(`[data-review-action="${action}"]`);
+    const check = key => find(`[data-review-field="check"][value="${key}"]`);
+    let work = null;
+    let run = null;
+    let notice = '';
+    let selected = null;
+    let comparing = false;
+    let compared = null;
+
+    const active = () => Boolean(run && run.phase !== 'ready');
+    const revised = () => Boolean(run && run.text !== run.original);
+    const adoptable = () => Boolean(run?.complete && revised() && run.report?.status === 'pass');
+    const currentScene = () => work.writing.scenes.find(scene => scene.id === work.writing.activeSceneId);
+
+    function reviewContext() {
+        const { title, writing } = work;
+        const index = writing.scenes.findIndex(scene => scene.id === writing.activeSceneId);
+        const previous = writing.scenes[index - 1]?.text.slice(-1500);
+        return [
+            `标题：${title}`,
+            `类型：${writingKinds.get(writing.kind)}`,
+            `当前场景：${writing.scenes[index].title || '未命名场景'}`,
+            `创作简述：${writing.brief || '（未填写）'}`,
+            ...(previous ? [`上一场景结尾：\n${previous}`] : []),
+        ].join('\n');
+    }
+
+    // 单独比对审稿依据，不把控制项拼进正文或作品资料。更换模型不影响已有结果。
+    function reviewBasis({ instructions, checks }) {
+        return JSON.stringify({ instructions, checks });
+    }
+
+    function staleReason(settings = readSettings(work.writing)) {
+        if (!run) return '';
+        const scene = currentScene();
+        const outdated = '这份结果已过时，不能采纳。可复制需要的文字，或放弃后重新审稿。';
+        if (scene.id !== run.sceneId) return `场景已切换，这份结果属于「${run.sceneTitle || '未命名场景'}」，不能在此采纳。`;
+        if (scene.text !== run.original) return `正文已在审稿后修改，${outdated}`;
+        if (reviewContext() !== run.context) return `作品资料已在审稿后变动，${outdated}`;
+        if (reviewBasis(settings) !== run.basis) return `审稿要求或维度已变动，${outdated}`;
+        if (view.conflict) return '服务器上的作品已有更新，请先处理版本冲突。';
+        return '';
+    }
+
+    function blockReason(settings) {
+        if (locked()) return locked();
+        if (view.conflict) return '请先处理版本冲突。';
+        if (view.busy) return '正在处理作品，完成后即可审稿。';
+        if (view.dirty) return '有未保存的修改。审稿使用已保存的当前场景，请先保存作品。';
+        if (!currentScene().text.trim()) return '当前场景还没有正文。';
+        if (!settings.checks.length) return '请至少勾选一个审稿维度。';
+        return '';
+    }
+
+    function missingModel(mode, { models, polish }) {
+        if (work.connectionId) return '';
+        const needed = mode === 'review' ? ['review'] : mode === 'polish' ? ['polish', 'review'] : ['review', 'revise', ...(polish ? ['polish'] : [])];
+        const missing = reviewModels.find(([key]) => needed.includes(key) && !models[key]);
+        return missing ? `请选择作品的模型连接，或指定${missing[1]}模型。` : '';
+    }
+
+    function setText(node, text) {
+        // 内容不变时不写入，避免读屏软件重复播报。
+        if (node.textContent !== text) node.textContent = text;
+    }
+
+    // 正文每次输入都会调用，只改状态文字和按钮，不重建报告。
+    function refresh() {
+        if (!work) return;
+        const busy = active();
+        const settings = readSettings(work.writing);
+        const stale = staleReason(settings);
+        const blocked = blockReason(settings);
+        const undecided = revised();
+        const hint = busy ? '' : undecided ? '请先采纳或放弃当前修订，再开始新的审稿。'
+            : blocked || missingModel('review', settings) || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。`;
+        setText(part('hint'), hint);
+        part('hint').classList.toggle('is-warning', Boolean(undecided || blocked || missingModel('review', settings)));
+        for (const mode of ['review', 'repair', 'polish']) {
+            button(mode).disabled = Boolean(busy || undecided || blocked || missingModel(mode, settings));
+        }
+        button('stop').disabled = !busy || run.stopping;
+        button('resume').hidden = run?.phase !== 'unknown';
+        const running = run?.phase === 'running';
+        setText(part('status'), running ? run.stopping ? '正在停止…' : `正在${run.label}…` : busy ? '' : notice);
+        part('result').hidden = busy || !(run?.report || undecided);
+        part('stale').hidden = !stale;
+        setText(part('stale'), stale);
+        button('adopt').hidden = !undecided;
+        button('adopt').disabled = Boolean(busy || stale || !adoptable());
+        setText(button('discard'), undecided ? '放弃修订' : '清除报告');
+        // 调用期间不显示报告，也就没有逐条按钮。
+        for (const [index, fixable] of (!busy && run?.fixable || []).entries()) {
+            if (!fixable) continue;
+            const item = find(`[data-review-issue="${index}"]`);
+            if (item) item.disabled = Boolean(stale || blocked || missingModel('repair', settings));
+        }
+        refreshVersions(busy);
+    }
+
+    function refreshVersions(busy) {
+        const { text } = currentScene();
+        button('keep').disabled = !text;
+        button('restore').disabled = Boolean(busy || !selected || selected.text === text);
+        button('compare').hidden = !selected;
+        part('version-diff').hidden = !comparing || !selected;
+        // 展开时才计算差异，正文和所选版本都没变时沿用。
+        if (!comparing || !selected || compared?.version === selected && compared.text === text) return;
+        compared = { version: selected, text };
+        part('version-diff').innerHTML = `
+            <p class="writing-muted">还原后：<del>删除</del>　<ins>恢复</ins></p>
+            ${renderDiff(text, selected.text, '当前正文与所选版本的差异')}`;
+    }
+
+    function showError(message) {
+        part('error').innerHTML = message ? `<div class="writing-error" role="alert">${escapeHtml(message)}</div>` : '';
+    }
+
+    function showSteps() {
+        part('steps').innerHTML = renderReviewSteps(run?.steps || []);
+        stateChanged();
+    }
+
+    function showRun() {
+        const report = !active() && run?.report;
+        if (run) {
+            // 只允许替换唯一定位的原句。
+            run.fixable = (report?.status === 'fail' ? report.issues : []).map(({ quote }) => Boolean(quote)
+                && run.text.includes(quote) && run.text.indexOf(quote) === run.text.lastIndexOf(quote));
+        }
+        part('report').innerHTML = report ? renderReport(report, run.fixable)
+            : !active() && revised() ? '<p class="writing-director-hint is-warning">这份修订没有完成复检，仅供查看，不能采纳。</p>' : '';
+        part('candidate').innerHTML = !active() && revised() ? renderCandidate(run.original, run.text) : '';
+        showSteps();
+    }
+
+    function showVersions() {
+        const versions = readVersions(currentScene());
+        if (!versions.includes(selected)) selected = versions.at(-1) || null;
+        const select = field('version');
+        select.innerHTML = renderVersions(versions, selected);
+        select.hidden = !versions.length;
+        part('count').textContent = versions.length ? `${versions.length} / ${versionLimit}` : '暂无';
+        refresh();
+    }
+
+    function showSummary({ maxRounds, polish, models }) {
+        const custom = reviewModels.filter(([key]) => models[key]).length;
+        part('summary').textContent = [`${maxRounds} 轮`, polish ? '润色' : '不润色', custom ? `${custom} 项指定模型` : '默认模型'].join(' · ');
+    }
+
+    function showConnections() {
+        if (!work) return;
+        const { models } = readSettings(work.writing);
+        for (const [key] of reviewModels) {
+            find(`[data-review-model="${key}"]`).innerHTML = renderReviewConnections(view.connections, work.connectionId, models[key]);
+        }
+        refresh();
+    }
+
+    function showSettings() {
+        if (!work) return;
+        const settings = readSettings(work.writing);
+        for (const key of reviewChecks.keys()) check(key).checked = settings.checks.includes(key);
+        field('instructions').value = settings.instructions;
+        field('maxRounds').value = String(settings.maxRounds);
+        field('polish').checked = settings.polish;
+        showSummary(settings);
+        showConnections();
+    }
+
+    function dispose() {
+        // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
+        const current = run;
+        run = null;
+        if (!current) return;
+        current.stopping = true;
+        current.task?.stop();
+        current.wake?.();
+    }
+
+    function setWork(draft) {
+        dispose();
+        work = draft?.id ? draft : null;
+        notice = '';
+        selected = compared = null;
+        comparing = false;
+        if (!work) return;
+        showSettings();
+        showVersions();
+    }
+
+    function stoppedError() {
+        return Object.assign(new Error('已停止审稿。'), { stopped: true });
+    }
+
+    // 每一步都重新核对依据。结果未确认时停在这里等作者检查，整个流程不会重来。
+    async function generate(current, { kind, content, connectionId }) {
+        if (run !== current || current.stopping) throw stoppedError();
+        const stale = staleReason();
+        if (stale) throw Object.assign(new Error('审稿依据已变动，后续步骤没有继续。'), { outdated: true });
+        const step = { kind, state: 'running' };
+        current.steps.push(step);
+        current.label = kind === 'review' && current.steps.length > 1 ? '复检' : stepLabels[kind];
+        const task = api.createTask(work, { kind, content, connectionId, sceneId: current.sceneId });
+        current.task = task;
+        try {
+            while (true) {
+                current.phase = 'running';
+                showSteps();
+                try {
+                    const text = await task.run();
+                    if (run !== current || current.stopping) throw stoppedError();
+                    step.state = 'done';
+                    return text;
+                } catch (problem) {
+                    // 接口错误先转成中文说明，审稿流程不认识 HTTP 状态。
+                    if (problem.stopped || run !== current) throw stoppedError();
+                    if (!problem.unresolved) throw new Error(writingProblem(problem).message, { cause: problem });
+                    current.phase = 'unknown';
+                    showError(`${writingProblem(problem).message} 本次结果尚未确认，请点「检查状态」，不会重复生成。`);
+                    stateChanged();
+                    await new Promise(resolve => { current.wake = resolve; });
+                    current.wake = null;
+                    if (run === current) showError('');
+                }
+            }
+        } finally {
+            current.task = null;
+        }
+    }
+
+    function finishNotice({ mode, report }, rounds) {
+        if (report.status === 'pass') return revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。';
+        if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。';
+        const count = `${report.issues.length} 处问题`;
+        return mode === 'review' ? `发现 ${count}，可逐条返修。`
+            : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`;
+    }
+
+    async function start(mode, issue = undefined) {
+        const settings = readSettings(work.writing);
+        if (active() || blockReason(settings) || missingModel(mode, settings)) return;
+        // 逐条返修接着已有的稿件和报告做，其余都从当前正文开始。
+        if (issue ? run?.report?.status !== 'fail' || staleReason(settings) : revised()) return;
+        const scene = currentScene();
+        const text = issue ? run.text : scene.text;
+        const current = {
+            phase: 'running', mode, label: '准备', sceneId: scene.id, sceneTitle: scene.title,
+            original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: issue ? run.report : null,
+            fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
+        };
+        run = current;
+        notice = '';
+        showError('');
+        showRun();
+        // 作者点选单条就是要求修这一处，不受自动返修轮数为 0 的限制。
+        if (issue) settings.maxRounds = Math.max(1, settings.maxRounds);
+        try {
+            const result = await runReview({
+                mode, text, context: current.context, settings, issue: issue && { ...issue },
+                generate: spec => generate(current, spec),
+                onStep: ({ kind, text: value, report }) => {
+                    if (run !== current || current.stopping) return;
+                    // 中途失败时仍能查看已有的稿件，报告只对应它审过的那一版。
+                    if (typeof value === 'string' && value !== current.text) Object.assign(current, { text: value, report: null });
+                    if (report) {
+                        current.report = report;
+                        const step = current.steps.at(-1);
+                        if (step?.kind === kind) step.report = report;
+                    }
+                    showSteps();
+                },
+            });
+            if (run !== current) return;
+            if (current.stopping) throw stoppedError();
+            Object.assign(current, { text: result.text, report: result.report, complete: true });
+            notice = finishNotice(current, result.rounds);
+        } catch (problem) {
+            if (run !== current) return;
+            const stopped = problem.stopped || current.stopping;
+            const step = current.steps.at(-1);
+            if (step && !problem.outdated && (!stopped || step.state === 'running')) step.state = stopped ? 'stopped' : 'failed';
+            if (stopped) notice = '已停止，原稿没有改动。';
+            else showError(`${writingProblem(problem).message} 原稿没有改动。`);
+        } finally {
+            if (run === current) {
+                current.phase = 'ready';
+                current.stopping = false;
+                showRun();
+            }
+        }
+    }
+
+    function stop() {
+        if (!active() || run.stopping) return;
+        run.stopping = true;
+        run.task?.stop();
+        // 结果未确认时没有正在等待的请求，唤醒后由任务自行收尾。
+        run.wake?.();
+        stateChanged();
+    }
+
+    function resume() {
+        if (run?.phase !== 'unknown') return;
+        // 依据已变且提交未获确认时，只找回已受理的调用并停止，不重发旧请求。
+        if (!run.task.turn && staleReason()) stop();
+        else run.wake?.();
+    }
+
+    function clear(message) {
+        run = null;
+        notice = message;
+        showError('');
+        showRun();
+    }
+
+    function adopt() {
+        if (active() || !adoptable() || staleReason()) return;
+        const { text } = run;
+        clear('已采纳到草稿，原文已留版，请检查后保存作品。');
+        replaceText(text, '审修采纳前');
+    }
+
+    function restore() {
+        if (active() || !selected || selected.text === currentScene().text) return;
+        const { text } = selected;
+        notice = '已还原版本，还原前的正文已留版，请检查后保存作品。';
+        replaceText(text, '还原版本前');
+    }
+
+    function keep() {
+        if (!currentScene().text) return;
+        selected = recordVersion(currentScene(), '手动保留');
+        showVersions();
+        changed();
+    }
+
+    async function handleAction(action, target) {
+        if (!work) return;
+        if (['review', 'repair', 'polish'].includes(action)) await start(action);
+        else if (action === 'fix') {
+            const index = target.dataset.reviewIssue;
+            if (run?.fixable[index] === true) await start('repair', run.report.issues[index]);
+        } else if (action === 'stop') stop();
+        else if (action === 'resume') resume();
+        else if (action === 'adopt') adopt();
+        else if (action === 'discard' && !active()) clear(revised() ? '已放弃修订，正文没有改动。' : '');
+        else if (action === 'keep') keep();
+        else if (action === 'restore') restore();
+        else if (action === 'compare') {
+            comparing = !comparing;
+            target.setAttribute('aria-expanded', String(comparing));
+            refresh();
+        }
+    }
+
+    function handleField(target) {
+        if (!work) return;
+        const name = target.dataset.reviewField;
+        if (name === 'version') {
+            selected = readVersions(currentScene())[Number(target.value)] || null;
+            refresh();
+            return;
+        }
+        const settings = readSettings(work.writing);
+        if (name === 'check') settings.checks = [...reviewChecks.keys()].filter(key => check(key).checked);
+        else if (name === 'instructions') {
+            // 离开输入框时还会触发 change，内容没变不算修改。
+            if (settings.instructions === target.value) return;
+            settings.instructions = target.value;
+        } else if (name === 'maxRounds') settings.maxRounds = Number(target.value);
+        else if (name === 'polish') settings.polish = target.checked;
+        else if (name === 'model') settings.models[target.dataset.reviewModel] = target.value;
+        const { review } = work.writing;
+        work.writing.review = { ...(isObject(review) ? review : {}), ...settings };
+        showSummary(settings);
+        changed();
+    }
+
+    return {
+        setWork, refresh, showSettings, showConnections, showVersions, handleAction, handleField, dispose,
+        /** 正在等待模型。此时服务器不接受保存，也不能切换场景。 */
+        get generating() { return run?.phase === 'running'; },
+        get active() { return active(); },
+        /** 有未结束的调用、未处理的修订或待处理的问题。 */
+        get pending() { return Boolean(run && (active() || revised() || run.report && run.report.status !== 'pass')); },
+    };
+}

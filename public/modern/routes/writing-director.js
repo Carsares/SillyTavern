@@ -5,7 +5,7 @@ import { escapeHtml } from '../core/utils.js';
 
 // 一个作品同时只有一轮演绎。run 保存起稿时的正文和各步结果，采纳前不接触草稿。
 // phase：running 生成中，paused 等作者继续，unknown 结果未确认，ready 可采纳。
-export function createDirector({ find, api, view, adopt, pendingChanged }) {
+export function createDirector({ find, api, view, adopt, locked, pendingChanged }) {
     const part = name => find(`[data-director="${name}"]`);
     const field = name => find(`[data-director-field="${name}"]`);
     const button = action => find(`[data-director-action="${action}"]`);
@@ -40,6 +40,7 @@ export function createDirector({ find, api, view, adopt, pendingChanged }) {
     const discardable = () => Boolean(run && (!active() || run.phase === 'paused' && staleReason()));
 
     function blockReason() {
+        if (locked()) return locked();
         if (view.conflict) return '请先处理版本冲突。';
         if (view.busy === 'save') return '正在保存，完成后即可生成。';
         if (view.dirty) return '有未保存的修改。生成使用已保存的当前场景，请先保存作品。';

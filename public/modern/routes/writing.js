@@ -1,8 +1,10 @@
 import { newScene, newWork, writingProblem } from '../actions/writing.js';
+import { recordVersion } from '../actions/writing-versions.js';
 import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList } from '../components/writing.js';
 import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
 import { createDirector } from './writing-director.js';
+import { createReview } from './writing-review.js';
 import { createSourcePicker } from './writing-sources.js';
 
 const progress = {
@@ -12,6 +14,7 @@ const progress = {
     save: '正在保存…',
     compare: '正在读取服务器版本…',
 };
+const tabs = ['sources', 'director', 'review'];
 
 export function createWritingRoute(ctx) {
     let session;
@@ -52,7 +55,17 @@ function createWorkspace(ctx, ownerDocument) {
         draft: null, works: [], connections: [], busy: '', dirty: false,
         error: '', preview: null, conflict: false, remote: null,
     };
-    const director = createDirector({ find, api, view, adopt: adoptText, pendingChanged: guardUnload });
+    // 导演和审稿共用服务器上的一个调用名额，互相等待。director.refresh() 会带动审稿一起更新。
+    const director = createDirector({
+        find, api, view, adopt: adoptText,
+        locked: () => review.active ? '审稿还在进行，请等待完成或先停止。' : '',
+        pendingChanged: () => { guardUnload(); review.refresh(); },
+    });
+    const review = createReview({
+        find, api, view, replaceText, changed,
+        locked: () => director.active ? '导演还在推进场景，请等待完成或先停止。' : '',
+        stateChanged: () => director.refresh(),
+    });
     let unloadGuarded = false;
     let activeScene;
     let edits = 0;
@@ -96,9 +109,9 @@ function createWorkspace(ctx, ownerDocument) {
         event.returnValue = true;
     }
 
-    // 未保存的修改和未处理的生成结果共用一个离开提示。
+    // 未保存的修改、未处理的生成和审修结果共用一个离开提示。
     function guardUnload() {
-        const needed = view.dirty || director.pending;
+        const needed = view.dirty || director.pending || review.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
@@ -136,20 +149,32 @@ function createWorkspace(ctx, ownerDocument) {
         director.refresh();
     }
 
-    // 演绎以已保存的场景为准。等待模型时服务器不接受保存，整轮结束前也不切换场景。
-    function directorBlocks(action, blocked = director.generating) {
-        if (!blocked) return false;
-        ctx.showToast('导演还在推进这个场景', `请等待完成，或在「导演」中停止后再${action}。`);
+    // 演绎和审稿以已保存的场景为准。等待模型时服务器不接受保存，整轮结束前也不切换场景。
+    function taskBlocks(action, status = 'generating') {
+        const running = director[status] ? ['导演还在推进这个场景', '导演'] : review[status] ? ['审稿还在进行', '审稿'] : null;
+        if (!running) return false;
+        ctx.showToast(running[0], `请等待完成，或在「${running[1]}」中停止后再${action}。`);
         return true;
     }
 
-    function adoptText(value) {
+    // 整段替换正文前先留版，原文随时可以还原。
+    function replaceText(value, label) {
         const text = field('text');
+        const { scrollTop } = text;
+        recordVersion(activeScene, label);
         activeScene.text = value;
         text.value = value;
         showLength();
+        review.showVersions();
         changed();
         text.focus({ preventScroll: true });
+        text.setSelectionRange(0, 0);
+        text.scrollTop = scrollTop;
+    }
+
+    function adoptText(value) {
+        replaceText(value, '导演采纳前');
+        const text = field('text');
         text.setSelectionRange(value.length, value.length);
         text.scrollTop = text.scrollHeight;
     }
@@ -159,7 +184,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function showTab(name) {
-        for (const id of ['sources', 'director']) {
+        for (const id of tabs) {
             const tab = find(`[data-writing-tab="${id}"]`);
             const selected = id === name;
             tab.setAttribute('aria-selected', String(selected));
@@ -209,6 +234,7 @@ function createWorkspace(ctx, ownerDocument) {
     function showList() {
         setDirty(false);
         activeScene = null;
+        review.setWork(null);
         director.setWork(null);
         picker.update(null);
         Object.assign(view, { draft: null, error: '', conflict: false, remote: null, preview: null });
@@ -231,6 +257,7 @@ function createWorkspace(ctx, ownerDocument) {
         field('connection').innerHTML = renderConnections(view, ctx);
         showConnectionNote();
         director.showConnections();
+        review.showConnections();
     }
 
     async function loadConnections() {
@@ -277,6 +304,7 @@ function createWorkspace(ctx, ownerDocument) {
         page.innerHTML = work.id ? renderEditor(work, notices) : renderNewWork(work, ctx);
         field('brief').value = work.writing.brief;
         showScene();
+        review.setWork(work);
         director.setWork(work);
         picker.update(work);
         if (reuseConnections) showConnections();
@@ -312,7 +340,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     async function submit(action) {
-        if (view.busy || view.conflict || directorBlocks('保存')) return;
+        if (view.busy || view.conflict || taskBlocks('保存')) return;
         const { draft } = view;
         if (!draft.title.trim() || draft.title.length > 256) {
             const hint = find('#writing-title-error');
@@ -346,7 +374,7 @@ function createWorkspace(ctx, ownerDocument) {
     function chooseScene(selectedButton = null) {
         const { writing } = view.draft;
         const id = selectedButton?.dataset.writingScene;
-        if (id === writing.activeSceneId || directorBlocks('切换场景', director.active)) return;
+        if (id === writing.activeSceneId || taskBlocks('切换场景', 'active')) return;
         const text = field('text');
         scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
         if (!id) {
@@ -357,6 +385,7 @@ function createWorkspace(ctx, ownerDocument) {
             writing.activeSceneId = id;
         }
         showScene(selectedButton);
+        review.showVersions();
         changed();
         find('[data-writing-scene][aria-current="true"]').scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         if (!id) field('sceneTitle').select();
@@ -368,12 +397,14 @@ function createWorkspace(ctx, ownerDocument) {
         // 仅在用户看过差异并明确选择本地稿后更新基准。保存仍需匹配这个版本。
         draft.contentRevision = remote.contentRevision;
         draft.baseline = remote.baseline;
-        const { kind, brief, scenes, activeSceneId } = draft.writing;
-        draft.writing = { ...remote.writing, kind, brief, scenes, activeSceneId };
+        // 历史版本随场景保留。本地没有审稿设置时才沿用服务器上的。
+        const { kind, brief, scenes, activeSceneId, review: audit = remote.writing.review } = draft.writing;
+        draft.writing = { ...remote.writing, kind, brief, scenes, activeSceneId, ...(audit === undefined ? {} : { review: audit }) };
         if (draft.savedConnectionId === draft.connectionId) draft.connectionId = remote.connectionId;
         draft.savedConnectionId = remote.connectionId;
         Object.assign(view, { conflict: false, remote: null, error: '' });
         picker.update(draft);
+        review.showSettings();
         showConnections();
         updateFeedback();
     }
@@ -381,13 +412,15 @@ function createWorkspace(ctx, ownerDocument) {
     async function handleClick(event) {
         const target = event.target.closest('button');
         if (!target || !root.contains(target)) return false;
-        const { writingAction: action, writingOpen, writingScene, writingMore, writingRemove, writingTab, directorAction } = target.dataset;
+        const { writingAction: action, writingOpen, writingScene, writingMore, writingRemove, writingTab, directorAction, reviewAction } = target.dataset;
         if (target.hasAttribute('data-writing-source-link')) {
             state.query = '';
             return false; // 交给 Modern 现有的资源跳转处理器。
         }
         if (directorAction) {
             await director.handleAction(directorAction);
+        } else if (reviewAction) {
+            await review.handleAction(reviewAction, target);
         } else if (writingTab) {
             showTab(writingTab);
         } else if (writingOpen) {
@@ -407,8 +440,10 @@ function createWorkspace(ctx, ownerDocument) {
         } else if (action === 'refresh') {
             await loadWorks();
         } else if (action === 'back') {
-            if (directorBlocks('离开')) return;
-            const losing = [view.dirty && '未保存的内容', director.pending && '未采纳的生成结果'].filter(Boolean).join('和');
+            if (taskBlocks('离开')) return;
+            const losing = [
+                view.dirty && '未保存的内容', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
+            ].filter(Boolean).join('和');
             if (losing && !window.confirm(`作品还有${losing}，确定放弃并返回列表吗？`)) return;
             showList();
             root.scrollIntoView?.({ block: 'start' });
@@ -418,7 +453,7 @@ function createWorkspace(ctx, ownerDocument) {
                 view.error = '请对照服务器版本，选择要保留的内容。';
             });
         } else if (action === 'use-remote') {
-            if (director.generating) return;
+            if (taskBlocks('载入服务器版本')) return;
             if (window.confirm('载入服务器版本将替换本页所有未保存的修改，确定继续吗？')) showWork(view.remote);
         } else if (action === 'keep-local') {
             keepLocal();
@@ -433,6 +468,7 @@ function createWorkspace(ctx, ownerDocument) {
         const { writingSearch, writingField: name } = target.dataset;
         if (writingSearch === 'works') return showWorks();
         if (writingSearch) return picker.showOptions(writingSearch);
+        if (target.dataset.reviewField === 'instructions') return review.handleField(target);
         if (!name || !view.draft) return false;
         const { draft } = view;
         const value = target.value;
@@ -458,8 +494,9 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleChange({ target }) {
-        const { writingField, writingSource, directorField, directorCast } = target.dataset;
+        const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
+        if (reviewField) return review.handleField(target);
         if (directorField || directorCast !== undefined) return director.handleChange(target);
         if (writingSource) return picker.select(writingSource, target.value, target.checked);
         if (writingField === 'connection') {
@@ -467,6 +504,7 @@ function createWorkspace(ctx, ownerDocument) {
             view.draft.connectionId = target.value.startsWith('agent:') ? target.value.slice(6) : '';
             showConnectionNote();
             director.showConnections();
+            review.showConnections();
         } else if (writingField === 'kind') {
             view.draft.writing.kind = target.value;
         } else {
@@ -479,7 +517,8 @@ function createWorkspace(ctx, ownerDocument) {
         const tab = event.target.dataset?.writingTab;
         if (tab && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
             event.preventDefault();
-            const next = tab === 'director' ? 'sources' : 'director';
+            const step = event.key === 'ArrowRight' ? 1 : -1;
+            const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
             showTab(next);
             find(`[data-writing-tab="${next}"]`).focus();
             return;
@@ -490,6 +529,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function dispose() {
+        review.dispose();
         director.dispose();
         setDirty(false);
     }

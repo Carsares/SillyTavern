@@ -1,41 +1,9 @@
 import { expect } from '@playwright/test';
 import { gotoModern } from './modern-test-utils.js';
-import { test } from './modern-writing-fixture.js';
+import { button, connection, createWork, expectSubmission, field, saveWork, startWork, test } from './modern-writing-fixture.js';
 
 test.describe.configure({ mode: 'default', timeout: 20000 });
 test.use({ serviceWorkers: 'block' });
-
-const button = (page, name) => page.getByRole('button', { name, exact: true });
-const field = (page, name) => page.getByRole('textbox', { name, exact: true });
-const connection = page => page.getByRole('combobox', { name: '模型连接' });
-
-async function startWork(page, title) {
-    await gotoModern(page, 'writing', '创作工作台');
-    await button(page, '新建作品').click();
-    await field(page, '作品标题').fill(title);
-}
-
-async function createWork(page, writing, expectedAttempts = 1) {
-    await button(page, '创建作品').click();
-    await expect(button(page, '保存作品')).toBeVisible();
-    expect(writing.requests.creates).toHaveLength(expectedAttempts);
-    const works = writing.store.listConversations().filter(item => item.settings.writing);
-    expect(works).toHaveLength(1);
-    return works[0];
-}
-
-async function expectSubmission(page, action, endpoint, status) {
-    const [response] = await Promise.all([
-        page.waitForResponse(result => result.url().endsWith(endpoint)),
-        button(page, action).click(),
-    ]);
-    expect(response.status()).toBe(status);
-}
-
-async function saveWork(page) {
-    await expectSubmission(page, '保存作品', '/commands', 200);
-    await expect(page.locator('[data-writing-status]')).toContainText('已保存');
-}
 
 test('creates a handwritten work, saves both scenes and reopens the active one from the account', async ({ page, writing }) => {
     writing.store.createConversation({ title: '普通 Agent 会话' });
@@ -380,7 +348,43 @@ test('composes as narrator on a narrow screen and appends only the accepted prev
     const snapshot = writing.store.getConversation(work.id);
     expect(snapshot.conversation.settings.connectionId).toBe(work.settings.connectionId);
     expect(snapshot.conversation.settings.writing.scenes[0].text).toBe(`${opening}\n\n${story}`);
+    expect(snapshot.conversation.settings.writing.scenes[0].versions).toEqual([expect.objectContaining({ text: opening })]);
     expect(snapshot.messages).toEqual([]);
+});
+
+async function selectRotation(page) {
+    await actor(page).selectOption({ label: '多人轮换' });
+    await page.getByRole('checkbox', { name: 'Alice Fixture' }).check();
+    await page.getByRole('checkbox', { name: 'Bruno Fixture' }).check();
+    await page.getByRole('checkbox', { name: '叙述者' }).uncheck();
+}
+
+test('invalidates a pending preview on brief edit and restarts rotation in the same scene after discard', async ({ page, writing }) => {
+    const work = await openDirector(page, writing, { cast: true });
+    const [alice] = writing.store.getResource(work.settings.groupId).data.members;
+    const sceneId = work.settings.writing.activeSceneId;
+    const revisedBrief = '全篇只写守塔人的所见所闻。';
+    const discarded = '他已登上远处的客船。';
+    writing.model.reply(discarded, '她看见灯光闪了两下。');
+    await selectRotation(page);
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText(discarded);
+    await expect(button(page, '采纳')).toBeEnabled();
+    await page.getByRole('tab', { name: '资料' }).click();
+    await field(page, '创作简述').fill(revisedBrief);
+    await page.getByRole('tab', { name: '导演' }).click();
+    await expect(page.getByText(/已过时，不能采纳/)).toBeVisible();
+    await expect(button(page, '采纳')).toBeDisabled();
+    await button(page, '放弃').click();
+    await saveWork(page);
+    await expect(actor(page)).toHaveValue('rotate');
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('她看见灯光闪了两下。');
+    const firstStep = { kind: 'direct', actorId: alice, sceneId };
+    expect(writing.requests.turns.map(turn => turn.writingTask)).toEqual([firstStep, firstStep]);
+    expect(writing.requests.turns[1].content).toContain(revisedBrief);
+    expect(writing.requests.turns[1].content).not.toContain(discarded);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
 });
 
 test('rotates actors across steps and uses the intervening direction and earlier preview', async ({ page, writing }) => {
@@ -389,10 +393,7 @@ test('rotates actors across steps and uses the intervening direction and earlier
     const lines = ['她把信压在航海图下。', '他伸手移开了航海图。'];
     const change = '让他发现信角露了出来。';
     writing.model.reply(...lines);
-    await actor(page).selectOption({ label: '多人轮换' });
-    await page.getByRole('checkbox', { name: 'Alice Fixture' }).check();
-    await page.getByRole('checkbox', { name: 'Bruno Fixture' }).check();
-    await page.getByRole('checkbox', { name: '叙述者' }).uncheck();
+    await selectRotation(page);
     const steps = page.getByRole('spinbutton', { name: '连续步数' });
     await expect(steps).toHaveAttribute('min', '1');
     await expect(steps).toHaveAttribute('max', '6');
@@ -519,7 +520,7 @@ test('keeps local edits made during generation and requires saving before the ne
     await expect(button(page, '推进一步')).toBeDisabled();
     await expect(button(page, '采纳')).toBeDisabled();
     await button(page, '放弃').click();
-    await expect(page.getByText(/请先保存作品/)).toBeVisible();
+    await expect(page.getByRole('tabpanel', { name: '导演' }).getByText(/请先保存作品/)).toBeVisible();
     await expect(button(page, '推进一步')).toBeDisabled();
     await expect(page.locator('[data-writing-status]')).toContainText('未保存');
     expectSavedWorkUnchanged(writing, work);

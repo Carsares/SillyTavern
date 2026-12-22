@@ -2,6 +2,7 @@ import { writingKinds } from '../actions/writing.js';
 import { getEffectiveConnection } from '../core/connection-labels.js';
 import { escapeHtml, formatDate, formatNumber, normalizeText } from '../core/utils.js';
 import { renderDirector } from './writing-director.js';
+import { renderReview } from './writing-review.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
 
 const backButton = `
@@ -184,6 +185,7 @@ export function renderEditor(work, notices) {
                 <div class="segmented-control writing-tabs" role="tablist" aria-label="创作工具">
                     <button type="button" class="active" role="tab" id="writing-tab-sources" data-writing-tab="sources" aria-controls="writing-panel-sources" aria-selected="true">资料</button>
                     <button type="button" role="tab" id="writing-tab-director" data-writing-tab="director" aria-controls="writing-panel-director" aria-selected="false" tabindex="-1">导演</button>
+                    <button type="button" role="tab" id="writing-tab-review" data-writing-tab="review" aria-controls="writing-panel-review" aria-selected="false" tabindex="-1">审稿</button>
                 </div>
                 <div role="tabpanel" id="writing-panel-sources" aria-labelledby="writing-tab-sources">
                     <details open>
@@ -197,12 +199,13 @@ export function renderEditor(work, notices) {
                     </details>
                 </div>
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
+                <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden>${renderReview()}</div>
             </aside>
         </div>`;
 }
 
 export function renderConflict(remote) {
-    if (!remote) return `<button type="button" class="secondary-button" data-writing-action="compare">查看最新版本</button>`;
+    if (!remote) return '<button type="button" class="secondary-button" data-writing-action="compare">查看最新版本</button>';
     return `
         <details class="writing-compare" open>
             <summary>服务器版本 v${remote.contentRevision} · ${escapeHtml(remote.title)} · ${writingKinds.get(remote.writing.kind)}</summary>

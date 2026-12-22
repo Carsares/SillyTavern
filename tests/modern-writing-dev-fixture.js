@@ -11,10 +11,10 @@ import express from 'express';
 import webpack from 'webpack';
 
 export default defineConfig({
-    testMatch: /modern-writing\.e2e\.js$/,
+    testMatch: /modern-writing(?:-review)?\.e2e\.js$/,
     workers: 1,
     retries: 0,
-    globalTimeout: 90000,
+    globalTimeout: 180000,
     outputDir: join(tmpdir(), `modern-writing-results-${process.pid}`),
     use: {
         headless: true,

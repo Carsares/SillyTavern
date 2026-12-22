@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { write as writeCard } from '../src/character-card-parser.js';
 import { createRouter } from '../src/conversation/api/index.js';
 import { createConversationServices } from '../src/conversation/composition/index.js';
 import { createWorkspaceRouter } from '../src/conversation/workspace-resources.js';
-import { createModernResourceFixture, mockModernWorkspace } from './modern-test-utils.js';
+import { createModernResourceFixture, gotoModern, mockModernWorkspace } from './modern-test-utils.js';
 
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==', 'base64');
 const api = '/api/conversation/v1';
@@ -108,6 +109,7 @@ function createWritingServer(directories, services) {
 // Only the conversation API hits the throwaway account. Run its normal services
 // with an in-process model and block all provider traffic.
 export const test = base.extend({
+    // eslint-disable-next-line no-empty-pattern -- Playwright requires object destructuring even for a worker fixture without dependencies.
     writingOrigin: [async ({}, use, { project }) => {
         if (project.use.baseURL) return use(project.use.baseURL);
         const { serveModernAssets } = await import('./modern-writing-dev-fixture.js');
@@ -181,8 +183,8 @@ export const test = base.extend({
                 configureWorkspaceModel: () => configureWorkspaceModel(root, fixture.settings),
                 loseNextCreateResponse: () => { loseCreateResponse = true; },
             });
-            expect(errors).toEqual([]);
-            expect(Object.values(fixture.requests).flat()).toEqual([]);
+            assert.deepStrictEqual(errors, []);
+            assert.deepStrictEqual(Object.values(fixture.requests).flat(), []);
         } finally {
             // Keep interception in place until the page stops issuing background reads.
             try {
@@ -198,3 +200,35 @@ export const test = base.extend({
         }
     },
 });
+
+export const button = (page, name) => page.getByRole('button', { name, exact: true });
+export const field = (page, name) => page.getByRole('textbox', { name, exact: true });
+export const connection = page => page.getByRole('combobox', { name: '模型连接' });
+
+export async function startWork(page, title) {
+    await gotoModern(page, 'writing', '创作工作台');
+    await button(page, '新建作品').click();
+    await field(page, '作品标题').fill(title);
+}
+
+export async function createWork(page, writing, expectedAttempts = 1) {
+    await button(page, '创建作品').click();
+    await expect(button(page, '保存作品')).toBeVisible();
+    expect(writing.requests.creates).toHaveLength(expectedAttempts);
+    const works = writing.store.listConversations().filter(item => item.settings.writing);
+    expect(works).toHaveLength(1);
+    return works[0];
+}
+
+export async function expectSubmission(page, action, endpoint, status) {
+    const [response] = await Promise.all([
+        page.waitForResponse(result => result.url().endsWith(endpoint)),
+        button(page, action).click(),
+    ]);
+    expect(response.status()).toBe(status);
+}
+
+export async function saveWork(page) {
+    await expectSubmission(page, '保存作品', '/commands', 200);
+    await expect(page.locator('[data-writing-status]')).toContainText('已保存');
+}

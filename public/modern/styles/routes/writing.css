@@ -485,12 +485,103 @@
     accent-color: var(--accent);
 }
 
-#writing-panel-director :is(p, .writing-error) {
+:is(#writing-panel-director, #writing-panel-review) :is(p, .writing-error) {
     margin: 0;
 }
 
-#writing-panel-director :is([data-director="hint"], [data-director="error"]):empty {
+#writing-panel-director :is([data-director="hint"], [data-director="error"]):empty,
+#writing-panel-review [data-review]:not([role="status"]):empty {
     display: none;
+}
+
+.writing-audit-checks {
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+}
+
+.writing-settings .writing-audit-more {
+    margin-top: 0;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+.writing-audit-steps,
+.writing-audit-issues {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+}
+
+.writing-audit-steps li {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-audit-title {
+    margin: 0 0 8px;
+    font-size: 14px;
+}
+
+.writing-audit-status {
+    margin-left: 6px;
+    color: var(--warning);
+    font-size: 12px;
+}
+
+.writing-audit-status.is-pass {
+    color: var(--success);
+}
+
+.writing-audit-status.is-fail {
+    color: var(--danger);
+}
+
+.writing-audit-issues li {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.writing-audit-issues :is(blockquote, p) {
+    white-space: pre-wrap;
+}
+
+.writing-audit-issues blockquote {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 3px solid var(--accent);
+}
+
+[data-review="candidate"]:not(:empty) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+}
+
+.writing-audit-diff {
+    white-space: pre-wrap;
+}
+
+#writing-panel-review del {
+    background: color-mix(in srgb, var(--danger) 16%, transparent);
+    text-decoration-color: var(--danger);
+}
+
+#writing-panel-review ins {
+    background: color-mix(in srgb, var(--success) 20%, transparent);
+    text-decoration-color: var(--success);
+}
+
+.writing-audit-fold {
+    color: var(--text-muted);
+    font-size: 12px;
 }
 
 .writing-director-hint {
@@ -622,9 +713,9 @@
     }
 }
 
-/* 窄屏使用导演时压低正文区，让操作留在稿件旁边。 */
+/* 窄屏使用导演或审稿时压低正文区，让操作留在稿件旁边。 */
 @container writing (max-width: 760px) {
-    .writing-editor:has(#writing-panel-director:not([hidden])) .writing-manuscript {
+    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review):not([hidden])) .writing-manuscript {
         height: max(260px, 42dvh);
     }
 }
