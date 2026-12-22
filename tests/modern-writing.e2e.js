@@ -256,7 +256,7 @@ const stopAt = '听到第三声船笛就停笔。';
 const actor = page => page.getByRole('combobox', { name: '由谁推进' });
 const preview = page => page.getByRole('group', { name: '预览正文' });
 
-async function openDirector(page, writing, { cast = false, connected = true } = {}) {
+async function openDirector(page, writing, { cast = false, connected = true, timing = false } = {}) {
     const agent = connected && writing.addAgentConnection();
     await startWork(page, '海雾来信');
     if (agent) await connection(page).selectOption(`agent:${agent.id}`);
@@ -268,6 +268,13 @@ async function openDirector(page, writing, { cast = false, connected = true } = 
         await page.getByRole('checkbox', { name: /Alice Fixture/ }).check();
         await page.getByRole('checkbox', { name: /Bruno Fixture/ }).check();
         await page.getByRole('checkbox', { name: '港口志' }).check();
+    }
+    if (timing) {
+        await page.getByRole('checkbox', { name: '潮汐表' }).check();
+        await expectSubmission(page, '预检素材', '/writing/preview', 422);
+        await page.getByRole('checkbox', { name: /按采纳步数计时/ }).check();
+        await expectSubmission(page, '预检素材', '/writing/preview', 200);
+        expect(writing.requests.previews.at(-1).useWritingTiming).toBe(true);
     }
     const work = await createWork(page, writing);
     await page.getByRole('tab', { name: '导演' }).click();
@@ -545,4 +552,54 @@ test('explains the missing model and leaves a handwritten work editable', async 
     expect(writing.store.getConversation(work.id).conversation.settings.writing.scenes[0].text).toBe('我自己写完了这个故事。');
     expect(writing.requests.turns).toEqual([]);
     expect(writing.model.calls).toEqual([]);
+});
+
+test('advances writing time and rotation only on adoption and resumes both after reopening', async ({ page, writing }) => {
+    test.setTimeout(45000);
+    const work = await openDirector(page, writing, { cast: true, timing: true });
+    const [alice, bruno] = writing.store.getResource(work.settings.groupId).data.members;
+    const settings = () => writing.store.getConversation(work.id).conversation.settings;
+    const { creates, turns, completed } = writing.requests;
+    expect(creates[0].useWritingTiming).toBe(true);
+    const lines = ['她拆开了信封。', '他问起落款。', '她摇了摇头。'];
+    writing.model.reply('废稿。', ...lines, '他推开窗。');
+    await selectRotation(page);
+    await field(page, '导演指令').fill(direction);
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('废稿。');
+    expect(JSON.stringify(writing.model.calls[0].messages)).toContain('潮汐表的灯塔');
+    expect(completed[0].writingWorldInfo.turnIndex).toBe(1);
+    expect(Object.keys(completed[0].writingWorldInfo.state)).toHaveLength(1);
+    await button(page, '放弃').click();
+
+    await page.getByRole('spinbutton', { name: '连续步数' }).fill('3');
+    await button(page, '连续演绎').click();
+    await expect(preview(page).locator('article p')).toHaveText(lines);
+    expect(turns.map(item => item.writingTask.actorId)).toEqual([alice, alice, bruno, alice]);
+    expect(turns.map(item => item.writingTask.previousTurnId)).toEqual([undefined, undefined, completed[1].id, completed[2].id]);
+    expect(completed.map(turn => turn.writingWorldInfo.turnIndex)).toEqual([1, 1, 2, 3]);
+    expect(settings().writing).toEqual(work.settings.writing);
+    await button(page, '采纳').click();
+    const adopted = [opening, ...lines].join('\n\n');
+    await expect(field(page, '场景正文')).toHaveValue(adopted);
+    expect(settings().writing).toEqual(work.settings.writing);
+    await saveWork(page);
+    const worldInfo = completed[3].writingWorldInfo;
+    expect(settings().writing).toMatchObject({ worldInfo, scenes: [{ text: adopted, progress: { rotation: 3 }, worldInfo }] });
+    expect(settings().worldInfo).toEqual(work.settings.worldInfo);
+
+    await gotoModern(page, 'writing', '创作工作台');
+    await page.locator(`[data-writing-open="${work.id}"]`).click();
+    await expect(field(page, '场景正文')).toHaveValue(adopted);
+    await page.getByRole('tab', { name: '导演' }).click();
+    await selectRotation(page);
+    await field(page, '导演指令').fill(direction);
+    await button(page, '推进一步').click();
+    await expect(preview(page)).toContainText('他推开窗。');
+    expect(turns.at(-1).writingTask.actorId).toBe(bruno);
+    expect(turns.at(-1).writingTask.previousTurnId).toBeUndefined();
+    expect(completed.at(-1).writingWorldInfo.turnIndex).toBe(4);
+    await button(page, '放弃').click();
+    expect(settings().writing.worldInfo).toEqual(worldInfo);
+    expect(settings().worldInfo).toEqual(work.settings.worldInfo);
 });

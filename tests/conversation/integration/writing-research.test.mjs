@@ -178,3 +178,53 @@ test('unsafe links and out-of-work research references reject the entire manuscr
     }
     await save({ brief: '不应写入', research: { ...research, aliases: [{ actorId: outsider.id, label: '旅客' }] } }, 'aliases');
 });
+
+test('scene memories follow author confirmation, audience and scene order across branch switches', async t => {
+    const { lin, shen, research, save, run, unchanged } = await fixture(t);
+    const memory = { text: '红伞夹层有一张底片。', sourceText: station.text, visibleTo: [shen] };
+    const progress = { rotation: 1, location: '北站三楼', relationships: '师生失和', notes: '银匙已丢失' };
+    const first = { ...station, memory, progress };
+    const future = { id: 'exit', title: '出站', text: '未来正文', progress: { ...progress, location: '南站地下室' },
+        memory: { text: '终点暗号', sourceText: '未来正文', visibleTo: null } };
+    const current = { ...office, memory: { text: '本场暗号', sourceText: office.text, visibleTo: null } };
+    const main = { kind: 'fanfic', brief: '追查失物', scenes: [first, current, future], activeSceneId: office.id,
+        research: { ...research, facts: [original] } };
+    const side = { ...structuredClone(main), brief: '名片支线私稿', research };
+    side.scenes[0].memory.text = '名片背面写着邮编。';
+    side.scenes[0].progress.notes = '已取得皮箱';
+    const at = '2026-12-01T00:00:00.000Z';
+    const checkpoint = { id: 'backup', branchId: 'side', name: '存档', at, data: { ...side, brief: '存档密语' } };
+    const timeline = { id: 'main', name: '主线', branches: [{ id: 'side', name: '支线', at, data: side }], checkpoints: [checkpoint] };
+    await save({ ...main, timeline });
+    const actor = await run('direct', lin);
+    assert.match(actor, /林舟只知道来客姓沈/);
+    assert.doesNotMatch(actor, /沈遥|名片|底片|北站三楼|师生失和|银匙|暗号|未来正文|南站地下室|存档密语/);
+    const owner = await run('direct', shen);
+    assert.match(owner, /底片/);
+    assert.doesNotMatch(owner, /名片|北站三楼|师生失和|银匙|暗号|未来正文|南站地下室|存档密语/);
+    for (const kind of ['compose', 'review']) {
+        const prompt = await run(kind);
+        for (const detail of ['底片', progress.location, progress.relationships, progress.notes]) assert.ok(prompt.includes(detail), detail);
+        assert.match(prompt, /记忆知情范围[^\n]*沈遥/);
+        assert.doesNotMatch(prompt, /名片|皮箱|暗号|未来正文|南站地下室|存档密语/);
+    }
+
+    await save({ ...side, timeline: { id: 'side', name: '支线', branches: [{ id: 'main', name: '主线', at, data: main }], checkpoints: [checkpoint] } });
+    assert.match(await run('direct', lin), /林舟曾看过沈遥名片/);
+    const alternate = await run('review');
+    assert.match(alternate, /邮编/);
+    assert.doesNotMatch(alternate, /底片|银匙|存档密语/);
+    await save({ ...main, timeline });
+    assert.doesNotMatch(await run('direct', lin), /名片|邮编|皮箱/);
+
+    const edited = { ...first, text: '两人在雨中相遇。' };
+    await save({ scenes: [edited, current, future] });
+    assert.doesNotMatch(await run('direct', shen), /底片/);
+    assert.doesNotMatch(await run('review'), /底片/);
+    for (const visibleTo of [[], null]) {
+        await save({ scenes: [{ ...edited, memory: { ...memory, sourceText: edited.text, visibleTo } }, current, future] });
+        assert.equal((await run('direct', lin)).includes('底片'), visibleTo === null);
+        assert.match(await run('direct'), /底片/);
+    }
+    await unchanged();
+});

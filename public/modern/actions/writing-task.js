@@ -28,11 +28,14 @@ function requestId() {
  *   其他              调用已明确失败，应新建任务重试。
  * @param {{ request: Function, readSnapshot: Function, isCurrent: Function }} api
  * @param {string} workId
- * @param {{ kind: string, sceneId: string, actorId?: string, connectionId?: string, content: string }} spec
+ * @param {{ kind: string, sceneId: string, actorId?: string, previousTurnId?: string, connectionId?: string, content: string }} spec
  */
 export function createWritingTask({ request, readSnapshot, isCurrent }, workId, spec, { pollMs = 750 } = {}) {
     const { content, kind, sceneId, actorId, connectionId } = spec;
-    const writingTask = { kind, sceneId, ...(actorId ? { actorId } : {}), ...(connectionId ? { connectionId } : {}) };
+    const writingTask = {
+        kind, sceneId, ...(actorId ? { actorId } : {}), ...(connectionId ? { connectionId } : {}),
+        ...(spec.previousTurnId ? { previousTurnId: spec.previousTurnId } : {}),
+    };
     const turnPath = id => `/turns/${encodeURIComponent(id)}`;
     let body = null;
     let turn = null;

@@ -1,3 +1,4 @@
+import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
 import { appendDraft, directorContent } from '../actions/writing-director.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
@@ -16,8 +17,6 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
     let loading = false;
     let loadError = '';
     let opened = false;
-    let turns = 0;
-    let turnScene = '';
     let notice = '';
     let error = '';
 
@@ -151,8 +150,6 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         characters = null;
         opened = false;
         loadError = notice = '';
-        turns = 0;
-        turnScene = '';
         if (!work) return;
         showError('');
         showActors();
@@ -197,6 +194,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         current.label = compose ? '短篇' : `第 ${current.steps.length + 1} 步 · ${actor?.name || '叙述者'}`;
         current.task = api.createTask(work, {
             kind: compose ? 'compose' : 'direct', sceneId: current.scene.id, actorId: actor?.id,
+            previousTurnId: current.previousTurnId,
             connectionId: field('connection').value, content,
         });
     }
@@ -217,6 +215,8 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
                     refresh();
                 });
                 if (run !== current) return;
+                current.previousTurnId = current.task.turn?.id;
+                current.worldInfo = current.task.turn?.writingWorldInfo;
                 current.steps.push({ label: current.label, text });
                 current.task = null;
                 current.live = '';
@@ -264,10 +264,10 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         }
         const { id, title, text } = currentScene();
         // 未采纳的步骤继续累积，新一步能看到前面的稿子。
-        // 换场景后从第一位重新轮换。轮次在采纳时才推进，放弃后仍从 firstTurn 重来。
+        // 各个场景独立轮换。轮次在采纳时才推进，放弃后仍从 firstTurn 重来。
         run ||= {
             scene: { id, title, text }, revision: work.contentRevision,
-            firstTurn: turnScene === id ? turns : 0, steps: [], live: '', task: null,
+            firstTurn: sceneProgress(currentScene()).rotation, steps: [], live: '', task: null,
         };
         Object.assign(run, { mode, total, remaining: total, stopping: false });
         await advance();
@@ -308,10 +308,15 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         else if (action === 'discard' && discardable()) clear('已放弃，正文没有改动。');
         else if (action === 'adopt' && run?.steps.length && !active() && !staleReason()) {
             const text = appendDraft(run.scene.text, run.steps);
-            turnScene = run.scene.id;
-            turns = run.firstTurn + (run.mode === 'compose' ? 0 : run.steps.length);
-            clear('已加入草稿，请检查后保存作品。');
-            adopt(text);
+            const updates = {};
+            if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
+            if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
+            try {
+                adopt(text, updates);
+                clear('已加入草稿，请检查后保存作品。');
+            } catch (problem) {
+                showError(problem.message);
+            }
         }
     }
 

@@ -2,7 +2,7 @@ import { validateMediaReferences } from './media.js';
 import { CONNECTION_SETTING_KEYS, auxiliaryConnectionIds } from './references.js';
 import { initializeDatabase, unitOfWork, materialize, UNIT, ENTITY_TABLES } from './persistence.js';
 import { validateBackup as validateBackupData, validateAttachment } from './backup.js';
-import { checkWritingUpdate } from '../workspace/validation.js';
+import { checkStoredWriting, checkWritingUpdate } from '../workspace/validation.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -254,6 +254,9 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             applyEffects(c, t.type === 'group' ? t.pendingEffects : result.effects);
             c.settings.worldInfo = { ...c.settings.worldInfo, turnIndex: t.turnIndex + 1 };
         }
+        if (success && t.type === 'auxiliary' && ['direct', 'compose'].includes(t.request.writingTask?.kind) && result.writingWorldInfo) {
+            t.writingWorldInfo = copy(result.writingWorldInfo);
+        }
         Object.assign(t, redact({ status: result.status, content, reasoning: result.reasoning ?? t.reasoning, usage: result.usage ?? t.usage, error: result.error, completedAt: now() }));
         c.activeTurnId = null;
         const memoryBeforeRelease = c.memoryRevision;
@@ -273,6 +276,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         return r;
     };
     const createConversation = (s, { title = '', settings = {}, resourceRefs = [] } = {}) => {
+        if (settings.writing !== undefined) checkStoredWriting(settings, rid => resource(s, rid));
         const c = { id: id(), title, contentRevision: 0, memoryRevision: 0, activeTurnId: null, resourceRefs: copy(resourceRefs), explicitResourceRefs: copy(resourceRefs),
             settings: { ...copy(settings), worldInfo: { ...copy(settings.worldInfo ?? {}), turnIndex: 0 } }, createdAt: now() };
         s.conversations[c.id] = c;

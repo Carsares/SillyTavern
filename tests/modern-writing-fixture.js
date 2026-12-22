@@ -14,7 +14,7 @@ import { createModernResourceFixture, gotoModern, mockModernWorkspace } from './
 
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==', 'base64');
 const api = '/api/conversation/v1';
-const books = ['港口志', '航线图', 'ModernLore', '正则词条'];
+const books = ['港口志', '航线图', 'ModernLore', '正则词条', '潮汐表'];
 const modelUrl = 'http://127.0.0.1:9/v1';
 
 function addAgentConnection(resources, name = '合成写作连接', model = 'fake-agent') {
@@ -89,6 +89,7 @@ async function prepareSources(root, fixture) {
     }
     for (const name of books) {
         const entry = { key: ['灯塔'], content: `${name}的灯塔`, position: 1, use_regex: name === '正则词条' };
+        if (name === '潮汐表') Object.assign(entry, { sticky: 2, cooldown: 3 });
         await writeFile(join(directories.worlds, `${name}.json`), JSON.stringify({ entries: { 0: entry } }));
     }
     await writeFile(join(root, 'settings.json'), JSON.stringify(fixture.settings));
@@ -140,7 +141,7 @@ export const test = base.extend({
             await once(server, 'listening');
             const origin = `http://127.0.0.1:${server.address().port}`;
             const appOrigin = new URL(baseURL).origin;
-            const requests = { previews: [], creates: [], commands: [], opens: [], turns: [], reads: [], stops: [] };
+            const requests = { previews: [], creates: [], commands: [], opens: [], turns: [], reads: [], completed: [], stops: [] };
             let loseCreateResponse = false;
             page.on('pageerror', error => errors.push(error.message));
             page.on('response', response => {
@@ -164,15 +165,20 @@ export const test = base.extend({
                 if (url.origin !== appOrigin) return route.fallback();
                 const { pathname, search } = url;
                 const path = pathname.slice(api.length);
+                const readTurn = request.method() === 'GET' && /^\/turns\/[^/]+$/.test(path);
                 if (request.method() === 'GET' && /^\/conversations\/[^/]+$/.test(path)) requests.opens.push(path.split('/').pop());
                 else if (request.method() === 'POST' && path === '/workspace/writing/preview') requests.previews.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/create') requests.creates.push(request.postDataJSON());
                 else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/commands$/.test(path)) requests.commands.push(request.postDataJSON());
                 else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/turns$/.test(path)) requests.turns.push(request.postDataJSON());
-                else if (request.method() === 'GET' && /^\/turns\/[^/]+$/.test(path)) requests.reads.push(path.split('/')[2]);
+                else if (readTurn) requests.reads.push(path.split('/')[2]);
                 else if (request.method() === 'POST' && /^\/turns\/[^/]+\/stop$/.test(path)) requests.stops.push(path.split('/')[2]);
                 else if (request.method() !== 'GET' || !['/conversations', '/resources'].includes(path)) return route.fallback();
                 const response = await route.fetch({ url: origin + pathname + search, maxRedirects: 0, timeout: 5000 });
+                if (readTurn && response.ok()) {
+                    const turn = await response.json();
+                    if (turn.status === 'completed') requests.completed.push(turn);
+                }
                 if (loseCreateResponse && path === '/workspace/writing/create' && response.ok()) {
                     loseCreateResponse = false;
                     return route.abort();

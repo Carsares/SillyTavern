@@ -90,6 +90,7 @@ function creationBody(draft) {
     const { kind, brief, sources, scenes, activeSceneId } = draft.writing;
     return {
         schemaVersion: SCHEMA_VERSION,
+        ...(draft.useWritingTiming ? { useWritingTiming: true } : {}),
         title: draft.title,
         characterIds: sources.characterIds,
         worldbookIds: sources.worldbookIds,

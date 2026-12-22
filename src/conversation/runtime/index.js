@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
-import { prepareWritingTask } from './writing.js';
+import { prepareWritingTask, writingCandidate } from './writing.js';
 
 /** Owns business turns, not the SDK's model/tool loop. All dependencies are injected. */
 export function createRuntime({ store, executor, compile, memory, retrieval, tools, trace, groups, capabilities }) {
@@ -209,7 +209,11 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         check();
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
         trace?.finish?.(traceId, result);
-        if (request.writingTask) return { content: result.content, reasoning: result.reasoning, usage: result.usage };
+        if (request.writingTask) {
+            const output = { content: result.content, reasoning: result.reasoning, usage: result.usage };
+            if (['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
+            return output;
+        }
         const preset = preparedSnapshot.resources.find(resource => resource.id === preparedSnapshot.settings.presetId && resource.kind === 'preset');
         result.content = applyRegex(result.content ?? '', preset?.data?.regex ?? [], { stage: 'output', role: request.type === 'impersonate' ? 'user' : 'assistant' });
         const media = [...new Map([...(result.media ?? []), ...(tools?.toolArtifacts?.(turn.id, member?.id) ?? [])]

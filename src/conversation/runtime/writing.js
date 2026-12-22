@@ -58,11 +58,74 @@ function researchText({ research, scenes, activeSceneId }, characters, actor, ki
     return lines.join('\n');
 }
 
+function memoryBlocks(scenes, current, characters, actor, block) {
+    const names = new Map(characters.map(card => [card.id, card.name]));
+    const blocks = [];
+    let remaining = 6000;
+    for (let index = current - 1; index >= 0 && blocks.length < 8 && remaining > 0; index--) {
+        const { memory, progress, text } = scenes[index];
+        const lines = [];
+        if (!actor && index === current - 1 && progress) {
+            const { location, relationships, notes } = progress;
+            if (location) lines.push('地点与时间：' + location.slice(0, 300));
+            if (relationships) lines.push('人物关系：' + relationships.slice(0, 300));
+            if (notes) lines.push('物件与备注：' + notes.slice(0, 300));
+            if (lines.length) lines.unshift('作者状态（仅供叙述和审修）');
+        }
+        if (memory && memory.sourceText === text && (!actor || memory.visibleTo === null || memory.visibleTo.includes(actor.id))) {
+            if (!actor) {
+                const scope = memory.visibleTo === null ? '公开' : memory.visibleTo.map(id => names.get(id)).join('、') || '仅作者和叙述者';
+                lines.push('记忆知情范围：' + scope);
+            }
+            lines.push(memory.text);
+        }
+        if (!lines.length) continue;
+        const content = [`第${index + 1}场记忆`, ...lines].join('\n').slice(0, Math.min(remaining, 2000));
+        blocks.push({ ...block, id: 'writing:memory:' + index, priority: -blocks.length, required: false, content });
+        remaining -= content.length;
+    }
+    return blocks;
+}
+
+function writingClock(store, snapshot, task, current) {
+    if (task.previousTurnId !== undefined) {
+        requireString(task.previousTurnId, 'writingTask.previousTurnId', 256);
+        invariant(task.kind === 'direct', 'invalid-request', '仅连续演绎可承接上一步计时');
+        const previous = store.getTurn(task.previousTurnId);
+        invariant(previous.status === 'completed' && previous.conversationId === snapshot.conversation.id
+            && previous.request.expectedContentRevision === snapshot.conversation.contentRevision
+            && previous.request.writingTask?.kind === 'direct' && previous.request.writingTask.sceneId === task.sceneId
+            && previous.writingWorldInfo, 'revision-conflict', '上一步演绎与当前作品或场景不匹配', 409);
+        return previous.writingWorldInfo;
+    }
+    const { scenes, worldInfo } = snapshot.settings.writing;
+    for (let index = current; index >= 0; index--) {
+        if (scenes[index].worldInfo) return scenes[index].worldInfo;
+    }
+    if (current === scenes.length - 1 && worldInfo) return worldInfo;
+    return { turnIndex: 0, state: {} };
+}
+
+// Only activations retained by the compiler count. Never commit effects to the chat.
+export function writingCandidate({ worldInfo }, effects = []) {
+    const turnIndex = worldInfo.turnIndex + 1;
+    const state = { ...worldInfo.state };
+    for (const effect of effects) {
+        if (effect.type === 'worldbook.activate') state[effect.key] = effect.value;
+    }
+    for (const [key, timing] of Object.entries(state)) {
+        if (timing.nextEligibleTurn <= turnIndex) delete state[key];
+        else invariant(Number.isSafeInteger(timing.nextEligibleTurn), 'invalid-worldbook', '世界书计时超出范围', 422);
+    }
+    invariant(Number.isSafeInteger(turnIndex), 'invalid-worldbook', '采纳步数超出范围', 422);
+    return { turnIndex, state };
+}
+
 /** Project only the selected work's model inputs. The caller supplies the manuscript once, as a literal draft. */
 export function prepareWritingTask(store, snapshot, request) {
     const task = requireObject(request.writingTask, 'writingTask');
     invariant(request.type === 'auxiliary' && KINDS.includes(task.kind)
-        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId'].includes(key)), 'invalid-request', '无效的写作任务');
+        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'previousTurnId'].includes(key)), 'invalid-request', '无效的写作任务');
     invariant(request.targetMessageId === undefined && (request.media === undefined || Array.isArray(request.media) && !request.media.length),
         'invalid-request', '写作任务仅接受文本指令');
     requireString(request.content, 'content');
@@ -71,9 +134,10 @@ export function prepareWritingTask(store, snapshot, request) {
     if (task.connectionId !== undefined) requireString(task.connectionId, 'writingTask.connectionId', 256);
 
     const { writing, turnTimeoutMs } = snapshot.settings;
-    const characters = writing?.research === undefined ? snapshot.resources.filter(item => item.kind === 'character' && !item.missing)
-        : writingCharacters(snapshot.settings, id => snapshot.resources.find(item => item.id === id));
-    checkWriting(writing, { characters });
+    const characters = writingCharacters(snapshot.settings, id => snapshot.resources.find(item => item.id === id));
+    const selected = snapshot.resources.filter(item => item.kind === 'worldbook' && snapshot.settings.worldbookIds?.includes(item.id));
+    // The full timeline is validated on write. No inactive line participates in generation.
+    checkWriting(writing && { ...writing, timeline: undefined }, { characters, books: selected });
     invariant(writing.activeSceneId === task.sceneId, 'revision-conflict', '当前场景已变化，请刷新作品后重试', 409);
     const actor = characters.find(item => item.id === task.actorId);
     invariant(task.actorId === undefined || actor, 'invalid-member', '所选角色不属于当前作品', 422);
@@ -89,11 +153,17 @@ export function prepareWritingTask(store, snapshot, request) {
     const block = { layer: 'L1', placement: { type: 'prefix' }, priority: 1, template: false };
     const blocks = cast ? [{ ...block, id: 'writing:cast', content: cast }] : [];
     if (writing.research) blocks.push({ ...block, id: 'writing:research', content: researchText(writing, characters, actor, task.kind) });
+    const current = writing.scenes.findIndex(scene => scene.id === task.sceneId);
+    if (task.kind !== 'summarize') blocks.push(...memoryBlocks(writing.scenes, current, characters, actor, block));
     const preset = { id: 'writing-task', kind: 'preset', data: { mode, blocks } };
     const strict = actor && writing.research?.strict;
     const worldbookIds = strict ? [] : snapshot.settings.worldbookIds ?? [];
-    const worldInfo = strict ? undefined : snapshot.settings.worldInfo;
-    const books = snapshot.resources.filter(item => item.kind === 'worldbook' && worldbookIds.includes(item.id));
+    const clock = writingClock(store, snapshot, task, current);
+    const revisions = new Map(selected.map(book => [book.id, book.revision]));
+    const state = Object.fromEntries(Object.entries(clock.state).filter(([key, value]) =>
+        revisions.get(key.split(':', 1)[0]) === value.bookRevision));
+    const worldInfo = { turnIndex: clock.turnIndex, state };
+    const books = strict ? [] : selected;
     const settings = { connectionId, presetId: preset.id, characterId: actor?.id, worldbookIds, worldInfo, turnTimeoutMs, tools: [], retrieval: false };
     const resources = [connection, preset, ...books, ...(actor ? [actor] : [])];
     return {

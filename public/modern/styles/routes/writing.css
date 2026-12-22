@@ -438,7 +438,8 @@
 }
 
 .writing-tabs {
-    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: row;
+    grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
     margin-bottom: 14px;
 }
 
@@ -524,7 +525,7 @@
     accent-color: var(--accent);
 }
 
-:is(#writing-panel-director, #writing-panel-review, #writing-panel-research) :is(p, .writing-error) {
+:is(#writing-panel-director, #writing-panel-review, #writing-panel-research, #writing-panel-timeline) :is(p, .writing-error) {
     margin: 0;
 }
 
@@ -754,7 +755,7 @@
 
 /* 窄屏使用创作工具时压低正文区，让操作留在稿件旁边。 */
 @container writing (max-width: 760px) {
-    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review, #writing-panel-research):not([hidden])) .writing-manuscript {
+    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review, #writing-panel-research, #writing-panel-timeline):not([hidden])) .writing-manuscript {
         height: max(260px, 42dvh);
     }
 }
@@ -779,4 +780,25 @@
     .writing-editor-head .row-actions > :is(a, button) {
         flex: 1;
     }
+}
+
+#writing-panel-timeline .writing-details {
+    gap: 8px;
+    overflow-wrap: anywhere;
+}
+
+#writing-panel-timeline .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+#writing-panel-timeline p {
+    margin: 4px 0;
+}
+
+[data-writing-branch] {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }

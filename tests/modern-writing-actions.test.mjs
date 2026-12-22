@@ -1,6 +1,7 @@
 /* global globalThis */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { newReviewSettings } from '../public/modern/actions/writing-review.js';
 import { createWritingActions, newWork, writingProblem } from '../public/modern/actions/writing.js';
 import { createApiClient } from '../public/modern/core/api-client.js';
 import { createWritingRoute } from '../public/modern/routes/writing.js';
@@ -245,11 +246,16 @@ for (const retry of [false, true]) {
 
 test('keep-local waits for explicit save, adopts the reviewed connection and tolerates later chat', async t => {
     const f = fixture(t);
+    f.conversation.settings.writing.bookmarks = [];
     const editor = await openEditor(t, f);
     editor.type('本地未寄出的信。');
     f.conversation.contentRevision++;
     f.conversation.settings.writing.scenes[0].text = '另一台设备的来信。';
-    f.conversation.settings.writing.outline = { chapter: 2 };
+    Object.assign(f.conversation.settings.writing, {
+        outline: { chapter: 2 }, glossary: ['海雾'], bookmarks: ['tower'],
+        review: newReviewSettings(), research: { strict: false, publicBrief: '', aliases: [], facts: [] }, worldInfo: { turnIndex: 9, state: {} },
+        id: 'other', characterId: 'other', model: 'remote', connectionId: 'remote', workflow: { auto: true },
+    });
     f.conversation.settings.connectionId = 'model-b';
     await editor.click('save');
     assert.match(editor.feedback.innerHTML, /data-writing-action="compare"/);
@@ -266,6 +272,11 @@ test('keep-local waits for explicit save, adopts the reviewed connection and tol
     assert.equal(f.conversation.settings.connectionId, 'model-b');
     assert.equal(f.conversation.settings.writing.scenes[0].text, '本地未寄出的信。');
     assert.deepEqual(f.conversation.settings.writing.outline, { chapter: 2 });
+    assert.deepEqual(f.conversation.settings.writing.glossary, ['海雾']);
+    assert.deepEqual(f.conversation.settings.writing.bookmarks, []);
+    for (const key of ['review', 'research', 'worldInfo', 'id', 'characterId', 'model', 'connectionId', 'workflow']) {
+        assert.equal(Object.hasOwn(f.conversation.settings.writing, key), false, key);
+    }
     assert.equal(editor.save.disabled, true);
 });
 
@@ -333,3 +344,23 @@ for (const action of ['create', 'save']) {
             [action === 'create' ? createPath : path + '/commands']);
     });
 }
+
+test('keep-local rejects extensions and optional context from a remote branch', async t => {
+    const f = fixture(t);
+    const local = f.conversation.settings.writing;
+    local.workflow = { auto: false };
+    const expected = structuredClone(local);
+    const editor = await openEditor(t, f);
+    editor.type('本地稿');
+    expected.scenes[0].text = '本地稿';
+    Object.assign(local, {
+        timeline: { id: 'other', name: '支线', branches: [], checkpoints: [] },
+        glossary: ['支线'], workflow: { auto: true }, worldInfo: { turnIndex: 10, state: {} },
+    });
+    f.conversation.contentRevision++;
+    await editor.click('save');
+    await editor.click('compare');
+    await editor.click('keep-local');
+    await editor.click('save');
+    assert.deepEqual(f.conversation.settings.writing, expected);
+});

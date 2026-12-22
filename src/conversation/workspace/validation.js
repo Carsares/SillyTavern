@@ -26,13 +26,19 @@ export function writingCharacters({ groupId, characterId }, lookup) {
 }
 
 const text = (value, limit, required = false) => typeof value === 'string' && value.length <= limit && (!required || value.trim().length > 0);
-const identifier = value => text(value, 256, true);
+const safeKey = value => !['__proto__', 'prototype', 'constructor'].includes(value);
+const identifier = value => text(value, 256, true) && safeKey(value);
 
 function timestamp(value) {
     if (!text(value, 40) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return false;
     // Date.parse alone silently normalizes impossible dates such as February 30.
     const day = value.slice(0, 10);
     return Number.isFinite(Date.parse(value)) && new Date(day).toISOString().startsWith(day);
+}
+
+function checkVisibility(ids, members, field) {
+    check(ids === null || Array.isArray(ids) && ids.length <= members.size && new Set(ids).size === ids.length
+        && ids.every(id => members.has(id)), field);
 }
 
 function checkResearch(research, scenes, characters) {
@@ -60,9 +66,7 @@ function checkResearch(research, scenes, characters) {
         check(fact.url === '' || url && !url.username && !url.password, 'writing.research.facts.url');
         check(timestamp(fact.at), 'writing.research.facts.at');
         check(fact.fromSceneId === '' || scenes.has(fact.fromSceneId), 'writing.research.facts.fromSceneId');
-        const ids = fact.visibleTo;
-        check(ids === null || Array.isArray(ids) && ids.length <= members.size && new Set(ids).size === ids.length
-            && ids.every(id => members.has(id)), 'writing.research.facts.visibleTo');
+        checkVisibility(fact.visibleTo, members, 'writing.research.facts.visibleTo');
     }
     for (const fact of facts) {
         check(fact.overrides === '' || fact.kind === 'adaptation' && kinds.get(fact.overrides) === 'canon', 'writing.research.facts.overrides');
@@ -98,11 +102,31 @@ function checkVersions(versions) {
     }
 }
 
-// Creation accepts only the workspace input fields. Saved manuscripts may carry extensions.
-export function checkWriting(writing, { creating = false, characters = [] } = {}) {
+const only = (value, keys) => object(value) && Object.keys(value).every(key => keys.includes(key));
+const count = value => Number.isSafeInteger(value) && value >= 0;
+
+function checkClock(clock, entries) {
+    if (clock === undefined) return;
+    const field = 'writing.worldInfo';
+    check(only(clock, ['turnIndex', 'state']) && count(clock.turnIndex) && object(clock.state), field);
+    for (const [key, value] of Object.entries(clock.state)) {
+        check(entries.has(key) && only(value, ['bookRevision', 'activatedTurn', 'activeUntil', 'nextEligibleTurn']), field);
+        const { bookRevision, activatedTurn, activeUntil, nextEligibleTurn } = value;
+        check([bookRevision, activatedTurn, activeUntil, nextEligibleTurn].every(count) && bookRevision > 0
+            && activatedTurn < clock.turnIndex && activatedTurn < activeUntil && activeUntil <= nextEligibleTurn
+            && nextEligibleTurn > clock.turnIndex, field);
+        const { revision, entry } = entries.get(key);
+        check(bookRevision < revision || bookRevision === revision && activeUntil === activatedTurn + Math.max(1, entry.duration ?? 0)
+            && nextEligibleTurn === activeUntil + (entry.cooldown ?? 0), field);
+    }
+}
+
+function checkLine(writing, { creating, characters, entries, lookup, previous }) {
     check(object(writing), 'writing');
-    if (creating) check(Object.keys(writing).every(key => ['kind', 'brief', 'scenes', 'activeSceneId'].includes(key)), 'writing');
-    else check(writing.version === 1, 'writing.version');
+    checkClock(writing.worldInfo, entries);
+    const members = new Set(characters.map(card => card.id));
+    if (lookup && writing.review !== undefined && !isDeepStrictEqual(writing.review, previous?.review)) checkReview(writing.review, lookup);
+    const oldScenes = new Map(previous?.scenes?.map(scene => [scene.id, scene.versions]));
     const { kind, brief, scenes, activeSceneId } = writing;
     check(WRITING_KINDS.includes(kind), 'writing.kind');
     check(typeof brief === 'string', 'writing.brief');
@@ -111,36 +135,95 @@ export function checkWriting(writing, { creating = false, characters = [] } = {}
     for (const scene of scenes) {
         check(object(scene), 'writing.scenes');
         if (creating) check(Object.keys(scene).every(key => ['id', 'title', 'text'].includes(key)), 'writing.scenes');
-        check(typeof scene.id === 'string' && scene.id.trim() && scene.id.length <= 256 && !ids.has(scene.id), 'writing.scenes.id');
+        check(identifier(scene.id) && !ids.has(scene.id), 'writing.scenes.id');
         check(typeof scene.title === 'string', 'writing.scenes.title');
         check(typeof scene.text === 'string', 'writing.scenes.text');
         ids.add(scene.id);
+        checkClock(scene.worldInfo, entries);
+        const { progress, memory, versions } = scene;
+        if (progress !== undefined) {
+            check(only(progress, ['rotation', 'location', 'relationships', 'notes']) && count(progress.rotation)
+                && [progress.location, progress.relationships, progress.notes].every(value => text(value, 16000)), 'writing.scenes.progress');
+        }
+        if (memory !== undefined) {
+            check(only(memory, ['text', 'sourceText', 'visibleTo']) && text(memory.text, 16000, true)
+                && text(memory.sourceText, 1000000), 'writing.scenes.memory');
+            checkVisibility(memory.visibleTo, members, 'writing.scenes.memory.visibleTo');
+        }
+        if (lookup && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
     }
     check(ids.has(activeSceneId), 'writing.activeSceneId');
     if (writing.research !== undefined) checkResearch(writing.research, ids, characters);
 }
 
+// Reject nested timelines even inside opaque extension fields. Keep ordinary legacy extensions intact.
+function checkKeys(writing) {
+    const pending = [writing];
+    while (pending.length) {
+        const item = pending.pop();
+        for (const [key, value] of Object.entries(item)) {
+            check(safeKey(key) && (key !== 'timeline' || item === writing), 'writing.timeline');
+            if (value && typeof value === 'object') pending.push(value);
+        }
+    }
+}
+
+export function checkWriting(writing, { creating = false, characters = [], books = [], lookup, previous } = {}) {
+    check(object(writing), 'writing');
+    if (creating) check(only(writing, ['kind', 'brief', 'scenes', 'activeSceneId']), 'writing');
+    else check(writing.version === 1, 'writing.version');
+    checkKeys(writing);
+    const entries = new Map();
+    for (const book of books) {
+        if (book?.kind !== 'worldbook' || book.missing) continue;
+        for (const entry of book.data.entries ?? []) {
+            if (entry?.id && safeKey(entry.id)) entries.set(book.id + ':' + entry.id, { revision: book.revision, entry });
+        }
+    }
+    const options = { creating, characters, entries, lookup };
+    checkLine(writing, { ...options, previous: writing.timeline === undefined ? previous : undefined });
+    const { timeline } = writing;
+    if (timeline === undefined) return;
+    const field = 'writing.timeline';
+    check(only(timeline, ['id', 'name', 'branches', 'checkpoints']) && identifier(timeline.id) && text(timeline.name, 256, true), field);
+    const { branches, checkpoints } = timeline;
+    check(Array.isArray(branches) && branches.length < 12 && Array.isArray(checkpoints) && checkpoints.length <= 24, field);
+    const lines = new Set([timeline.id]);
+    const ids = new Set(lines);
+    for (const list of [branches, checkpoints]) {
+        for (const item of list) {
+            const checkpoint = list === checkpoints;
+            check(only(item, checkpoint ? ['id', 'name', 'at', 'data', 'branchId'] : ['id', 'name', 'at', 'data'])
+                && identifier(item.id) && !ids.has(item.id) && text(item.name, 256, true) && timestamp(item.at), field);
+            ids.add(item.id);
+            if (checkpoint) check(lines.has(item.branchId), 'writing.timeline.branchId');
+            else lines.add(item.id);
+            check(only(item.data, ['kind', 'brief', 'scenes', 'activeSceneId', 'review', 'research', 'worldInfo']), 'writing.timeline.data');
+            checkLine(item.data, options);
+        }
+    }
+}
+
+export function checkStoredWriting(settings, lookup, previous) {
+    const characters = writingCharacters(settings, lookup);
+    check(settings.worldbookIds === undefined || Array.isArray(settings.worldbookIds), 'writing.sources');
+    const books = (settings.worldbookIds ?? []).map(lookup);
+    checkWriting(settings.writing, { characters, books, lookup, previous });
+}
+
 export function checkWritingUpdate(conversation, { title, settings }, lookup) {
     const current = conversation.settings.writing;
     const changesWriting = Object.hasOwn(settings ?? {}, 'writing');
-    if (current?.research !== undefined || settings?.writing?.research !== undefined) {
-        for (const key of ['groupId', 'characterId']) {
-            check(!Object.hasOwn(settings ?? {}, key) || settings[key] === conversation.settings[key], 'writing.sources');
+    if (current !== undefined) {
+        for (const key of ['groupId', 'characterId', 'worldbookIds']) {
+            check(!Object.hasOwn(settings ?? {}, key) || isDeepStrictEqual(settings[key], conversation.settings[key]), 'writing.sources');
         }
     }
     if (!changesWriting && (current === undefined || title === undefined)) return;
     checkWritingTitle(title === undefined ? conversation.title : title);
     if (!changesWriting) return;
     const { writing } = settings;
-    const characters = writing?.research === undefined ? [] : writingCharacters(conversation.settings, lookup);
-    checkWriting(writing, { characters });
+    checkStoredWriting({ ...conversation.settings, writing }, lookup, current);
     // Only workspace creation binds sources. Key order is immaterial, member order is significant.
     check(object(current?.sources) && isDeepStrictEqual(writing.sources, current.sources), 'writing.sources');
-    // Earlier manuscripts allowed arbitrary extensions. Preserve untouched legacy
-    // review/version data on unrelated edits without interpreting or rewriting it.
-    if (writing.review !== undefined && !isDeepStrictEqual(writing.review, current.review)) checkReview(writing.review, lookup);
-    const previous = new Map(current.scenes.map(scene => [scene.id, scene.versions]));
-    for (const scene of writing.scenes) {
-        if (scene.versions !== undefined && !isDeepStrictEqual(scene.versions, previous.get(scene.id))) checkVersions(scene.versions);
-    }
 }

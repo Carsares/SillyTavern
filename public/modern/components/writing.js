@@ -126,6 +126,8 @@ export function renderNewWork(work, { pageHead }) {
             </section>
             ${renderSourcePickers()}
             <section class="panel writing-launch">
+                <label class="writing-check"><input type="checkbox" data-writing-field="useWritingTiming">按采纳步数计时</label>
+                <p class="panel-subtitle">将世界书的持续与冷却按采纳的演绎步数计算，与聊天消息数不等价。延迟、正则等不兼容设置仍无法导入。</p>
                 <div class="row-actions">
                     <button class="secondary-button" type="button" data-writing-action="preview">
                         <i class="fa-solid fa-list-check" aria-hidden="true"></i> 预检素材
@@ -153,7 +155,8 @@ export function renderEditor(work, notices) {
     return `
         <header class="writing-editor-head">
             ${backButton}
-            <h1 data-writing-heading class="page-title">${escapeHtml(work.title)}</h1>
+            <div><h1 data-writing-heading class="page-title">${escapeHtml(work.title)}</h1>
+            <span class="writing-muted" data-writing-branch></span></div>
             <div class="row-actions">
                 <span data-writing-status role="status"></span>
                 <a class="secondary-button" href="${agent}" target="_blank" rel="noopener noreferrer" title="在新标签页打开已保存的 Agent 会话">
@@ -188,6 +191,7 @@ export function renderEditor(work, notices) {
                     <button type="button" role="tab" id="writing-tab-director" data-writing-tab="director" aria-controls="writing-panel-director" aria-selected="false" tabindex="-1">导演</button>
                     <button type="button" role="tab" id="writing-tab-review" data-writing-tab="review" aria-controls="writing-panel-review" aria-selected="false" tabindex="-1">审稿</button>
                     <button type="button" role="tab" id="writing-tab-research" data-writing-tab="research" aria-controls="writing-panel-research" aria-selected="false" tabindex="-1">考据</button>
+                    <button type="button" role="tab" id="writing-tab-timeline" data-writing-tab="timeline" aria-controls="writing-panel-timeline" aria-selected="false" tabindex="-1">分支</button>
                 </div>
                 <div role="tabpanel" id="writing-panel-sources" aria-labelledby="writing-tab-sources">
                     <details open>
@@ -203,6 +207,7 @@ export function renderEditor(work, notices) {
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
                 <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden>${renderReview()}</div>
                 <div role="tabpanel" id="writing-panel-research" aria-labelledby="writing-tab-research" hidden>${renderResearch()}</div>
+                <div role="tabpanel" id="writing-panel-timeline" aria-labelledby="writing-tab-timeline" hidden></div>
             </aside>
         </div>`;
 }
@@ -213,7 +218,7 @@ export function renderConflict(remote) {
     const actors = remote.characters || [];
     return `
         <details class="writing-compare" open>
-            <summary>服务器版本 v${remote.contentRevision} · ${escapeHtml(remote.title)} · ${writingKinds.get(remote.writing.kind)}</summary>
+            <summary>服务器版本 v${remote.contentRevision} · ${escapeHtml(remote.writing.timeline?.name || '主线')} · ${escapeHtml(remote.title)} · ${writingKinds.get(remote.writing.kind)}</summary>
             <div class="writing-review">
                 <p>${escapeHtml(remote.writing.brief)}</p>
                 ${data ? `<h3>考据 · 严格视角${data.strict ? '开启' : '关闭'}</h3>
@@ -223,7 +228,7 @@ export function renderConflict(remote) {
                 ${remote.writing.scenes.map(scene => `<h3>${escapeHtml(scene.title)}</h3><p>${escapeHtml(scene.text)}</p>`).join('')}
             </div>
         </details>
-        <p>本地稿仍可编辑。选择保留本地稿后，需再次保存才会替换服务器上的作品资料、场景和已有本地设置（含考据）。</p>
+        <p>本地稿仍可编辑。选择保留本地稿后，需再次保存才会替换服务器上的整套故事线、检查点、记忆、考据和稿件。仅远端存在的内容也会被覆盖。</p>
         <div class="row-actions">
             <button type="button" class="secondary-button" data-writing-action="keep-local">保留本地稿继续编辑</button>
             <button type="button" class="secondary-button" data-writing-action="use-remote">载入服务器版本</button>

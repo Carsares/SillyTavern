@@ -1,5 +1,6 @@
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
     renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderVersions, reviewModels,
@@ -60,7 +61,11 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
 
     // 单独比对审稿依据，不把控制项拼进正文或作品资料。更换模型不影响已有结果。
     function reviewBasis({ instructions, checks }) {
-        return JSON.stringify({ instructions, checks, research: work.writing.research });
+        const { research, timeline, scenes, activeSceneId } = work.writing;
+        const index = scenes.findIndex(scene => scene.id === activeSceneId);
+        const history = scenes.slice(0, index + 1).map(({ id, text, progress, memory }) =>
+            [id, progress, memory?.text, memory?.visibleTo, memory?.sourceText === text]);
+        return JSON.stringify({ instructions, checks, research, branch: timeline?.id, history });
     }
 
     function staleReason(settings = readSettings(work.writing)) {
@@ -70,7 +75,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (scene.id !== run.sceneId) return `场景已切换，这份结果属于「${run.sceneTitle || '未命名场景'}」，不能在此采纳。`;
         if (scene.text !== run.original) return `正文已在审稿后修改，${outdated}`;
         if (reviewContext() !== run.context) return `作品资料已在审稿后变动，${outdated}`;
-        if (reviewBasis(settings) !== run.basis) return `审稿要求、维度或考据已变动，${outdated}`;
+        if (reviewBasis(settings) !== run.basis) return `审稿要求、维度或考据已变动，或分支、记忆、状态已变动，${outdated}`;
         if (view.conflict) return '服务器上的作品已有更新，请先处理版本冲突。';
         return '';
     }
@@ -351,20 +356,25 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     function adopt() {
         if (active() || !adoptable() || staleReason()) return;
         const { text } = run;
-        clear('已采纳到草稿，原文已留版，请检查后保存作品。');
         replaceText(text, '审修采纳前');
+        clear('已采纳到草稿，原文已留版，请检查后保存作品。');
     }
 
     function restore() {
         if (active() || !selected || selected.text === currentScene().text) return;
         const { text } = selected;
-        notice = '已还原版本，还原前的正文已留版，请检查后保存作品。';
         replaceText(text, '还原版本前');
+        notice = '已还原版本，还原前的正文已留版，请检查后保存作品。';
+        refresh();
     }
 
     function keep() {
         if (!currentScene().text) return;
-        selected = recordVersion(currentScene(), '手动保留');
+        const next = { ...currentScene() };
+        const version = recordVersion(next, '手动保留');
+        checkSceneSize(work.writing, currentScene(), next);
+        currentScene().versions = next.versions;
+        selected = version;
         showVersions();
         changed();
     }
@@ -377,11 +387,16 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             if (run?.fixable[index] === true) await start('repair', run.report.issues[index]);
         } else if (action === 'stop') stop();
         else if (action === 'resume') resume();
-        else if (action === 'adopt') adopt();
         else if (action === 'discard' && !active()) clear(revised() ? '已放弃修订，正文没有改动。' : '');
-        else if (action === 'keep') keep();
-        else if (action === 'restore') restore();
-        else if (action === 'compare') {
+        else if (['adopt', 'keep', 'restore'].includes(action)) {
+            try {
+                if (action === 'adopt') adopt();
+                else if (action === 'keep') keep();
+                else restore();
+            } catch (problem) {
+                showError(problem.message);
+            }
+        } else if (action === 'compare') {
             comparing = !comparing;
             target.setAttribute('aria-expanded', String(comparing));
             refresh();

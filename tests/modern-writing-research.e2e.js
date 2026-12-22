@@ -28,7 +28,7 @@ const tab = (page, name) => page.getByRole('tab', { name, exact: true });
 const panel = page => page.getByRole('tabpanel', { name: '考据' });
 const prompt = writing => JSON.stringify(writing.model.calls.at(-1).messages);
 
-async function openResearch(page, writing, text = opening) {
+async function openResearch(page, writing, text = opening, tool = '考据') {
     const agent = writing.addAgentConnection();
     await startWork(page, title);
     await connection(page).selectOption(`agent:${agent.id}`);
@@ -40,7 +40,7 @@ async function openResearch(page, writing, text = opening) {
     await field(page, '场景正文').fill(text);
     const work = await createWork(page, writing);
     const [lin, shen] = writing.store.getResource(work.settings.groupId).data.members;
-    await tab(page, '考据').click();
+    await tab(page, tool).click();
     return { id: work.id, lin, shen, saved: () => writing.store.getConversation(work.id).conversation.settings.writing };
 }
 
@@ -341,9 +341,159 @@ test('keeps provider keys out of research, searches and generation', async ({ pa
     expect(JSON.stringify([saved(), writing.requests, writing.model.calls])).not.toMatch(marker);
 });
 
-async function expectNarrow(page) {
-    for (const area of [page.locator('html'), page.locator('#content'), panel(page)]) {
+async function expectNarrow(page, tool = panel(page)) {
+    for (const area of [page.locator('html'), page.locator('#content'), tool]) {
         const overflow = await area.evaluate(element => element.scrollWidth - element.clientWidth);
         expect(overflow).toBeLessThanOrEqual(1);
     }
 }
+
+const timeline = page => page.getByRole('tabpanel', { name: '分支' });
+const memory = page => field(timeline(page), '记忆内容');
+const note = '银哨藏在门槛下。';
+const secret = '信封上的火漆是沈遥亲手伪造的。';
+
+async function switchBranch(page, id) {
+    await timeline(page).getByLabel('其他分支').selectOption(id);
+    await button(page, '切换分支').click();
+}
+
+test('keeps the 雨夜来信 manuscript, private memories and checkpoints separate across forks and reloads', async ({ page, writing }) => {
+    test.setTimeout(45000);
+    const { id, lin, shen, saved } = await openResearch(page, writing);
+    const details = panel(page).getByText('角色视角与公开称呼', { exact: true });
+    await details.click();
+    await expect(field(panel(page), '沈遥 的公开称呼')).toBeVisible();
+    await details.click();
+    await tab(page, '分支').click();
+    await field(page, '地点与时间').fill('午夜的灯塔');
+    await memory(page).fill(secret);
+    await timeline(page).getByLabel('记忆可见范围').selectOption('selected');
+    await timeline(page).getByRole('checkbox', { name: '沈遥' }).check();
+    await saveWork(page);
+    expect(saved().scenes[0].memory).toBeUndefined();
+    await button(page, '确认记忆').click();
+    await button(page, '新增场景').click();
+    const ending = '黎明时渡轮离港。';
+    await field(page, '场景正文').fill(ending);
+    await saveWork(page);
+    const [first, second] = saved().scenes;
+    expect(first.memory).toEqual({ text: secret, sourceText: opening, visibleTo: [shen] });
+    await tab(page, '考据').click();
+    await setPublicDetails(page);
+    await addFact(page, { text: surname, visibleTo: ['林舟'] });
+    await addFact(page, { text: receipt, fromSceneId: second.id, visibleTo: ['沈遥'] });
+    await page.locator(`[data-writing-scene="${first.id}"]`).click();
+    await tab(page, '分支').click();
+    await button(page, '保存检查点').click();
+    await saveWork(page);
+    const main = saved();
+    const [point] = main.timeline.checkpoints;
+    expect(point.branchId).toBe(main.timeline.id);
+    expect(point.data.scenes).toEqual(main.scenes);
+
+    await field(page, '新分支或检查点名称（可选）').fill('名片支线');
+    await button(page, '新建分支').click();
+    await expect(page.locator('[data-writing-scene]')).toHaveCount(1);
+    await expect(button(page, '从检查点新建分支')).toHaveCount(0);
+    const branchText = '林舟接过了名片。';
+    await field(page, '场景正文').fill(branchText);
+    await field(page, '地点与时间').fill('清晨的码头');
+    await memory(page).fill(card);
+    await timeline(page).getByLabel('记忆可见范围').selectOption('selected');
+    await timeline(page).getByRole('checkbox', { name: '沈遥' }).uncheck();
+    await timeline(page).getByRole('checkbox', { name: '林舟' }).check();
+    await button(page, '确认记忆').click();
+    await saveWork(page);
+    const fork = saved();
+    expect(fork.timeline.name).toBe('名片支线');
+    expect(fork.scenes).toMatchObject([{
+        text: branchText, progress: { location: '清晨的码头' }, memory: { text: card, visibleTo: [lin], sourceText: branchText },
+    }]);
+    expect(fork.research.facts.map(item => item.text)).toEqual([surname]);
+    expect(fork.timeline.branches[0].data).toEqual(point.data);
+    await page.setViewportSize({ width: 360, height: 740 });
+    await expectNarrow(page, timeline(page));
+
+    await switchBranch(page, main.timeline.id);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    await expect(field(page, '地点与时间')).toHaveValue('午夜的灯塔');
+    await expect(memory(page)).toHaveValue(secret);
+    const later = '主线后来添上的一行。';
+    await field(page, '场景正文').fill(later);
+    await button(page, '从检查点新建分支').click();
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    await saveWork(page);
+    const restored = saved();
+    expect(restored.timeline.id).not.toBe(main.timeline.id);
+    expect(restored.scenes).toEqual(main.scenes);
+    expect(restored.research).toEqual(main.research);
+    expect(restored.timeline.checkpoints).toEqual([point]);
+    expect(restored.timeline.branches).toHaveLength(2);
+    for (const snapshot of restored.timeline.branches) {
+        expect(snapshot.data).not.toHaveProperty('timeline');
+        expect(snapshot.data).not.toHaveProperty('sources');
+    }
+    expect(writing.model.calls).toEqual([]);
+
+    await reopen(page, id);
+    await tab(page, '分支').click();
+    await switchBranch(page, fork.timeline.id);
+    await expect(field(page, '场景正文')).toHaveValue(branchText);
+    await expect(memory(page)).toHaveValue(card);
+    await switchBranch(page, main.timeline.id);
+    await expect(field(page, '场景正文')).toHaveValue(later);
+    await switchBranch(page, restored.timeline.id);
+    await page.locator(`[data-writing-scene="${second.id}"]`).click();
+    await expect(field(page, '场景正文')).toHaveValue(ending);
+    await saveWork(page);
+    await tab(page, '导演').click();
+    const input = await direct(page, writing, lin);
+    expect(input).toContain(surname);
+    for (const text of [card, secret, receipt, later, branchText, '清晨的码头']) expect(input).not.toContain(text);
+    const privateInput = await direct(page, writing, shen);
+    expect(privateInput).toContain(secret);
+    expect(privateInput).not.toContain(card);
+});
+
+test('keeps summaries editable until confirmation and excludes stale scene memory from model input', async ({ page, writing }) => {
+    const { lin, shen, saved } = await openResearch(page, writing, opening, '分支');
+    await field(page, '物件与备注').fill(note);
+    await saveWork(page);
+    const proposal = '火漆可能有假。';
+    writing.model.reply(proposal);
+    await button(page, '生成摘要').click();
+    await expect(memory(page)).toHaveValue(proposal);
+    expect(writing.requests.turns[0].writingTask.kind).toBe('summarize');
+    expect(prompt(writing)).toContain(opening);
+    expect(saved().scenes[0].memory).toBeUndefined();
+    await memory(page).fill(secret);
+    await timeline(page).getByLabel('记忆可见范围').selectOption('selected');
+    await timeline(page).getByRole('checkbox', { name: '沈遥' }).check();
+    await button(page, '确认记忆').click();
+    await button(page, '新增场景').click();
+    await field(page, '场景正文').fill('灯灭了。');
+    await tab(page, '考据').click();
+    await setPublicDetails(page);
+    await saveWork(page);
+    const [first, second] = saved().scenes;
+    expect(first.memory).toEqual({ text: secret, sourceText: opening, visibleTo: [shen] });
+    await tab(page, '导演').click();
+    const other = await direct(page, writing, lin);
+    for (const text of [secret, note, proposal]) expect(other).not.toContain(text);
+    const owner = await direct(page, writing, shen);
+    expect(owner).toContain(secret);
+    expect(owner).not.toContain(note);
+    const narrator = await direct(page, writing, '');
+    for (const text of [secret, note]) expect(narrator).toContain(text);
+
+    await page.locator(`[data-writing-scene="${first.id}"]`).click();
+    await field(page, '场景正文').fill('没有人送信。');
+    await tab(page, '分支').click();
+    await expect(timeline(page)).toContainText(/过期|失效/);
+    await page.locator(`[data-writing-scene="${second.id}"]`).click();
+    await saveWork(page);
+    await tab(page, '导演').click();
+    expect(await direct(page, writing, shen)).not.toContain(secret);
+    expect(await direct(page, writing, '')).not.toContain(secret);
+});
