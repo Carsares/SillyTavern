@@ -1,5 +1,6 @@
 import { createDashboardRoute } from '../routes/dashboard.js';
 import { createChatRoute } from '../routes/chat.js';
+import { createWritingRoute } from '../routes/writing.js';
 import { createCharactersRoute } from '../routes/characters.js';
 import { createGroupsRoute } from '../routes/groups.js';
 import { createWorldbooksRoute } from '../routes/worldbooks.js';
@@ -16,6 +17,7 @@ export function createRouteModules(routeContext) {
     return {
         dashboard: createDashboardRoute(routeContext),
         chat: createChatRoute(routeContext),
+        writing: createWritingRoute(routeContext),
         agent: createAgentRoute(),
         characters: createCharactersRoute(routeContext),
         groups: createGroupsRoute(routeContext),

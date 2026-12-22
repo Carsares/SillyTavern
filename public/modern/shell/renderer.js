@@ -15,6 +15,7 @@ export function createRenderer({
     const routeLoadErrorKeys = {
         dashboard: ['settingsBundle', 'characters', 'groups', 'worldbooks', 'backgrounds', 'backgroundFolders', 'assets', 'extensions', 'stats'],
         chat: ['settingsBundle', 'characters', 'groups', 'worldbooks'],
+        writing: ['characters', 'worldbooks'],
         characters: ['characters', 'worldbooks', 'settingsBundle'],
         groups: ['groups', 'characters'],
         worldbooks: ['worldbooks'],
@@ -46,6 +47,13 @@ export function createRenderer({
         if (state.loading && !state.loaded) {
             elements.content.innerHTML = renderLoading();
             lastRenderedRoute = '';
+            return;
+        }
+
+        // 创作页只更新变化的区域。后台轮询、主题切换不能重建正在输入的正文或中断中文输入法。
+        if (state.route === 'writing' && routeRenderers.writing) {
+            routeRenderers.writing(elements.content, renderRouteErrorBanner(getRouteLoadErrors()));
+            lastRenderedRoute = 'writing';
             return;
         }
 

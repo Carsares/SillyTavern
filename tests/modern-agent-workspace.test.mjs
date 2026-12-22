@@ -32,11 +32,13 @@ function contentFixture() {
     return { content, hosts };
 }
 
-test('Agent is additive to every original Modern page and the existing route registry', async () => {
-    assert.deepEqual(routes.filter(route => route.id !== 'agent').map(route => route.id), originalRoutes);
-    assert.equal(routes.length, 13); assert.equal(routeLabels.agent, 'Agent 会话');
+test('Agent and writing are additive to every original Modern page and the existing route registry', async () => {
+    assert.deepEqual(routes.filter(route => route.id !== 'agent' && route.id !== 'writing').map(route => route.id), originalRoutes);
+    assert.equal(routes.length, originalRoutes.length + 2);
+    assert.equal(routeLabels.agent, 'Agent 会话');
+    assert.equal(routeLabels.writing, '创作');
     const registry = await source('shell/routes.js');
-    for (const route of originalRoutes) assert.match(registry, new RegExp(`${route}: create\\w+Route\\(routeContext\\)`));
+    for (const route of [...originalRoutes, 'writing']) assert.match(registry, new RegExp(`${route}: create\\w+Route\\(routeContext\\)`));
     assert.match(registry, /agent: createAgentRoute\(\)/);
     // Sidebar and command palette derive their entries from this same registry.
     for (const file of ['shell/nav.js', 'shell/palette.js']) assert.match(await source(file), /routes\.map\(/);

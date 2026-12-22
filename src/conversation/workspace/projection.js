@@ -1,18 +1,19 @@
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, relative, sep } from 'node:path';
 import { read as readCard } from '../../character-card-parser.js';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { CHAT_PROVIDERS } from '../capabilities/chat/index.js';
+import { check, checkWriting, checkWritingTitle, object, unsupported } from './validation.js';
+
+export { unsupported };
 
 const MAX_FILE = 16 * 1024 * 1024;
 // Samplers the original request sends per source (public/scripts/openai.js createGenerationParameters); DeepSeek never receives seed.
 const SAMPLERS = ['temperature', 'top_p', 'frequency_penalty', 'presence_penalty'];
 const SOURCE_SAMPLERS = { custom: [...SAMPLERS, 'seed'], openai: [...SAMPLERS, 'seed'], deepseek: SAMPLERS };
 const REQUEST_FIELDS = new Set(['schemaVersion', 'title', 'characterId', 'personaId', 'presetId', 'worldbookIds', 'chatWorldbookId', 'executor']);
-export function unsupported(...fields) { throw new ProtocolError('workspace-unsupported', 'Selected workspace settings cannot be represented by this Agent adapter', 422, { fields }); }
-function check(ok, field) { if (!ok) unsupported(field); }
-function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+
 function identifier(value, field) {
     check(typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\\/\x00-\x1f]/u.test(value) && !['.', '..', '__proto__', 'constructor', 'prototype'].includes(value), field);
     return value;
@@ -29,35 +30,41 @@ function rejectActive(source, fields, prefix) { for (const field of fields) if (
 /** Reads only server-owned user directories. Never opens a client-supplied path. */
 function reader(directories) {
     let remaining = 64 * 1024 * 1024;
-    return async (directoryKey, name, { optional = false, png = false, limit = MAX_FILE } = {}) => {
+    let root;
+    return async (directoryKey, name, { optional = false, png = false, limit = MAX_FILE, field = 'resourceId' } = {}) => {
         check(typeof directories[directoryKey] === 'string', `directories.${directoryKey}`);
-        identifier(name, 'resourceId');
-        const directory = await realpath(directories[directoryKey]);
-        const filename = resolve(directory, name);
-        check(dirname(filename) === directory, 'resourceId');
+        identifier(name, field);
         let handle;
         try {
-            handle = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+            root ??= await realpath(directories.root);
+            const directory = directoryKey === 'root' ? root : await realpath(directories[directoryKey]);
+            const subpath = relative(directories.root, directories[directoryKey]);
+            check(directoryKey === 'root' || directory.startsWith(root + sep) && directory === resolve(root, subpath), field);
+            const filename = resolve(directory, name);
+            check(dirname(filename) === directory, field);
+            handle = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
             const stat = await handle.stat();
             check(stat.isFile() && stat.size <= limit && stat.size <= remaining, 'resource.size');
-            // A concurrent grow cannot turn the bounded read into an unbounded allocation.
-            const bytes = Buffer.alloc(Math.min(limit, remaining) + 1);
+            // Read one extra byte to reject concurrent growth without reserving 16 MiB per small file.
+            const bytes = Buffer.alloc(stat.size + 1);
             let count = 0;
             while (count < bytes.length) {
                 const part = await handle.read(bytes, count, bytes.length - count, null);
                 if (!part.bytesRead) break;
                 count += part.bytesRead;
             }
-            check(count <= limit && count <= remaining, 'resource.size'); remaining -= count;
+            check(count === stat.size, 'resource.size');
             const raw = png ? readCard(bytes.subarray(0, count)) : bytes.subarray(0, count).toString('utf8');
-            check(Buffer.byteLength(raw, 'utf8') <= limit, 'resource.size');
+            const size = Math.max(count, Buffer.byteLength(raw, 'utf8'));
+            check(size <= limit && size <= remaining, 'resource.size');
+            remaining -= size;
             const value = JSON.parse(raw);
             check(object(value), 'resource.format');
             return value;
         } catch (error) {
             if (optional && error.code === 'ENOENT') return {};
             if (error instanceof ProtocolError) throw error;
-            throw new ProtocolError('workspace-resource-unavailable', 'Selected workspace resource is missing, unreadable or invalid', 422);
+            throw new ProtocolError('workspace-resource-unavailable', 'Selected workspace resource is missing, unreadable or invalid', 422, { fields: [field] });
         } finally { await handle?.close(); }
     };
 }
@@ -72,7 +79,7 @@ function connection(settings, secrets, executor = 'pi') {
         openai: ['openai', 'openai_model', 'https://api.openai.com/v1', 'api_key_openai'],
         deepseek: ['deepseek', 'deepseek_model', 'https://api.deepseek.com', 'api_key_deepseek'],
     };
-    const mapping = Object.hasOwn(providers, o.chat_completion_source) ? providers[o.chat_completion_source] : undefined;
+    const mapping = typeof o.chat_completion_source === 'string' && Object.hasOwn(providers, o.chat_completion_source) ? providers[o.chat_completion_source] : undefined;
     check(mapping, 'oai_settings.chat_completion_source');
     rejectActive(o, ['reverse_proxy', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers', 'assistant_prefill', 'assistant_impersonation', 'squash_system_messages', 'top_a_openai'], 'oai_settings');
     check(inactive(o.reasoning_effort) || ['auto', 'off'].includes(o.reasoning_effort), 'oai_settings.reasoning_effort');
@@ -80,13 +87,14 @@ function connection(settings, secrets, executor = 'pi') {
     const model = o[modelKey];
     check(typeof model === 'string' && model.trim(), `oai_settings.${modelKey}`);
     const baseUrl = provider === 'openai-compatible' ? o[address] : address;
+    check(typeof baseUrl === 'string', 'oai_settings.baseUrl');
     let url;
     try { url = new URL(baseUrl); } catch { unsupported('oai_settings.baseUrl'); }
     check(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash, 'oai_settings.baseUrl');
     const contextWindow = o.openai_max_context, maxOutputTokens = o.openai_max_tokens;
     check([contextWindow, maxOutputTokens].every(n => Number.isSafeInteger(n) && n > 0) && contextWindow > maxOutputTokens + 256, 'oai_settings.budgets');
     const active = secrets[secretKey];
-    check(active === undefined || Array.isArray(active), 'secrets.format');
+    check(active === undefined || Array.isArray(active) && active.every(object), 'secrets.format');
     const keys = active?.filter(item => item.active === true) ?? [];
     check(keys.length <= 1 && keys.every(item => typeof item.value === 'string'), 'secrets.active');
     const parameters = {};
@@ -186,33 +194,110 @@ function preset(source, character, person, power) {
     return { mode: 'chat', blocks, system: '' };
 }
 
+// Tavern times sticky/cooldown against chat.length. Agent duration and cooldown
+// advance by committed turns, so there is no lossless conversion between them.
+const UNSUPPORTED_ENTRY_FIELDS = ['vectorized', 'group', 'delay', 'sticky', 'duration', 'cooldown', 'delayUntilRecursion', 'excludeRecursion',
+    'preventRecursion', 'useGroupScoring', 'matchPersonaDescription', 'matchCharacterDescription', 'matchCharacterPersonality',
+    'matchCharacterDepthPrompt', 'matchScenario', 'matchCreatorNotes', 'outletName', 'triggers', 'automationId', 'ignoreBudget'];
+
+function entryOptions(entry) {
+    const extensions = entry.extensions ?? {};
+    check(object(extensions), 'worldbook.entry');
+    // Imported books can keep snake_case card extensions alongside native fields.
+    const options = Object.fromEntries(Object.entries(extensions).map(([key, value]) => [key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
+    for (const source of [entry, options]) {
+        rejectActive(source, UNSUPPORTED_ENTRY_FIELDS, 'worldbook.entry');
+        check(!source.characterFilter?.names?.length && !source.characterFilter?.tags?.length && !source.characterFilterNames?.length && !source.characterFilterTags?.length, 'worldbook.characterFilter');
+        check(inactive(source.use_regex) && inactive(source.useRegex), 'worldbook.entry.use_regex');
+    }
+    return { ...entry, ...options };
+}
+
 function worldbook(raw, settings) {
     const global = settings.world_info_settings ?? {};
+    check(object(global), 'world_info_settings');
     rejectActive(global, ['world_info_min_activations', 'world_info_use_group_scoring'], 'world_info_settings');
+    const scanDepth = global.world_info_depth ?? 2;
+    check(Number.isSafeInteger(scanDepth) && scanDepth >= 0, 'world_info_settings.world_info_depth');
+    const recursive = global.world_info_recursive ?? false;
+    check(typeof recursive === 'boolean', 'world_info_settings.world_info_recursive');
+    // Tavern counts the initial scan as step one. Agent numbers that scan zero.
+    const steps = recursive ? global.world_info_max_recursion_steps ?? 0 : 0;
+    check(Number.isSafeInteger(steps) && steps >= 0 && steps <= 33, 'world_info_settings.world_info_max_recursion_steps');
     const entries = raw.entries;
     check(object(entries) || Array.isArray(entries), 'worldbook.entries');
     check(Object.keys(entries).length <= 2000, 'worldbook.entries.limit');
     const converted = Object.entries(entries).map(([id, entry]) => {
-        check(object(entry), 'worldbook.entry');
+        check(id && object(entry), 'worldbook.entry');
+        check([entry.disable, entry.enabled].every(value => value == null || typeof value === 'boolean'), 'worldbook.entry.enabled');
         if (entry.disable === true || entry.enabled === false) return { id, enabled: false, content: text(entry.content, 'worldbook.content') };
-        const x = entry.extensions ?? entry;
-        rejectActive(x, ['vectorized', 'group', 'delay', 'sticky', 'cooldown', 'excludeRecursion', 'preventRecursion', 'useGroupScoring', 'matchPersonaDescription', 'matchCharacterDescription', 'matchCharacterPersonality', 'matchCharacterDepthPrompt', 'matchScenario', 'matchCreatorNotes', 'outletName', 'triggers'], 'worldbook.entry');
-        check(!x.characterFilter?.names?.length && !x.characterFilter?.tags?.length, 'worldbook.characterFilter');
-        check(entry.use_regex !== true, 'worldbook.entry.use_regex');
+        const x = entryOptions(entry);
+        check([entry.constant, entry.selective, x.useProbability].every(value => value == null || typeof value === 'boolean'), 'worldbook.entry');
+        check(x.scanDepth == null || x.scanDepth === scanDepth, 'worldbook.entry.scanDepth');
         const keys = entry.key ?? entry.keys ?? [], secondaryKeys = entry.keysecondary ?? entry.secondary_keys ?? [];
         check(Array.isArray(keys) && Array.isArray(secondaryKeys) && [...keys, ...secondaryKeys].every(k => typeof k === 'string' && k && !/^\/.*\/[a-z]*$/i.test(k)), 'worldbook.keys');
-        const position = x.position ?? entry.position ?? 0;
+        const position = x.position ?? 0;
         check([0, 1, 4, 'before_char', 'after_char'].includes(position), 'worldbook.position');
         const logic = x.selectiveLogic ?? 0;
         check([0, 2, 3].includes(logic), 'worldbook.secondaryLogic');
+        const role = x.role ?? 0, depth = x.depth ?? 4;
+        check([0, 1, 2].includes(role), 'worldbook.entry.role');
+        check(position !== 4 || Number.isSafeInteger(depth) && depth >= 0, 'worldbook.entry.depth');
+        const probability = x.useProbability === false ? 100 : x.probability ?? 100;
+        const priority = entry.order ?? entry.insertion_order ?? 0;
+        const matchWholeWords = x.matchWholeWords ?? global.world_info_match_whole_words ?? false;
+        const caseSensitive = x.caseSensitive ?? global.world_info_case_sensitive ?? false;
+        check(Number.isFinite(probability) && probability >= 0 && probability <= 100, 'worldbook.entry.probability');
+        check(Number.isFinite(priority), 'worldbook.entry.order');
+        check(typeof matchWholeWords === 'boolean' && typeof caseSensitive === 'boolean', 'worldbook.entry.match');
         return { id, enabled: true, content: text(entry.content, 'worldbook.content'), keys, secondaryKeys: entry.selective === false ? [] : secondaryKeys,
             secondaryMode: { 0: 'any', 2: 'none', 3: 'all' }[logic], constant: entry.constant === true,
-            matchWholeWords: x.matchWholeWords ?? global.world_info_match_whole_words ?? false,
-            recursive: global.world_info_recursive === true, caseSensitive: x.caseSensitive ?? global.world_info_case_sensitive ?? false,
-            probability: x.useProbability === false ? 100 : x.probability ?? 100, priority: entry.order ?? entry.insertion_order ?? 0,
-            role: ['system', 'user', 'assistant'][x.role ?? 0], placement: position === 4 ? { type: 'depth', depth: x.depth ?? 4 } : { type: 'prefix' } };
+            matchWholeWords, recursive, caseSensitive, probability, priority,
+            role: ['system', 'user', 'assistant'][role], placement: position === 4 ? { type: 'depth', depth } : { type: 'prefix' } };
     });
-    return { entries: converted, scanDepth: global.world_info_depth ?? 2, maxRecursion: global.world_info_recursive ? 4 : 0 };
+    return { entries: converted, scanDepth, maxRecursion: recursive ? (steps ? steps - 1 : 4) : 0 };
+}
+
+async function readCharacter(read, characterId, field) {
+    const card = await read('characters', characterId, { png: true, field });
+    const character = card.data ?? card;
+    check(object(character) && typeof character.name === 'string' && character.name.trim() && character.name.length <= 256, 'character');
+    check(character.extensions == null || object(character.extensions), 'character.extensions');
+    const scripts = character.extensions?.regex_scripts ?? [];
+    check(Array.isArray(scripts) && scripts.every(rule => rule?.disabled === true), 'character.extensions.regex_scripts');
+    return character;
+}
+
+function characterResource(character) {
+    const data = Object.fromEntries(['description', 'personality', 'scenario'].map(key => [key, text(character[key], `character.${key}`)]));
+    return { kind: 'character', name: character.name, data };
+}
+
+function extraWorldbooks(settings, characterId) {
+    const links = settings.world_info_settings?.world_info?.charLore ?? [];
+    check(Array.isArray(links), 'world_info.charLore');
+    const names = [];
+    for (const link of links) {
+        if (link?.name !== characterId.replace(/\.png$/i, '')) continue;
+        check(Array.isArray(link.extraBooks ?? []), 'world_info.charLore');
+        for (const name of link.extraBooks ?? []) names.push(name);
+    }
+    return names;
+}
+
+async function readWorldbooks(read, names, settings) {
+    const books = [];
+    for (const name of names) {
+        identifier(name, 'worldbookId');
+        const raw = await read('worlds', `${name}.json`, { field: 'worldbookIds' });
+        books.push({ kind: 'worldbook', name, data: worldbook(raw, settings) });
+    }
+    return books;
+}
+
+async function readConnection(read, settings, executor) {
+    const secrets = await read('root', 'secrets.json', { optional: true, limit: 1024 * 1024, field: 'secrets.format' });
+    return { kind: 'connection', name: 'Workspace connection', data: connection(settings, secrets, executor) };
 }
 
 export async function projectWorkspace(directories, body) {
@@ -222,10 +307,7 @@ export async function projectWorkspace(directories, body) {
     const settings = await read('root', 'settings.json');
     const characterId = identifier(body.characterId ?? settings.active_character, 'characterId');
     check(characterId.endsWith('.png'), 'characterId');
-    const card = await read('characters', characterId, { png: true });
-    const character = card.data ?? card;
-    check(object(character) && typeof character.name === 'string' && character.name.trim(), 'character');
-    check(!(character.extensions?.regex_scripts ?? []).some(rule => rule.disabled !== true), 'character.extensions.regex_scripts');
+    const character = await readCharacter(read, characterId, 'characterId');
     check(!(settings.extension_settings?.regex ?? []).some(rule => rule.disabled !== true), 'extension_settings.regex');
     const person = persona(settings, body.personaId, characterId);
     const o = settings.oai_settings ?? {};
@@ -237,17 +319,13 @@ export async function projectWorkspace(directories, body) {
     check(Array.isArray(body.worldbookIds ?? []), 'worldbookIds');
     names.push(...(body.worldbookIds ?? []));
     for (const name of [character.extensions?.world, person?.lorebook, body.chatWorldbookId]) if (name) names.push(name);
-    const extras = settings.world_info_settings?.world_info?.charLore?.filter(item => item.name === characterId.replace(/\.png$/, '')) ?? [];
-    for (const item of extras) names.push(...(item.extraBooks ?? []));
+    for (const name of extraWorldbooks(settings, characterId)) names.push(name);
     check(names.length <= 32, 'worldbookIds.limit');
-    const books = [];
-    for (const name of new Set(names)) books.push({ kind: 'worldbook', name: identifier(name, 'worldbookId'), data: worldbook(await read('worlds', `${name}.json`), settings) });
+    const books = await readWorldbooks(read, new Set(names), settings);
     // Like the original engine, an embedded character_book is inactive until imported as a linked world.
     // Saving a card with a linked world rewrites character_book from that world with use_regex: true.
-    const secrets = await read('root', 'secrets.json', { optional: true, limit: 1024 * 1024 });
     const resources = [
-        { kind: 'connection', name: 'Workspace connection', data: connection(settings, secrets, body.executor) },
-        { kind: 'character', name: character.name, data: Object.fromEntries(['description', 'personality', 'scenario'].map(key => [key, text(character[key], `character.${key}`)])) },
+        await readConnection(read, settings, body.executor), characterResource(character),
         { kind: 'preset', name: body.presetId ?? o.preset_settings_openai ?? 'Current workspace preset', data: presetData },
         ...(person ? [{ kind: 'persona', name: person.name, data: person.data }] : []), ...books,
     ];
@@ -258,4 +336,67 @@ export async function projectWorkspace(directories, body) {
         '所选资源的文本和示例按 Agent 的上下文块、令牌预算和普通关键词世界书匹配使用，不执行原提示词排版和插件。',
         ...(body.executor && body.executor !== 'pi' ? ['所选执行器使用自身的原生协议和默认采样参数，失败时不会自动换用其他执行器。'] : []),
     ] };
+}
+
+const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'writing']);
+
+function sourceIds(values, field) {
+    check(Array.isArray(values), field);
+    const ids = new Set();
+    for (const value of values) {
+        identifier(value, field);
+        check(field === 'characterIds' ? /^.+\.png$/i.test(value) : value.trim() && !/\.json$/i.test(value), field);
+        ids.add(value);
+        check(ids.size <= 32, `${field}.limit`);
+    }
+    return [...ids];
+}
+
+function writingSettings(body) {
+    check(object(body), 'request');
+    check(Object.keys(body).every(key => WRITING_FIELDS.has(key)), 'request.fields');
+    checkWritingTitle(body.title);
+    check(body.useWorkspaceConnection === undefined || typeof body.useWorkspaceConnection === 'boolean', 'useWorkspaceConnection');
+    if (body.connectionId !== undefined) {
+        check(identifier(body.connectionId, 'connectionId').trim(), 'connectionId');
+        if (body.useWorkspaceConnection) unsupported('connectionId', 'useWorkspaceConnection');
+    }
+    const sources = { characterIds: sourceIds(body.characterIds, 'characterIds'), worldbookIds: sourceIds(body.worldbookIds, 'worldbookIds') };
+    const writing = body.writing;
+    checkWriting(writing, { creating: true });
+    const { kind, brief, scenes, activeSceneId } = writing;
+    // Manuscript text is literal user content. It is never expanded as a template.
+    return { version: 1, kind, brief, sources, scenes, activeSceneId };
+}
+
+/** Resolve only the explicitly selected writing sources and the books linked to those cards. */
+export async function projectWriting(directories, body) {
+    const writing = writingSettings(body);
+    const { characterIds, worldbookIds } = writing.sources;
+    const read = reader(directories);
+    const settings = characterIds.length || worldbookIds.length || body.useWorkspaceConnection
+        ? await read('root', 'settings.json', { optional: !body.useWorkspaceConnection, field: 'settings' }) : {};
+    const characters = [];
+    const names = new Set(worldbookIds);
+    for (const id of characterIds) {
+        const character = await readCharacter(read, id, 'characterIds');
+        check(!character.extensions?.depth_prompt?.prompt, 'character.depth_prompt');
+        characters.push(characterResource(character));
+        const primary = character.extensions?.world;
+        if (primary != null && primary !== '') names.add(primary);
+        for (const name of extraWorldbooks(settings, id)) names.add(name);
+        check(names.size <= 32, 'worldbookIds.limit');
+    }
+    const worldbooks = await readWorldbooks(read, sourceIds([...names], 'worldbookIds'), settings);
+    const workspaceConnection = body.useWorkspaceConnection ? await readConnection(read, settings) : undefined;
+    const notices = [];
+    if (!body.connectionId && !workspaceConnection) notices.push('未选择模型，可手动编辑和保存作品。');
+    if (characters.length) notices.push('角色卡仅使用描述、性格和场景，不导入旧聊天、开场白、人设或聊天预设。');
+    if (characters.length > 1) notices.push('角色按选择顺序组成群组，默认使用第一张角色卡。');
+    if (names.size > worldbookIds.length) notices.push(`另包含角色关联的 ${names.size - worldbookIds.length} 本世界书。`);
+    if (worldbooks.length) {
+        const { maxRecursion } = worldbooks[0].data;
+        notices.push('世界书按 Agent 的关键词匹配和上下文预算生效。' + (maxRecursion ? `最多递归匹配 ${maxRecursion} 层。` : ''));
+    }
+    return { title: body.title, writing, characters, worldbooks, connectionId: body.connectionId, workspaceConnection, notices };
 }

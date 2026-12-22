@@ -1,0 +1,211 @@
+import { writingKinds } from '../actions/writing.js';
+import { getEffectiveConnection } from '../core/connection-labels.js';
+import { escapeHtml, formatDate, formatNumber, normalizeText } from '../core/utils.js';
+import { renderNotices, renderSourcePickers } from './writing-sources.js';
+
+const backButton = `
+    <button type="button" class="secondary-button" data-writing-action="back">
+        <i class="fa-solid fa-arrow-left" aria-hidden="true"></i> 作品列表
+    </button>`;
+
+const connectionField = `
+    <div class="writing-connection">
+        <label class="field-label">
+            <span>模型连接</span>
+            <select class="select-input" data-writing-field="connection"></select>
+        </label>
+        <p class="panel-subtitle" data-writing-connection-note></p>
+        <button type="button" class="writing-link" data-writing-action="connections" hidden>重新读取连接</button>
+    </div>`;
+
+function workFields(work) {
+    const { kind } = work.writing;
+    return `
+        <div class="writing-fields">
+            <label class="field-label">
+                <span>作品标题</span>
+                <input class="text-input" type="text" data-writing-field="title" value="${escapeHtml(work.title)}" placeholder="给作品起个名字" maxlength="256" required aria-describedby="writing-title-error">
+                <span class="field-error" id="writing-title-error" hidden>请填写 1 到 256 个字符的作品标题。</span>
+            </label>
+            <label class="field-label">
+                <span>类型</span>
+                <select class="select-input" data-writing-field="kind">
+                    ${[...writingKinds].map(([value, label]) => `<option value="${value}" ${value === kind ? 'selected' : ''}>${label}</option>`).join('')}
+                </select>
+            </label>
+        </div>
+        <label class="field-label">
+            <span>创作简述</span>
+            <textarea class="text-input" data-writing-field="brief" rows="4" placeholder="故事背景、人物关系，或你想写的一个画面…"></textarea>
+        </label>
+        ${connectionField}`;
+}
+
+export function renderConnections({ draft, connections }, { state, getProviderInfo }) {
+    const existing = draft.connectionId;
+    const selected = draft.useWorkspaceConnection ? 'workspace' : existing ? `agent:${existing}` : '';
+    const options = [['', '仅手写（无模型）']];
+    if (!draft.id) {
+        const provider = getEffectiveConnection(state.settings || {}, getProviderInfo());
+        options.push(['workspace', `沿用酒馆模型 · ${provider.label}`]);
+    }
+    if (existing && !connections.some(item => item.id === existing)) {
+        options.push([`agent:${existing}`, `当前 Agent 连接 · ${existing}`]);
+    }
+    for (const item of connections) {
+        const version = item.revision ? ` · v${item.revision}` : '';
+        options.push([`agent:${item.id}`, `Agent · ${item.name}${version}`]);
+    }
+    return options.map(([value, label]) => `<option value="${escapeHtml(value)}" ${selected === value ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
+}
+
+export function renderWritingList({ pageHead }) {
+    return `
+        ${pageHead('创作工作台', '作品保存在当前账号下，可随时打开继续写。', `
+            <button type="button" class="secondary-button" data-writing-action="refresh">
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i> 刷新列表
+            </button>
+            <button type="button" class="primary-button" data-writing-action="new">
+                <i class="fa-solid fa-plus" aria-hidden="true"></i> 新建作品
+            </button>`)}
+        <section class="panel">
+            <div class="panel-header">
+                <h2 class="panel-title">我的作品 <span class="writing-muted" data-writing-total></span></h2>
+                <input type="search" class="text-input writing-filter" data-writing-search="works" aria-label="搜索作品" placeholder="搜索标题、类型或当前场景">
+            </div>
+            <div data-writing-feedback role="status"></div>
+            <div class="writing-library" data-writing-works></div>
+        </section>`;
+}
+
+export function renderWorks(works, query) {
+    const search = normalizeText(query.trim());
+    const matches = works.filter(work => !search || normalizeText([work.title, writingKinds.get(work.kind), work.sceneTitle].join(' ')).includes(search));
+    return matches.map(work => `
+        <button class="writing-work" data-writing-open="${escapeHtml(work.id)}" type="button">
+            <span class="writing-kind">${writingKinds.get(work.kind) || '作品'}</span>
+            <strong>${escapeHtml(work.title)}</strong>
+            <span class="writing-current">${escapeHtml(work.sceneTitle || '未命名场景')}</span>
+            <span class="writing-byline">
+                <span>${formatNumber(work.sceneCount)} 个场景</span>
+                ${work.createdAt ? `<span>${formatDate(work.createdAt)} 创建</span>` : ''}
+                <i class="fa-solid fa-arrow-right" aria-hidden="true"></i>
+            </span>
+        </button>`).join('') || `
+        <div class="writing-empty">
+            <i class="fa-solid fa-pen-nib" aria-hidden="true"></i>
+            <strong>${search ? '没有匹配的作品' : '还没有作品'}</strong>
+            <span>${search ? '试试其他关键词。' : '点击「新建作品」，从空白场景开始，或带入角色卡和世界书。'}</span>
+        </div>`;
+}
+
+export function renderNewWork(work, { pageHead }) {
+    return `
+        ${pageHead('新建作品', '填写标题即可开始。素材和模型都可以不选。', backButton)}
+        <fieldset class="writing-setup">
+            <legend class="visually-hidden">新建作品</legend>
+            <section class="panel writing-details">
+                <h2 class="panel-title">作品信息</h2>
+                ${workFields(work)}
+                <details>
+                    <summary>开篇场景（可选）</summary>
+                    <div class="writing-details">
+                        <label class="field-label">
+                            <span>场景标题</span>
+                            <input class="text-input" type="text" data-writing-field="sceneTitle" value="${escapeHtml(work.writing.scenes[0].title)}">
+                        </label>
+                        <label class="field-label">
+                            <span>场景正文</span>
+                            <textarea class="text-input" rows="5" data-writing-field="text" placeholder="写下开头，或粘贴需要续写的原文…"></textarea>
+                        </label>
+                    </div>
+                </details>
+            </section>
+            ${renderSourcePickers()}
+            <section class="panel writing-launch">
+                <div class="row-actions">
+                    <button class="secondary-button" type="button" data-writing-action="preview">
+                        <i class="fa-solid fa-list-check" aria-hidden="true"></i> 预检素材
+                    </button>
+                    <button class="primary-button" type="button" data-writing-action="create">
+                        <i class="fa-solid fa-pen-nib" aria-hidden="true"></i> 创建作品
+                    </button>
+                </div>
+                <p class="panel-subtitle">预检只检查所选素材和连接，不会创建作品。</p>
+                <div data-writing-feedback role="status"></div>
+            </section>
+        </fieldset>`;
+}
+
+export function renderScenes({ scenes, activeSceneId }) {
+    return scenes.map((scene, index) => `
+        <button type="button" data-writing-scene="${escapeHtml(scene.id)}" aria-current="${activeSceneId === scene.id}" class="resource-row">
+            <span>${index + 1}</span>
+            <strong>${escapeHtml(scene.title || '未命名场景')}</strong>
+        </button>`).join('');
+}
+
+export function renderEditor(work, notices) {
+    const agent = `/modern/?view=agent&amp;cid=${encodeURIComponent(work.id)}`;
+    return `
+        <header class="writing-editor-head">
+            ${backButton}
+            <h1 data-writing-heading class="page-title">${escapeHtml(work.title)}</h1>
+            <div class="row-actions">
+                <span data-writing-status role="status"></span>
+                <a class="secondary-button" href="${agent}" target="_blank" rel="noopener noreferrer" title="在新标签页打开已保存的 Agent 会话">
+                    Agent 会话 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+                </a>
+                <button type="button" class="primary-button" data-writing-action="save" title="保存作品（Ctrl / ⌘ + S）">
+                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i> 保存作品
+                </button>
+            </div>
+        </header>
+        <div data-writing-feedback role="status"></div>
+        <div class="writing-editor">
+            <section class="panel writing-toc">
+                <div class="panel-header">
+                    <h2 class="panel-title">场景</h2>
+                    <button type="button" class="secondary-button compact-button" data-writing-action="add-scene">
+                        <i class="fa-solid fa-plus" aria-hidden="true"></i> 新增场景
+                    </button>
+                </div>
+                <div class="writing-scenes" data-writing-scenes></div>
+            </section>
+            <section class="panel writing-manuscript" aria-label="场景编辑">
+                <div class="writing-scene-head">
+                    <input class="text-input" type="text" data-writing-field="sceneTitle" aria-label="场景标题" placeholder="场景标题">
+                    <span class="writing-muted" data-writing-length></span>
+                </div>
+                <textarea data-writing-field="text" aria-label="场景正文" placeholder="在这里写下这个场景…" spellcheck="false"></textarea>
+            </section>
+            <aside class="panel writing-settings">
+                <details open>
+                    <summary>作品信息</summary>
+                    <div class="writing-details">${workFields(work)}</div>
+                </details>
+                <details open>
+                    <summary>素材来源</summary>
+                    <div class="writing-links" data-writing-links></div>
+                    ${notices.length ? `<p class="panel-subtitle">创建时的提示</p>${renderNotices(notices)}` : ''}
+                </details>
+            </aside>
+        </div>`;
+}
+
+export function renderConflict(remote) {
+    if (!remote) return `<button type="button" class="secondary-button" data-writing-action="compare">查看最新版本</button>`;
+    return `
+        <details class="writing-compare" open>
+            <summary>服务器版本 v${remote.contentRevision} · ${escapeHtml(remote.title)} · ${writingKinds.get(remote.writing.kind)}</summary>
+            <div class="writing-review">
+                <p>${escapeHtml(remote.writing.brief)}</p>
+                ${remote.writing.scenes.map(scene => `<h3>${escapeHtml(scene.title)}</h3><p>${escapeHtml(scene.text)}</p>`).join('')}
+            </div>
+        </details>
+        <p>本地稿仍可编辑。选择保留本地稿后，需再次保存才会替换服务器上的标题、类型、简述和场景。</p>
+        <div class="row-actions">
+            <button type="button" class="secondary-button" data-writing-action="keep-local">保留本地稿继续编辑</button>
+            <button type="button" class="secondary-button" data-writing-action="use-remote">载入服务器版本</button>
+        </div>`;
+}

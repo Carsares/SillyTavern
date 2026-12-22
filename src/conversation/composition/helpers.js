@@ -29,6 +29,15 @@ export function assertRequestBudget(context, connection, capability, plan) {
     invariant(Number.isFinite(limit) && estimated <= limit, 'budget-blocked', 'Auxiliary context exceeds the conservative input budget', 422, { estimatedTokens: estimated, workingBudget: limit });
 }
 
+/** A writing project can switch between chat and text connections after creation. */
+export function withWritingTextTemplate(snapshot, type) {
+    const { settings } = snapshot;
+    if (type !== 'text' || settings?.writing?.version !== 1 || settings.presetId) return snapshot;
+    // Use the built-in text format for this compilation only. Never persist or override a user preset.
+    const preset = { id: 'writing-text-template', kind: 'preset', data: { mode: 'text' } };
+    return { ...snapshot, settings: { ...settings, presetId: preset.id }, resources: [...snapshot.resources, preset] };
+}
+
 /** Use exactly the already-compiled template; never flatten text-provider history ad hoc. */
 export function frozenTextPrompt(plan) {
     invariant(plan.mode === 'text' && typeof plan.prompt === 'string', 'missing-text-template', 'Text connections require a compiled text preset', 422);

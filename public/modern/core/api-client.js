@@ -66,7 +66,9 @@ export function createApiClient({ onTokenChange = /** @type {(token: string) => 
             return fetchWithCsrf(path, options, false);
         }
         if (response.status === 403) {
-            throw new Error('当前会话没有访问权限，请先登录。');
+            const error = /** @type {Error & { status?: number }} */ (new Error('当前会话没有访问权限，请先登录。'));
+            error.status = response.status;
+            throw error;
         }
         if (!response.ok) {
             const error = /** @type {Error & { status?: number, body?: string }} */ (new Error(`${path} failed: ${response.status}`));

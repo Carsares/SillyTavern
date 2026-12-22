@@ -1,0 +1,548 @@
+.writing-workspace {
+    container: writing / inline-size;
+    max-width: 1420px;
+    margin-inline: auto;
+    scroll-margin-top: calc(var(--modern-topbar-height, 66px) + 16px);
+    overflow-wrap: anywhere;
+}
+
+.writing-workspace :is(input, textarea, select, label, details, .row-actions) {
+    min-width: 0;
+}
+
+.writing-workspace :is(.text-input, .select-input) {
+    font-weight: 400;
+    font-size: 14px;
+}
+
+.writing-workspace textarea {
+    padding: 10px 12px;
+    resize: vertical;
+    line-height: 1.7;
+}
+
+.writing-workspace button:disabled {
+    cursor: default;
+    opacity: .58;
+    transform: none;
+    box-shadow: none;
+}
+
+.writing-workspace .primary-button {
+    color: var(--surface);
+}
+
+.writing-muted,
+.writing-byline,
+.writing-workspace [data-writing-status],
+.writing-workspace small {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-muted);
+}
+
+.writing-workspace small {
+    display: block;
+}
+
+.writing-workspace summary {
+    cursor: pointer;
+    color: var(--text);
+    font-weight: 680;
+}
+
+.writing-workspace details[open] > summary {
+    margin-bottom: 12px;
+}
+
+.writing-filter {
+    max-width: 310px;
+}
+
+.writing-library {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
+}
+
+.writing-work {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+    gap: 8px;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: linear-gradient(120deg, var(--surface-muted), var(--surface));
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+}
+
+.writing-work:hover {
+    border-color: var(--accent);
+    box-shadow: var(--shadow-soft);
+}
+
+.writing-work > strong {
+    font-size: 18px;
+}
+
+.writing-current,
+.writing-work > strong,
+.writing-editor-head h1,
+.writing-scenes strong {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.writing-current {
+    color: var(--text-muted);
+}
+
+.writing-byline {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+}
+
+.writing-byline i {
+    margin-left: auto;
+    color: var(--accent);
+}
+
+.writing-kind,
+.writing-chip {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+    font-size: 12px;
+    font-weight: 680;
+}
+
+.writing-empty {
+    grid-column: 1 / -1;
+    display: grid;
+    gap: 8px;
+    justify-items: center;
+    padding: 44px 14px;
+    color: var(--text-muted);
+    text-align: center;
+}
+
+.writing-empty i {
+    margin-bottom: 6px;
+    color: var(--accent);
+    font-size: 26px;
+}
+
+.writing-empty strong {
+    color: var(--text);
+    font-size: 16px;
+}
+
+/* 新建时先填信息，右侧可选素材。窄屏按文档顺序把预检和创建放在最后。 */
+.writing-setup,
+.writing-editor,
+.writing-details,
+.writing-pickers {
+    display: grid;
+    align-items: start;
+    min-width: 0;
+    gap: 14px;
+}
+
+.writing-setup {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+    grid-template-rows: auto 1fr;
+}
+
+.writing-details,
+.writing-pickers {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.writing-pickers {
+    grid-row: 1 / 3;
+    grid-column: 2;
+}
+
+.writing-fields {
+    display: grid;
+    gap: 10px;
+    grid-template-columns: minmax(0, 1fr) 112px;
+}
+
+.writing-picker {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+}
+
+.writing-picker [data-writing-count] {
+    margin-left: 6px;
+    color: var(--accent);
+}
+
+.writing-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-chips:empty {
+    display: none;
+}
+
+.writing-chip {
+    max-width: 100%;
+    border: 1px solid transparent;
+    cursor: pointer;
+}
+
+.writing-chip:hover {
+    border-color: currentColor;
+}
+
+.writing-options {
+    display: grid;
+    max-height: 198px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    scrollbar-gutter: stable;
+}
+
+.writing-options p {
+    margin: 10px;
+}
+
+.writing-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    min-height: 40px;
+    cursor: pointer;
+}
+
+.writing-option:hover {
+    background: var(--surface-muted);
+}
+
+.writing-option:has(:checked) {
+    background: var(--accent-soft);
+}
+
+.writing-option:has(:disabled) {
+    cursor: default;
+    color: var(--text-muted);
+}
+
+.writing-option input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
+}
+
+.writing-option img {
+    flex: none;
+    border-radius: 5px;
+    object-fit: cover;
+}
+
+.writing-launch .panel-subtitle {
+    margin-top: 10px;
+}
+
+.writing-summary,
+.writing-error {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+    font-size: 13px;
+}
+
+.writing-summary strong,
+.writing-link {
+    color: var(--accent-strong);
+}
+
+.writing-notices {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--text);
+    font-size: 12px;
+}
+
+.writing-notices li + li {
+    margin-top: 4px;
+}
+
+.writing-error {
+    margin: 12px 0;
+    background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.writing-error p {
+    margin: 4px 0;
+}
+
+.writing-compare {
+    width: 100%;
+}
+
+.writing-review {
+    max-height: 35vh;
+    overflow: auto;
+    background: var(--surface);
+    padding: 10px;
+}
+
+.writing-review p {
+    white-space: pre-wrap;
+}
+
+/* 写作时把正文留在同一个控件，目录与作品信息独立滚动。 */
+.writing-editor-head {
+    position: sticky;
+    top: var(--modern-topbar-height, 66px);
+    z-index: 2;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: center;
+    padding: 10px 0;
+    margin-bottom: 4px;
+    background: var(--bg);
+}
+
+.writing-editor-head .row-actions {
+    align-items: center;
+}
+
+.writing-editor-head h1 {
+    font-size: 20px;
+}
+
+.writing-editor-head [data-writing-status].is-dirty {
+    color: var(--accent-strong);
+    font-weight: 680;
+}
+
+.writing-editor {
+    grid-template-columns: minmax(254px, 26%) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+}
+
+.writing-scenes {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    max-height: min(25vh, 260px);
+    overflow: auto;
+}
+
+.writing-scenes strong {
+    font-weight: 550;
+}
+
+.writing-scenes .resource-row[aria-current="true"] {
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+}
+
+.writing-scenes .resource-row > span {
+    min-width: 2ch;
+    text-align: center;
+    font: 12px var(--mono);
+}
+
+.writing-manuscript {
+    display: flex;
+    grid-column: 2;
+    grid-row: 1 / 3;
+    flex-direction: column;
+    height: clamp(420px, calc(100dvh - var(--modern-topbar-height, 66px) - 110px), 1050px);
+    padding: 0;
+    overflow: hidden;
+}
+
+.writing-scene-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    margin: 0 18px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+}
+
+.writing-scene-head .text-input {
+    border-color: transparent;
+    font-weight: 700;
+    font-size: 18px;
+}
+
+.writing-scene-head .text-input:hover {
+    border-color: var(--border);
+}
+
+.writing-manuscript textarea {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    padding: 20px clamp(18px, 4cqi, 56px) 48px;
+    resize: none;
+    border: none;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1.95;
+    tab-size: 4;
+    scrollbar-gutter: stable;
+}
+
+.writing-manuscript:focus-within {
+    border-color: var(--accent);
+}
+
+.writing-manuscript textarea:focus {
+    outline: none;
+}
+
+.writing-settings .writing-fields {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.writing-settings details + details {
+    border-top: 1px solid var(--border);
+    margin-top: 14px;
+    padding-top: 14px;
+}
+
+.writing-link {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    padding: 6px 0;
+    border: none;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+}
+
+.writing-link:hover {
+    text-decoration: underline;
+}
+
+.writing-links {
+    max-height: 280px;
+    overflow: auto;
+}
+
+@container writing (max-width: 760px) {
+    .writing-setup,
+    .writing-editor {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto;
+        gap: 10px;
+    }
+
+    .writing-pickers,
+    .writing-manuscript {
+        grid-column: 1;
+        grid-row: auto;
+    }
+
+    .writing-editor-head {
+        grid-template-columns: auto minmax(0, 1fr);
+        gap: 8px;
+    }
+
+    .writing-editor-head .row-actions {
+        grid-column: 1 / -1;
+    }
+
+    .writing-editor-head [data-writing-status] {
+        margin-right: auto;
+    }
+
+    .writing-editor-head :is(a, button) {
+        padding: 0 9px;
+        gap: 5px;
+        font-size: 13px;
+    }
+
+    .writing-toc {
+        padding: 10px 12px;
+    }
+
+    .writing-toc .panel-header {
+        margin-bottom: 6px;
+    }
+
+    .writing-scenes {
+        display: flex;
+        max-height: none;
+    }
+
+    .writing-scenes .resource-row {
+        flex: none;
+        width: auto;
+        max-width: 190px;
+    }
+
+    .writing-manuscript {
+        height: max(350px, calc(100dvh - var(--modern-topbar-height, 105px) - 247px));
+    }
+
+    .writing-scene-head {
+        margin: 0 10px;
+        padding: 6px 0;
+    }
+
+    .writing-manuscript textarea {
+        padding: 14px 18px 32px;
+        font-size: 16px;
+    }
+}
+
+@container writing (max-width: 440px) {
+    .writing-fields {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .writing-filter {
+        max-width: none;
+    }
+
+    .writing-editor-head [data-writing-status] {
+        width: 100%;
+    }
+
+    .writing-editor-head .row-actions {
+        justify-content: space-between;
+    }
+
+    .writing-editor-head .row-actions > :is(a, button) {
+        flex: 1;
+    }
+}

@@ -25,7 +25,7 @@ import { ProtocolError, invariant, TOOL_LIMITS } from '../../../public/shared/co
 
 import { createProviderStream, createProviderModel } from '../providers/chat/bridge.js';
 import { createRedactor } from '../providers/core/index.js';
-import { requireNewDirectory, normalizeConnection, hydrateParts, assertRequestBudget, frozenTextPrompt } from './helpers.js';
+import { requireNewDirectory, normalizeConnection, hydrateParts, assertRequestBudget, frozenTextPrompt, withWritingTextTemplate } from './helpers.js';
 
 import { downloadImage } from './download.js';
 import { prepareProviderJob, supportsAsyncJobs } from './provider-jobs.js';
@@ -204,7 +204,7 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
             const capability = options.capabilities ?? capabilities(resolveConnection(snapshot));
             const hydrated = { ...snapshot, messages: snapshot.messages.map(message => ({ ...message,
                 content: hydrateParts(message.content, attachments, capability), ...(message.providerParts ? { providerParts: hydrateParts(message.providerParts, attachments, capability) } : {}), media: hydrateParts(message.media, attachments, capability) })) };
-            return compileContext(hydrated, { ...options, capabilities: capability, media: hydrateParts(options.media, attachments, capability) });
+            return compileContext(withWritingTextTemplate(hydrated, capability.type), { ...options, capabilities: capability, media: hydrateParts(options.media, attachments, capability) });
         }
         async function generateMemory(input) {
             input.signal?.throwIfAborted();

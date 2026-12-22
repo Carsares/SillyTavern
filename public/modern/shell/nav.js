@@ -18,7 +18,7 @@ export function createNav({ state, elements, getRouteCount, getRouteUnreadCount 
     function renderNav() {
         elements.navList.innerHTML = routes.map(route => `
                 <button class="nav-button ${route.id === state.route ? 'active' : ''}" type="button" data-route="${route.id}">
-                    <i class="fa-solid ${route.icon}"></i>
+                    <i class="fa-solid ${route.icon}" aria-hidden="true"></i>
                     <span>${escapeHtml(route.label)}</span>
                     ${renderNavBadge(route.id)}
                 </button>

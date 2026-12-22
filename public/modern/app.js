@@ -9,6 +9,7 @@ import {
 import { createApiClient } from './core/api-client.js';
 import { createBridgeReload } from './core/bridge-reload.js';
 import { createInspectorItemizedActions } from './actions/inspector-itemized.js';
+import { createWritingActions } from './actions/writing.js';
 import { createLegacyBridge } from './core/legacy-bridge.js';
 import { backgroundPageSize, createModernState } from './core/state.js';
 import { getElementScrollTop, getScrollTop, restoreElementScrollTop, restoreScrollTop } from './core/scroll-state.js';
@@ -244,6 +245,7 @@ const routeContext = createRouteContext({
         matchesQuery,
         render,
         showToast,
+        writing: createWritingActions({ apiFetch }),
     },
     activity: activityActions,
     constants: {

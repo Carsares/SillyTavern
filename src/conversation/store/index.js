@@ -2,6 +2,7 @@ import { validateMediaReferences } from './media.js';
 import { CONNECTION_SETTING_KEYS, auxiliaryConnectionIds } from './references.js';
 import { initializeDatabase, unitOfWork, materialize, UNIT, ENTITY_TABLES } from './persistence.js';
 import { validateBackup as validateBackupData, validateAttachment } from './backup.js';
+import { checkWritingUpdate } from '../workspace/validation.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -265,17 +266,40 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         const references = value => Array.isArray(value) ? value.some(references) : value && typeof value === 'object' ? value.attachmentId === aid || value.id === aid || Object.values(value).some(references) : false;
         return ENTITY_TABLES.filter(table => table !== 'attachments').some(table => Object.values(s[table]).some(references)) || Object.values(s.events).some(references);
     };
+    const insertResource = (s, input) => {
+        invariant(RESOURCE_KINDS.includes(input.kind), 'invalid-resource', 'Unknown resource kind');
+        const r = { ...copy(input), id: id(), revision: 1 };
+        s.resources[r.id] = { revision: 1, versions: { 1: r } };
+        return r;
+    };
+    const createConversation = (s, { title = '', settings = {}, resourceRefs = [] } = {}) => {
+        const c = { id: id(), title, contentRevision: 0, memoryRevision: 0, activeTurnId: null, resourceRefs: copy(resourceRefs), explicitResourceRefs: copy(resourceRefs),
+            settings: { ...copy(settings), worldInfo: { ...copy(settings.worldInfo ?? {}), turnIndex: 0 } }, createdAt: now() };
+        s.conversations[c.id] = c;
+        c.resourceRefs = refs(s, c);
+        event(s, c.id, 'conversation.changed', {});
+        return c;
+    };
     const api = {
         subscribe: listener => {
             invariant(!closed && typeof listener === 'function', 'invalid-listener', 'An open store and listener function are required');
             listeners.add(listener); return () => listeners.delete(listener);
         },
-        createConversation: ({ title = '', settings = {}, resourceRefs = [] } = {}) => tx(s => { const c = { id: id(), title, contentRevision: 0, memoryRevision: 0, activeTurnId: null, resourceRefs: copy(resourceRefs), explicitResourceRefs: copy(resourceRefs), settings: { ...copy(settings), worldInfo: { ...copy(settings.worldInfo ?? {}), turnIndex: 0 } }, createdAt: now() }; s.conversations[c.id] = c; c.resourceRefs = refs(s, c); event(s, c.id, 'conversation.changed', {}); return c; }),
+        createConversation: input => tx(s => createConversation(s, input)),
+        // Bind generated IDs (including group members) and check all references in the same commit.
+        createConversationWithResources: build => tx(s => {
+            const conversation = build(input => {
+                const { id, kind, revision } = insertResource(s, input);
+                return { id, kind, revision };
+            });
+            invariant(conversation?.settings && typeof conversation.then !== 'function', 'invalid-conversation', 'Expected synchronous conversation settings');
+            return createConversation(s, conversation);
+        }),
         listConversations: () => redact(Object.values(read().conversations)),
         getConversation: cid => snapshot(read(), cid),
         getTurnSnapshot: tid => { const s = read(); return turnSnapshot(s, get(s.turns, tid)); },
         deleteConversation: (cid, revision) => tx(s => { const c = conv(s, cid); idle(c); check(c.contentRevision, revision); for (const kind of ['messages', 'turns', 'snapshots', 'summaries', 'memories', 'folds', 'jobs', 'tools', 'traces']) for (const [key, value] of Object.entries(s[kind])) if (value.conversationId === cid) delete s[kind][key]; delete s.events[cid]; delete s.conversations[cid]; return { deleted: true }; }),
-        createResource: input => tx(s => { invariant(RESOURCE_KINDS.includes(input.kind), 'invalid-resource', 'Unknown resource kind'); const r = { ...copy(input), id: id(), revision: 1 }; s.resources[r.id] = { revision: 1, versions: { 1: r } }; return redact(r); }),
+        createResource: input => tx(s => redact(insertResource(s, input))),
         listResources: kind => Object.values(read().resources).filter(r => !r.deletedAt).map(r => redact(r.versions[r.revision])).filter(r => !kind || r.kind === kind),
         getResource: (rid, revision) => redact(resource(read(), rid, revision)),
         getConnection: (rid, revision) => { const r = resource(read(), rid, revision); invariant(r.kind === 'connection', 'invalid-resource', 'Expected connection'); return r; },
@@ -405,7 +429,15 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                 b.revision++; c.memoryRevision++; invalidate(s, cid); event(s, cid, 'memory.updated', { id: b.id });
             } else {
                 check(c.contentRevision, cmd.expectedContentRevision);
-                if (cmd.type === 'conversation.configure') { const turnIndex = c.settings.worldInfo?.turnIndex ?? 0; c.settings = { ...c.settings, ...copy(cmd.settings) }; c.settings.worldInfo = { ...c.settings.worldInfo, turnIndex }; if (cmd.title !== undefined) c.title = cmd.title; if (cmd.resourceRefs !== undefined) c.explicitResourceRefs = copy(cmd.resourceRefs); c.resourceRefs = refs(s, c); } else if (cmd.type === 'fold.expand') { const b = get(s.folds, cmd.foldId ?? cmd.id); invariant(b.conversationId === cid, 'not-found', 'Fold not found', 404); b.status = 'stale'; b.revision++; c.memoryRevision++; } else {
+                if (cmd.type === 'conversation.configure') {
+                    checkWritingUpdate(c, cmd);
+                    const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
+                    c.settings = { ...c.settings, ...copy(cmd.settings) };
+                    c.settings.worldInfo = { ...c.settings.worldInfo, turnIndex };
+                    if (cmd.title !== undefined) c.title = cmd.title;
+                    if (cmd.resourceRefs !== undefined) c.explicitResourceRefs = copy(cmd.resourceRefs);
+                    c.resourceRefs = refs(s, c);
+                } else if (cmd.type === 'fold.expand') { const b = get(s.folds, cmd.foldId ?? cmd.id); invariant(b.conversationId === cid, 'not-found', 'Fold not found', 404); b.status = 'stale'; b.revision++; c.memoryRevision++; } else {
                     const m = get(s.messages, cmd.messageId); invariant(m.conversationId === cid && !m.deletedAt, 'not-found', 'Message not found', 404);
                     if (cmd.type === 'message.delete') m.deletedAt = now();
                     else if (cmd.type === 'message.hide') { invariant(typeof cmd.hidden === 'boolean', 'invalid-command', 'hidden must be boolean'); m.userHidden = cmd.hidden; } else if (cmd.type === 'message.edit') { if (cmd.media !== undefined) validateMedia(s, cmd.media); const old = current(m); const v = { ...copy(old), content: cmd.content ?? old.content, media: copy(cmd.media ?? old.media), revision: Math.max(...m.versions.map(v => v.revision)) + 1, candidateRevision: old.candidateId ? Math.max(...m.versions.filter(v => v.candidateId === old.candidateId).map(v => v.candidateRevision)) + 1 : null }; m.versions.push(v); select(m, v); } else if (cmd.type === 'candidate.select') { const v = [...m.versions].reverse().find(v => v.candidateId === cmd.candidateId && (cmd.candidateRevision === undefined || v.candidateRevision === cmd.candidateRevision)); invariant(v, 'not-found', 'Candidate not found', 404); select(m, v); } else invariant(false, 'invalid-command', 'Unknown command');
