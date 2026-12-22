@@ -13,7 +13,7 @@ export function createChatRoute(ctx) {
     const { handleChatContextClick } = createChatContextEvents(ctx);
     const { handleChatFileClick } = createChatFileEvents(ctx);
     const { handleChatInput, handleChatInputChange, handleChatInputKeydown } = createChatInputEvents(ctx);
-    const { handleChatMessageClick } = createChatMessageEvents(ctx);
+    const { handleChatMessageClick, openWritingDialog } = createChatMessageEvents(ctx);
     const {
         bindChatToolsDom,
         handleChatToolsChange,
@@ -100,6 +100,7 @@ export function createChatRoute(ctx) {
 
     return {
         render,
+        openWritingDialog,
         handleClick,
         handleInput,
         handleChange,

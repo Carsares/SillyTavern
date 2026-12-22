@@ -18,7 +18,7 @@ function identifier(value, field) {
     check(typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\\/\x00-\x1f]/u.test(value) && !['.', '..', '__proto__', 'constructor', 'prototype'].includes(value), field);
     return value;
 }
-function text(value, field) {
+export function text(value, field) {
     check(value === undefined || typeof value === 'string', field);
     const result = (value ?? '').replace(/\{\{charIfNotGroup\}\}/gi, '{{char}}');
     check(result.length <= 100000 && !/\{\{(?!\s*(?:char|user|scenario|type)\s*\}\})/u.test(result), `${field}.macros`);
@@ -351,7 +351,7 @@ export async function projectWorkspace(directories, body) {
 
 const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'useWritingTiming', 'writing']);
 
-function sourceIds(values, field) {
+export function sourceIds(values, field) {
     check(Array.isArray(values), field);
     const ids = new Set();
     for (const value of values) {

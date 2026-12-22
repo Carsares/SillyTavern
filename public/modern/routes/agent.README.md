@@ -5,6 +5,7 @@ command palette. The existing dashboard, chat, characters, groups, worldbooks,
 presets, personas, assets, remote resources, API, extensions, activity and settings
 routes remain registered. Their renderers and the original chat actions are not
 replaced. The initial default page is unchanged.
+> 写作入口与操作见 [Modern 创作工作台使用指南](../../../docs/conversation/modern-writing.md)。
 
 `routes/agent.js` registers an additional route. The component uses a visible
 same-origin iframe for the complete `/modern/conversation/` client, including its

@@ -93,7 +93,7 @@ export function renderCast(characters, cast) {
 export function renderDirectorConnections(connections, savedId, selected) {
     const saved = connections.find(item => item.id === savedId);
     return renderOptions([
-        ['', savedId ? `作品默认 · ${saved?.name || savedId}` : '请选择模型连接'],
+        ['', savedId ? `作品默认 · ${saved?.name || '连接不可用'}` : '请选择模型连接'],
         ...connections.filter(item => item.id !== savedId).map(({ id, name }) => [id, name]),
     ], selected);
 }

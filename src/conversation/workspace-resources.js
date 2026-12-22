@@ -3,6 +3,7 @@ import { SCHEMA_VERSION, ProtocolError } from '../../public/shared/conversation/
 import { compileContext } from '../../public/shared/conversation/assembly/index.js';
 import { validateResource } from './resources/index.js';
 import { projectWorkspace, projectWriting } from './workspace/projection.js';
+import { exportWriting, importWriting } from './workspace/bundle.js';
 import { prepareWriting } from './workspace/writing.js';
 
 function createProjectedConversation({ store, resources }, build) {
@@ -71,6 +72,26 @@ export function createWorkspaceRouter(services) {
         const conversation = createProjectedConversation(services, build);
         res.status(201).json({ conversationId: conversation.id, conversation, notices: preview.notices });
     });
+    const portable = handler => workspaceRequest((req, res) => {
+        try {
+            const result = handler(services.store, req.body);
+            return res.status(result.conversationId ? 201 : 200).json(result);
+        } catch (error) {
+            if (!(error instanceof ProtocolError) || error.status >= 500) throw error;
+            if (error.code === 'not-found') return res.status(404).json({ error: { code: 'not-found', message: '找不到作品或所需素材。' } });
+            if (error.code === 'revision-conflict') return res.status(409).json({ error: { code: error.code, message: error.message } });
+            const field = error.details?.fields?.[0];
+            const message = {
+                'bundle.size': '作品包超过 16 MiB。',
+                'writing.models': '作品包不能携带模型连接，请使用已脱敏的文件。',
+                'writing.worldInfo.bookRevision': '计时记录与世界书版本不一致，无法安全导出。',
+                'writing.workflow': '作品包中的技能或流程配置无效。',
+            }[field] ?? '作品包格式、素材或引用无效，请检查后重试。';
+            return res.status(422).json({ error: { code: 'invalid-writing-bundle', message, field } });
+        }
+    });
+    router.post('/writing/export', portable(exportWriting));
+    router.post('/writing/import', portable(importWriting));
     router.post('/writing/preview', writing(false));
     router.post('/writing/create', writing(true));
     router.use((error, req, res, next) => {

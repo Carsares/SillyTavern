@@ -603,3 +603,37 @@ test('advances writing time and rotation only on adoption and resumes both after
     expect(settings().writing.worldInfo).toEqual(worldInfo);
     expect(settings().worldInfo).toEqual(work.settings.worldInfo);
 });
+
+test('keeps balanced tool rows and a work-specific default across scene changes', async ({ page, writing }) => {
+    const agent = writing.addAgentConnection();
+    await startWork(page, '雨夜来信');
+    const work = await createWork(page, writing);
+    const label = page.locator('[data-writing-default]');
+    await expect(label).toHaveText('作品默认 · 仅手写');
+    await connection(page).selectOption('agent:' + agent.id);
+    await expect(label).toHaveText('作品默认 · 合成写作连接');
+    await button(page, '新增场景').click();
+    await saveWork(page);
+    await expect(label).toHaveText('作品默认 · 合成写作连接');
+    const tabs = page.getByRole('tablist', { name: '创作工具' }).getByRole('tab');
+    for (const width of [1280, 1500, 1920, 360]) {
+        await page.setViewportSize({ width, height: 800 });
+        const rows = await tabs.evaluateAll(items => items.map(el => el.getBoundingClientRect().top));
+        expect(await page.locator('html').evaluate(root => root.scrollWidth)).toBeLessThanOrEqual(width);
+        expect(rows).toHaveLength(6);
+        expect(rows.filter(y => y === rows[0])).toHaveLength(width === 1920 ? 6 : 3);
+        expect(rows.slice(3).every(y => y === rows[3])).toBe(true);
+    }
+    await tabs.first().press('ArrowLeft');
+    await expect(tabs.last()).toBeFocused();
+    await expect(tabs.last()).toHaveCSS('outline-style', 'solid');
+    await tabs.last().press('ArrowRight');
+    await expect(tabs.first()).toBeFocused();
+    await page.route('**/resources?kind=connection', route => route.fulfill({ json: { resources: [] } }));
+    await gotoModern(page, 'writing', '创作工作台');
+    await page.locator(`[data-writing-open="${work.id}"]`).click();
+    await expect(label).toHaveText('作品默认 · 连接不可用');
+    await connection(page).selectOption('');
+    await saveWork(page);
+    await expect(label).toHaveText('作品默认 · 仅手写');
+});

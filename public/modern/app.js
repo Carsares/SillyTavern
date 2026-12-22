@@ -120,7 +120,6 @@ const {
     getBackgroundFilename,
     getCharacterAvatarUrl,
     getChatCompletionModel,
-    getChatEntityAvatarUrl,
     getChatEntityName,
     getChatId,
     getChatMessageCount,
@@ -149,7 +148,6 @@ const {
 const commonComponents = createCommonComponents({
     state,
     getCharacterAvatarUrl,
-    getChatEntityAvatarUrl,
     getGroupAvatarUrl,
     getEntityUnreadCount,
 });

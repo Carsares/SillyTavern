@@ -1,6 +1,7 @@
+import assert from 'node:assert/strict';
 import { expect } from '@playwright/test';
 import { gotoModern } from './modern-test-utils.js';
-import { button, connection, createWork, expectSubmission, field, saveWork, startWork, test } from './modern-writing-fixture.js';
+import { button, connection, createWork, downloadWriting, expectSubmission, field, saveWork, startWork, test, uploadWriting } from './modern-writing-fixture.js';
 
 const cast = [
     { avatar: 'lin.png', name: '林舟', description: '守塔人随身带一枚铜哨。' },
@@ -496,4 +497,147 @@ test('keeps summaries editable until confirmation and excludes stale scene memor
     await tab(page, '导演').click();
     expect(await direct(page, writing, shen)).not.toContain(secret);
     expect(await direct(page, writing, '')).not.toContain(secret);
+});
+
+test('previews a portable work on mobile and reopens a new copy with remapped private knowledge on every branch', async ({ page, writing }) => {
+    test.setTimeout(45000);
+    const reviewer = writing.addAgentConnection('异机审校', 'foreign-reviewer');
+    const { id, lin, shen } = await openResearch(page, writing);
+    await setPublicDetails(page);
+    await addFact(page, { text: surname, source: '雨夜第一章', visibleTo: ['林舟'] });
+    await tab(page, '审稿').click();
+    await page.locator('summary').filter({ hasText: '返修、润色与模型' }).click();
+    await page.getByRole('combobox', { name: '审稿与复检模型' }).selectOption(reviewer.id);
+    await button(page, '保留版本').click();
+    await tab(page, '流程').click();
+    await button(page, '添加技能').click();
+    await field(page, '技能名称').fill('港口氛围');
+    await field(page, '技能正文').fill([
+        '保留潮声和雨声。来客叩门时，先写林舟听见的声音，再写他从玻璃上看见的倒影。',
+        '信封边角已经湿透，邮戳还能辨认。让林舟把信放在灯下，暂时不要拆开。',
+        '沈遥只说自己姓沈。林舟没有看过名片之前，只能称她为沈小姐。',
+        '窗外的灯塔每隔几秒扫过照相馆。等雨声停下，才让来客从衣袋里取出名片。',
+        '信封上的地址不要写全。',
+        '最后写名片。',
+    ].join('\n'));
+    await tab(page, '分支').click();
+    await field(page, '地点与时间').fill('午夜的灯塔');
+    await memory(page).fill(secret);
+    await timeline(page).getByLabel('记忆可见范围').selectOption('selected');
+    await timeline(page).getByRole('checkbox', { name: '沈遥' }).check();
+    await button(page, '确认记忆').click();
+    await button(page, '保存检查点').click();
+    await field(page, '新分支或检查点名称（可选）').fill('名片支线');
+    await button(page, '新建分支').click();
+    await saveWork(page);
+
+    const original = writing.store.getConversation(id).conversation;
+    const resources = writing.store.listResources();
+    await tab(page, '资料').click();
+    await page.getByText('导出作品与正文', { exact: true }).click();
+    const txt = await downloadWriting(page, /TXT/i, '.txt');
+    const md = await downloadWriting(page, /Markdown/i, '.md');
+    for (const text of [txt, md]) {
+        expect(text).toContain(opening);
+        expect(text).not.toContain(secret);
+    }
+    expect(md).toContain('# ' + title);
+    const json = await downloadWriting(page, /导出作品/, '.json');
+    const bundle = JSON.parse(json);
+    expect(bundle).toMatchObject({ format: 'modern-writing', version: 1, title });
+    expect(bundle.characters.map(item => item.name)).toEqual(['林舟', '沈遥']);
+    expect(bundle.worldbooks.map(item => item.name)).toEqual(['港口志']);
+    expect(json).not.toMatch(/fake-agent|foreign-reviewer|127\.0\.0\.1|apiKey|baseUrl|合成写作连接/i);
+    for (const item of resources.filter(item => item.kind === 'connection')) expect(json).not.toContain(item.id);
+    expect(original.settings.writing.review.models.review).toBe(reviewer.id);
+    expect(bundle.writing.review.models).toEqual({ review: '', revise: '', polish: '' });
+    expect(writing.requests.exports).toEqual([{ schemaVersion: 1, conversationId: id, expectedContentRevision: original.contentRevision }]);
+
+    await page.setViewportSize({ width: 360, height: 800 });
+    await button(page, '作品列表').click();
+    const filename = '雨夜副本.json';
+    await uploadWriting(page, '导入作品', '无效.json', { format: 'unknown', version: 1 });
+    await expect(page.getByText('不是受支持的作品包。')).toBeVisible();
+    expect(writing.requests.imports).toEqual([]);
+    await uploadWriting(page, '导入作品', filename, bundle);
+    const confirm = button(page, '确认导入为新作品');
+    await expect(confirm).toBeVisible();
+    await expect(page.getByText(/雨夜来信.*1 场景.*2 张角色卡.*1 本世界书/)).toBeVisible();
+    await expect(page.getByText(/启用.*港口氛围.*保留潮声和雨声/s)).toBeVisible();
+    await expect(page.getByText(filename, { exact: false })).toBeVisible();
+    await expectNarrow(page, page.locator('body'));
+    const preview = page.getByRole('region', { name: '导入预览' });
+    await expect(preview).toBeFocused();
+    await expect(page.getByText(/滚动阅读全部指令/)).toBeVisible();
+    await preview.press('End');
+    await expect.poll(() => preview.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(1);
+    const bounds = await preview.evaluate(el => ({
+        overflow: el.scrollWidth - el.clientWidth,
+        bottom: el.getBoundingClientRect().bottom - el.lastElementChild.getBoundingClientRect().bottom,
+    }));
+    assert.equal(bounds.overflow, 0);
+    assert.ok(bounds.bottom >= 8, '指令末尾应完整可见并留有空白');
+    await expect(preview).toContainText('最后写名片。');
+    await page.keyboard.press('Tab');
+    await expect(confirm).toBeFocused();
+    await button(page, '取消').click();
+    await expect(confirm).toBeHidden();
+    expect(writing.requests.imports).toEqual([{ schemaVersion: 1, bundle, preview: true }]);
+    expect(writing.store.listConversations()).toHaveLength(1);
+    expect(writing.store.listResources()).toEqual(resources);
+
+    await uploadWriting(page, '导入作品', filename, bundle);
+    await confirm.click();
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expect(writing.requests.imports.map(item => !!item.preview)).toEqual([true, true, false]);
+    const works = writing.store.listConversations();
+    expect(works).toHaveLength(2);
+    expect(writing.store.getConversation(id).conversation).toEqual(original);
+    const copy = works.find(item => item.id !== id);
+    const [newLin, newShen] = writing.store.getResource(copy.settings.groupId).data.members;
+    expect(newLin).not.toBe(lin);
+    expect(newShen).not.toBe(shen);
+    const work = copy.settings.writing;
+    expect(work.workflow).toEqual(original.settings.writing.workflow);
+    expect(copy.settings.worldbookIds[0]).not.toBe(original.settings.worldbookIds[0]);
+    expect(work.timeline.name).toBe('名片支线');
+    for (const snapshot of [work, work.timeline.branches[0].data, work.timeline.checkpoints[0].data]) {
+        expect(snapshot.review.models).toEqual({ review: '', revise: '', polish: '' });
+        expect(snapshot.research.aliases).toEqual([{ actorId: newShen, label: alias }]);
+        expect(snapshot.research.facts).toMatchObject([{ text: surname, visibleTo: [newLin] }]);
+        expect(JSON.stringify(snapshot.research.facts)).toContain('雨夜第一章');
+        expect(snapshot.scenes[0]).toMatchObject({
+            text: opening, versions: [{ text: opening }], progress: { location: '午夜的灯塔' },
+            memory: { sourceText: opening, text: secret, visibleTo: [newShen] },
+        });
+    }
+    await reopen(page, copy.id);
+    await expect(panel(page)).toContainText(surname);
+    await tab(page, '分支').click();
+    await switchBranch(page, work.timeline.branches[0].id);
+    await expect(memory(page)).toHaveValue(secret);
+    await expect(field(page, '场景正文')).toHaveValue(opening);
+    expect(writing.model.calls).toEqual([]);
+});
+
+test('exports only matching library sources on explicit clicks', async ({ page, writing }) => {
+    const requests = [];
+    await page.route('**/api/characters/export', route => {
+        requests.push(route.request().postDataJSON());
+        return route.fulfill({ body: 'synthetic' });
+    });
+    await page.route('**/api/worldinfo/get', route => {
+        requests.push(route.request().postDataJSON());
+        return route.fulfill({ json: { entries: {} } });
+    });
+    await openResearch(page, writing, opening, '资料');
+    const cardButton = button(page, '导出角色卡 PNG · 林舟');
+    await expect(cardButton).toBeVisible();
+    expect(requests).toEqual([]);
+    expect(await downloadWriting(page, '导出角色卡 PNG · 林舟', '.png')).toBe('synthetic');
+    expect(JSON.parse(await downloadWriting(page, '导出世界书 JSON · 港口志', '.json'))).toEqual({ entries: {} });
+    await cardButton.evaluate(el => el.dataset.sourceId = 'missing.png');
+    await cardButton.click();
+    await expect(page.getByText('当前库中找不到对应文件。')).toBeVisible();
+    expect(requests).toEqual([{ avatar_url: 'lin.png', format: 'png' }, { name: '港口志' }]);
 });

@@ -1,3 +1,32 @@
+// 正文和推理、附件、摘要是不同节点。只读浏览器渲染的文字，保留链接标签，不取地址。
+function visibleMessageText(button, useSelection = false) {
+    const article = button.closest('article.message');
+    if (article.querySelector('[data-opening-message-toggle]:not(:checked)')) {
+        throw new Error('请先展开开场消息。');
+    }
+    const body = article.querySelector(':scope > .message-body, :scope > .message-opening > .message-body');
+    const visible = { checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true };
+    if (!body?.checkVisibility(visible) || !body.getClientRects().length) {
+        throw new Error('当前消息正文不可见。');
+    }
+    const selection = useSelection && window.getSelection();
+    if (selection && !selection.isCollapsed) {
+        if (selection.rangeCount !== 1 || !body.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+            throw new Error('请只选中同一条消息的可见正文，或取消选择后重试。');
+        }
+    }
+    // innerText 会忽略 display:none，但透明或裁切的辅助文字仍可能被包含。
+    for (const node of body.querySelectorAll('*')) {
+        if (selection && !selection.isCollapsed && !selection.containsNode(node, true)) continue;
+        if (node.getClientRects().length && (!node.checkVisibility(visible) || node.matches('.visually-hidden, [hidden], [aria-hidden="true"]'))) {
+            throw new Error('正文包含不可见内容，请重新选择可见段落。');
+        }
+    }
+    const text = selection && !selection.isCollapsed ? selection.toString() : body.innerText.trim();
+    if (!text.trim()) throw new Error('没有可用的可见正文，请重新选择。');
+    return text;
+}
+
 export function createChatMessageEvents(ctx) {
     const {
         state,
@@ -34,6 +63,53 @@ export function createChatMessageEvents(ctx) {
             showToast(title, error.message);
             render();
         }
+    }
+
+    function openWritingDialog(button, accept) {
+        const article = button.closest('article.message');
+        if (!article || article.querySelector('dialog[open]')) return;
+        const account = state.me;
+        const chat = state.selected.chat;
+        const canTransfer = () => state.loaded && !state.loading && account && state.me === account
+            && !state.errors.some(error => error.key === 'me') && state.route === 'chat'
+            && state.selected.chat === chat && button.isConnected;
+        if (!canTransfer()) {
+            showToast('无法转为作品', '请等待当前账号和聊天加载完成后重试。');
+            return;
+        }
+        const dialog = document.createElement('dialog');
+        dialog.className = 'writing-key-dialog';
+        dialog.setAttribute('aria-label', '转为作品');
+        dialog.innerHTML = `
+            <h2 class="panel-title">转为作品</h2>
+            <p>核对或编辑开篇正文。确认后进入新建作品页，不会保存或调用模型。</p>
+            <textarea class="text-input" rows="8" aria-label="开篇正文" autocomplete="off"></textarea>
+            <div class="row-actions">
+                <button type="button" class="secondary-button">取消</button>
+                <button type="button" class="primary-button">确认转为作品</button>
+            </div>`;
+        const input = dialog.querySelector('textarea');
+        try {
+            input.value = visibleMessageText(button, true);
+        } catch (error) {
+            showToast('无法转为作品', error.message);
+            return;
+        }
+        dialog.addEventListener('close', () => dialog.remove());
+        dialog.addEventListener('keydown', event => event.stopPropagation());
+        dialog.querySelector('.secondary-button').addEventListener('click', () => dialog.close());
+        /** @type {HTMLButtonElement} */
+        const confirm = dialog.querySelector('.primary-button');
+        input.addEventListener('input', () => { confirm.disabled = !input.value.trim(); });
+        confirm.addEventListener('click', () => {
+            if (!dialog.open || !dialog.isConnected) return;
+            dialog.close();
+            if (canTransfer()) accept(input.value);
+            else showToast('无法转为作品', '账号或聊天状态已变化，请重新选择正文。');
+        });
+        // 随原消息一起卸载，重绘后的消息不会接收旧选段。
+        article.append(dialog);
+        dialog.showModal();
     }
 
     async function handleChatMessageClick(event) {
@@ -168,15 +244,8 @@ export function createChatMessageEvents(ctx) {
 
         const reviewButton = event.target.closest('[data-copy-review]');
         if (reviewButton) {
-            const article = reviewButton.closest('article.message');
-            if (article.querySelector('[data-opening-message-toggle]:not(:checked)')) {
-                showToast('请先展开开场消息', '展开后再复制审稿材料。');
-                return true;
-            }
-            // 仅取当前消息的可见正文，排除推理、附件、摘要和 Markdown 链接地址。
-            const body = article.querySelector(':scope > .message-body, :scope > .message-opening > .message-body');
             try {
-                const reviewText = body?.getClientRects().length ? body.innerText.trim() : '';
+                const reviewText = visibleMessageText(reviewButton);
                 await copyModernMessage(reviewButton.dataset.copyReview, { reviewText });
             } catch (error) {
                 showToast('复制审稿材料失败', error.message);
@@ -245,5 +314,6 @@ export function createChatMessageEvents(ctx) {
 
     return {
         handleChatMessageClick,
+        openWritingDialog,
     };
 }

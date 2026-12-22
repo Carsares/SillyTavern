@@ -9,33 +9,41 @@ import { createResearch } from './writing-research.js';
 import { createReview } from './writing-review.js';
 import { createSourcePicker } from './writing-sources.js';
 import { createTimeline } from './writing-timeline.js';
+import { createWorkflow } from './writing-workflow.js';
+import { createTransfer } from './writing-transfer.js';
 
 const progress = {
+    import: '正在导入作品…',
     open: '正在打开作品…',
     preview: '正在预检素材…',
     create: '正在创建作品…',
     save: '正在保存…',
     compare: '正在读取服务器版本…',
 };
-const tabs = ['sources', 'director', 'review', 'research', 'timeline'];
+const tabs = ['sources', 'director', 'review', 'workflow', 'research', 'timeline'];
 
 export function createWritingRoute(ctx) {
     let session;
     let account;
 
-    function render(content, banner) {
-        if (!ctx.state.loaded) return;
-        const handle = ctx.state.me?.handle;
+    function workspace(ownerDocument) {
+        const handle = ctx.state.me?.handle ?? ctx.state.me;
         if (!session || account !== handle) {
             session?.dispose();
             account = handle;
-            session = createWorkspace(ctx, content.ownerDocument);
+            session = createWorkspace(ctx, ownerDocument);
         }
-        session.mount(content, banner);
+        return session;
+    }
+
+    function render(content, banner) {
+        if (!ctx.state.loaded) return;
+        workspace(content.ownerDocument).mount(content, banner);
     }
 
     return {
         render,
+        startFromChat: text => workspace(document).startFromChat(text),
         handleClick: event => session?.handleClick(event) ?? false,
         handleChange: event => session?.handleChange(event) ?? false,
         handleInput: event => session?.handleInput(event) ?? false,
@@ -61,7 +69,7 @@ function createWorkspace(ctx, ownerDocument) {
     const research = createResearch({ find, api, view, changed, pendingChanged: guardUnload });
     const timeline = createTimeline({
         find, api, view, changed, refresh: () => director.refresh(),
-        locked: () => director.active || review.active,
+        locked: () => workflow.active || director.active || review.active,
         canSwitch() {
             if (taskBlocks('切换分支', 'active')) return false;
             return !(timeline.pending || director.pending || review.pending || research.pending)
@@ -76,14 +84,24 @@ function createWorkspace(ctx, ownerDocument) {
     // 导演、审稿、摘要共用一个调用名额。director.refresh() 带动审稿一起更新。
     const director = createDirector({
         find, api, view, adopt: adoptText,
-        locked: () => timeline.active ? '摘要还在生成，请先停止或等待完成。' : review.active ? '审稿还在进行，请等待完成或先停止。' : '',
-        pendingChanged: () => { guardUnload(); review.refresh(); },
+        locked: () => workflow.active ? '请先处理当前流程。' : timeline.active ? '摘要还在生成，请先停止或等待完成。' : review.active ? '审稿还在进行，请等待完成或先停止。' : '',
+        pendingChanged: () => { guardUnload(); review.refresh(); workflow.status(); },
     });
     const review = createReview({
         find, api, view, replaceText, changed,
-        locked: () => timeline.active ? '摘要还在生成，请先停止或等待完成。' : director.active ? '导演还在推进场景，请等待完成或先停止。' : '',
+        locked: () => workflow.active ? '请先处理当前流程。' : timeline.active ? '摘要还在生成，请先停止或等待完成。' : director.active ? '导演还在推进场景，请等待完成或先停止。' : '',
         stateChanged: () => director.refresh(),
     });
+    const workflow = createWorkflow({
+        api, view, find, changed,
+        refresh: () => director.refresh(),
+        locked: () => timeline.pending || director.pending || review.pending,
+        adopt(value, updates) {
+            replaceText(value, '流程采纳前', updates);
+            timeline.showClock();
+        },
+    });
+    const transfer = createTransfer({ ctx, view, find, showWork, workflow });
     let unloadGuarded = false;
     let activeScene;
     let edits = 0;
@@ -129,7 +147,7 @@ function createWorkspace(ctx, ownerDocument) {
 
     // 未保存的修改、未处理的生成和审修结果共用一个离开提示。
     function guardUnload() {
-        const needed = view.dirty || timeline.pending || director.pending || review.pending || research.pending;
+        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
@@ -170,7 +188,7 @@ function createWorkspace(ctx, ownerDocument) {
 
     // 演绎和审稿以已保存的场景为准。等待模型时服务器不接受保存，整轮结束前也不切换场景。
     function taskBlocks(action, status = 'generating') {
-        const running = timeline.active ? ['摘要还在生成', '分支'] : director[status] ? ['导演还在推进这个场景', '导演'] : review[status] ? ['审稿还在进行', '审稿'] : null;
+        const running = workflow.active ? ['流程还有任务或候选待处理', '流程'] : timeline.active ? ['摘要还在生成', '分支'] : director[status] ? ['导演还在推进这个场景', '导演'] : review[status] ? ['审稿还在进行', '审稿'] : null;
         if (!running) return false;
         ctx.showToast(running[0], `请等待完成，或在「${running[1]}」中停止后再${action}。`);
         return true;
@@ -183,9 +201,13 @@ function createWorkspace(ctx, ownerDocument) {
         const next = { ...activeScene, ...updates };
         recordVersion(next, label);
         next.text = value;
-        checkSceneSize(view.draft.writing, activeScene, next, updates.worldInfo);
+        const { writing } = view.draft;
+        // 重写前面的场景只推进本场时钟，保留后续场景已经采纳的时钟。
+        const clock = updates.worldInfo && !writing.scenes.slice(writing.scenes.indexOf(activeScene) + 1).some(scene => scene.worldInfo)
+            ? updates.worldInfo : undefined;
+        checkSceneSize(writing, activeScene, next, clock);
         Object.assign(activeScene, next);
-        if (updates.worldInfo) view.draft.writing.worldInfo = structuredClone(updates.worldInfo);
+        if (clock) writing.worldInfo = structuredClone(clock);
         text.value = value;
         showLength();
         review.showVersions();
@@ -216,6 +238,7 @@ function createWorkspace(ctx, ownerDocument) {
             tab.tabIndex = selected ? 0 : -1;
             find(`#writing-panel-${id}`).hidden = !selected;
         }
+        if (name === 'workflow') workflow.status();
         if (name === 'director') director.open();
         if (name === 'research') research.open();
         if (name === 'timeline') void timeline.open();
@@ -261,6 +284,8 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function showList() {
+        transfer.reset();
+        workflow.dispose();
         timeline.reset();
         research.reset();
         setDirty(false);
@@ -276,7 +301,16 @@ function createWorkspace(ctx, ownerDocument) {
 
     function showConnectionNote() {
         const { connectionId, useWorkspaceConnection } = view.draft;
-        const missing = connectionId && !view.connections.some(item => item.id === connectionId);
+        const connection = view.connections.find(item => item.id === connectionId);
+        const missing = connectionId && !connection;
+        if (view.draft.id) {
+            const name = connection?.name?.trim();
+            const safe = name && !name.includes(connectionId) && !/[:/\\@]|(?:api[-_ ]?key|token|bearer|sk-)/i.test(name);
+            const label = !connectionId ? '仅手写' : connectionLoading ? '读取中…'
+                : connectionError ? '读取失败' : missing ? '连接不可用'
+                    : safe ? Array.from(name).slice(0, 18).join('') : '已选连接';
+            find('[data-writing-default]').textContent = `作品默认 · ${label}`;
+        }
         const note = useWorkspaceConnection ? '将使用酒馆已保存的模型配置，请先预检确认兼容性。'
             : connectionId ? '保存作品不会发起模型调用。' : '无需模型即可编辑和保存。';
         const info = connectionLoading ? '正在读取 Agent 连接…' : connectionError || (missing ? '当前连接不在可用列表中，请重新选择。' : '');
@@ -290,6 +324,7 @@ function createWorkspace(ctx, ownerDocument) {
         timeline.showConnections();
         director.showConnections();
         review.showConnections();
+        workflow.showConnections();
     }
 
     async function loadConnections() {
@@ -327,7 +362,23 @@ function createWorkspace(ctx, ownerDocument) {
         showLength();
     }
 
+    function startFromChat(text) {
+        if (view.draft || view.busy || transfer.pending || unloadGuarded) {
+            ctx.showToast('创作工作台正在使用中', '请切回「创作」，处理任务或导入，保存作品并返回作品列表后再试。');
+            return false;
+        }
+        const work = newWork();
+        work.writing.kind = 'continuation';
+        work.writing.scenes[0].text = text;
+        showWork(work);
+        field('text').closest('details').open = true;
+        setDirty(true);
+        return true;
+    }
+
     function showWork(work, notices = []) {
+        transfer.reset();
+        workflow.dispose();
         timeline.reset();
         research.reset();
         setDirty(false);
@@ -341,6 +392,7 @@ function createWorkspace(ctx, ownerDocument) {
         showScene();
         review.setWork(work);
         director.setWork(work);
+        workflow.render();
         picker.update(work);
         if (reuseConnections) showConnections();
         else void loadConnections();
@@ -365,7 +417,7 @@ function createWorkspace(ctx, ownerDocument) {
             const problem = writingProblem(error);
             view.error = problem.message;
             if (action === 'save' && problem.conflict) view.conflict = true;
-            if (['create', 'save'].includes(action) && (!error.status || error.status >= 500 || error.status === 408)) {
+            if (['import', 'create', 'save'].includes(action) && (!error.status || error.status >= 500 || error.status === 408)) {
                 view.error += ' 写入结果未确认，请先核对服务器上的作品，避免重复提交。';
             }
         } finally {
@@ -453,7 +505,13 @@ function createWorkspace(ctx, ownerDocument) {
             state.query = '';
             return false; // 交给 Modern 现有的资源跳转处理器。
         }
-        if (target.dataset.timelineAction) {
+        if (target.dataset.transfer) {
+            await transfer.handle(target, run);
+        } else if (target.dataset.flow === 'save') {
+            if (view.dirty) await submit('save');
+        } else if (target.dataset.flow) {
+            await workflow.handle(target);
+        } else if (target.dataset.timelineAction) {
             await timeline.handleAction(target.dataset.timelineAction);
         } else if (target.dataset.researchAction) {
             await research.handleAction(target.dataset.researchAction, target);
@@ -508,6 +566,7 @@ function createWorkspace(ctx, ownerDocument) {
 
     function handleInput({ target }) {
         const { writingSearch, writingField: name } = target.dataset;
+        if (target.dataset.flowField) return workflow.edit(target);
         if (target.dataset.progressField || target.dataset.timelineField) return timeline.handleInput(target);
         if (writingSearch === 'works') return showWorks();
         if (writingSearch) return picker.showOptions(writingSearch);
@@ -539,8 +598,10 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleChange({ target }) {
+        if (target.dataset.writingFile) return transfer.readFile(target);
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
+        if (target.dataset.flowField) return workflow.edit(target);
         if (reviewField) return review.handleField(target);
         if (directorField || directorCast !== undefined) return director.handleChange(target);
         if (writingSource) return picker.select(writingSource, target.value, target.checked);
@@ -555,6 +616,7 @@ function createWorkspace(ctx, ownerDocument) {
             view.draft.useWritingTiming = target.checked;
         } else if (writingField === 'kind') {
             view.draft.writing.kind = target.value;
+            if (view.draft.id) workflow.plan();
         } else {
             return false;
         }
@@ -577,6 +639,8 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function dispose() {
+        transfer.reset();
+        workflow.dispose();
         timeline.reset();
         research.reset();
         review.dispose();
@@ -584,5 +648,5 @@ function createWorkspace(ctx, ownerDocument) {
         setDirty(false);
     }
 
-    return { mount, handleClick, handleInput, handleChange, handleKeydown, dispose };
+    return { mount, startFromChat, handleClick, handleInput, handleChange, handleKeydown, dispose };
 }

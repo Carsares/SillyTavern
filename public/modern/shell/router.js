@@ -102,7 +102,20 @@ export function createRouter({
         return null;
     }
 
+    // 按钮默认的鼠标聚焦会在 click 前清空作者的正文选区。
+    elements.content.addEventListener?.('mousedown', event => {
+        if (event.target.closest('[data-message-to-writing]')) event.preventDefault();
+    });
+
     async function handleClick(event) {
+        const toWriting = event.target.closest('[data-message-to-writing]');
+        if (toWriting && state.route === 'chat') {
+            routeModules.chat.openWritingDialog(toWriting, text => {
+                if (routeModules.writing.startFromChat(text)) void setRoute('writing');
+            });
+            return;
+        }
+
         if (event.target.closest('[data-toggle-inspector]')) {
             toggleInspector();
             if (state.inspectorOpen) {

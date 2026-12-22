@@ -175,6 +175,22 @@ test('an unreadable latest snapshot cannot authorize a second write', async t =>
     assert.equal(f.conversation.title, '雾港');
 });
 
+test('a 413 preserves the local draft and revision without retrying the save', async t => {
+    const f = fixture(t);
+    const draft = await f.actions.open(f.conversation.id);
+    draft.writing.scenes[0].text = '未保存的本地稿。';
+    const before = structuredClone(draft);
+    f.intercept = () => new Response('Payload Too Large', { status: 413 });
+    await assert.rejects(f.actions.save(draft), error => {
+        assert.equal(error.status, 413);
+        assert.match(writingProblem(error).message, /请求内容过大.*先在本地保留.*精简.*重试/);
+        return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.url), [path, path + '/commands']);
+    assert.deepEqual(draft, before);
+    assert.equal(f.conversation.contentRevision, before.contentRevision);
+});
+
 for (const code of ['conversation-busy', 'schema-version']) {
     test(`a 409 for ${code} does not trigger conflict review or a retry`, async t => {
         const f = fixture(t);

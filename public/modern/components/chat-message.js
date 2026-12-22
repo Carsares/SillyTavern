@@ -165,6 +165,9 @@ export function createChatMessageComponents(ctx) {
                         <button class="icon-button mini" type="button" data-copy-review="${messageIndex}" title="复制审稿材料" aria-label="复制审稿材料">
                             <i class="fa-solid fa-clipboard-check"></i>
                         </button>
+                        <button class="icon-button mini" type="button" data-message-to-writing title="转为作品" aria-label="转为作品">
+                            <i class="fa-solid fa-pen-nib"></i>
+                        </button>
                     ` : ''}
                     <button class="icon-button mini" type="button" data-delete-message="${messageIndex}" title="编辑或删除消息" aria-label="编辑或删除消息" ${isDeleting ? 'disabled' : ''}>
                         <i class="fa-solid fa-ellipsis"></i>

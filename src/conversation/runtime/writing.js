@@ -90,11 +90,16 @@ function memoryBlocks(scenes, current, characters, actor, block) {
 function writingClock(store, snapshot, task, current) {
     if (task.previousTurnId !== undefined) {
         requireString(task.previousTurnId, 'writingTask.previousTurnId', 256);
-        invariant(task.kind === 'direct', 'invalid-request', '仅连续演绎可承接上一步计时');
+        const steps = snapshot.settings.writing.workflow?.steps?.filter(step => step.enabled).map(step => step.kind) ?? [];
+        invariant(task.kind === 'direct' || task.kind === 'compose' && steps.includes('compose'), 'invalid-request', '仅连续创作可承接上一步计时');
         const previous = store.getTurn(task.previousTurnId);
-        invariant(previous.status === 'completed' && previous.conversationId === snapshot.conversation.id
+        const prior = previous.request.writingTask?.kind;
+        // Optional intervening stages may be skipped. Only creative stages donate a clock.
+        const chained = prior === 'direct' && task.kind === 'direct'
+            || ['direct', 'compose'].includes(prior) && steps.indexOf(prior) >= 0 && steps.indexOf(prior) < steps.lastIndexOf(task.kind);
+        invariant(chained && previous.status === 'completed' && previous.conversationId === snapshot.conversation.id
             && previous.request.expectedContentRevision === snapshot.conversation.contentRevision
-            && previous.request.writingTask?.kind === 'direct' && previous.request.writingTask.sceneId === task.sceneId
+            && previous.request.writingTask.sceneId === task.sceneId
             && previous.writingWorldInfo, 'revision-conflict', '上一步演绎与当前作品或场景不匹配', 409);
         return previous.writingWorldInfo;
     }
@@ -137,7 +142,7 @@ export function prepareWritingTask(store, snapshot, request) {
     const characters = writingCharacters(snapshot.settings, id => snapshot.resources.find(item => item.id === id));
     const selected = snapshot.resources.filter(item => item.kind === 'worldbook' && snapshot.settings.worldbookIds?.includes(item.id));
     // The full timeline is validated on write. No inactive line participates in generation.
-    checkWriting(writing && { ...writing, timeline: undefined }, { characters, books: selected });
+    checkWriting(writing && { ...writing, timeline: undefined }, { characters, books: selected, previous: { workflow: writing?.workflow } });
     invariant(writing.activeSceneId === task.sceneId, 'revision-conflict', '当前场景已变化，请刷新作品后重试', 409);
     const actor = characters.find(item => item.id === task.actorId);
     invariant(task.actorId === undefined || actor, 'invalid-member', '所选角色不属于当前作品', 422);

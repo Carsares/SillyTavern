@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test as base } from '@playwright/test';
@@ -141,7 +141,7 @@ export const test = base.extend({
             await once(server, 'listening');
             const origin = `http://127.0.0.1:${server.address().port}`;
             const appOrigin = new URL(baseURL).origin;
-            const requests = { previews: [], creates: [], commands: [], opens: [], turns: [], reads: [], completed: [], stops: [] };
+            const requests = { previews: [], creates: [], imports: [], exports: [], commands: [], opens: [], turns: [], reads: [], completed: [], stops: [] };
             let loseCreateResponse = false;
             page.on('pageerror', error => errors.push(error.message));
             page.on('response', response => {
@@ -169,6 +169,8 @@ export const test = base.extend({
                 if (request.method() === 'GET' && /^\/conversations\/[^/]+$/.test(path)) requests.opens.push(path.split('/').pop());
                 else if (request.method() === 'POST' && path === '/workspace/writing/preview') requests.previews.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/create') requests.creates.push(request.postDataJSON());
+                else if (request.method() === 'POST' && path === '/workspace/writing/import') requests.imports.push(request.postDataJSON());
+                else if (request.method() === 'POST' && path === '/workspace/writing/export') requests.exports.push(request.postDataJSON());
                 else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/commands$/.test(path)) requests.commands.push(request.postDataJSON());
                 else if (request.method() === 'POST' && /^\/conversations\/[^/]+\/turns$/.test(path)) requests.turns.push(request.postDataJSON());
                 else if (readTurn) requests.reads.push(path.split('/')[2]);
@@ -212,6 +214,23 @@ export const test = base.extend({
 export const button = (page, name) => page.getByRole('button', { name, exact: true });
 export const field = (page, name) => page.getByRole('textbox', { name, exact: true });
 export const connection = page => page.getByRole('combobox', { name: '模型连接' });
+
+export async function downloadWriting(page, name, extension) {
+    const [download] = await Promise.all([
+        page.waitForEvent('download', { timeout: 5000 }),
+        page.getByRole('button', { name }).click(),
+    ]);
+    expect(download.suggestedFilename().endsWith(extension)).toBe(true);
+    return (await readFile(await download.path(), 'utf8')).replace(/^\uFEFF/, '');
+}
+
+export async function uploadWriting(page, action, name, data) {
+    const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser', { timeout: 5000 }),
+        button(page, action).click(),
+    ]);
+    await chooser.setFiles({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)) });
+}
 
 export async function startWork(page, title) {
     await gotoModern(page, 'writing', '创作工作台');

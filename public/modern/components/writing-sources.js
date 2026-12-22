@@ -96,7 +96,8 @@ export function renderSourceLinks(choices, sources) {
                 <i class="fa-solid ${type.icon}" aria-hidden="true"></i>
                 <span>${escapeHtml(item.label)}${item.detail ? `<small>${escapeHtml(item.detail)}</small>` : ''}</span>
                 <i class="fa-solid fa-angle-right" aria-hidden="true"></i>
-            </button>`;
+            </button>
+            <button type="button" class="writing-link" data-transfer="source" data-source-key="${key}" data-source-id="${escapeHtml(id)}">导出${type.label} ${key === 'characterIds' ? 'PNG' : 'JSON'} · ${escapeHtml(item.label)}</button>`;
     }).join('')).join('');
     return links || '<p class="panel-subtitle">没有手动选择素材。</p>';
 }

@@ -1,6 +1,7 @@
 import { writingKinds } from '../actions/writing.js';
 import { getEffectiveConnection } from '../core/connection-labels.js';
 import { escapeHtml, formatDate, formatNumber, normalizeText } from '../core/utils.js';
+import { renderWorkflow } from './writing-workflow.js';
 import { renderDirector } from './writing-director.js';
 import { renderFacts, renderResearch } from './writing-research.js';
 import { renderReview } from './writing-review.js';
@@ -53,7 +54,7 @@ export function renderConnections({ draft, connections }, { state, getProviderIn
         options.push(['workspace', `沿用酒馆模型 · ${provider.label}`]);
     }
     if (existing && !connections.some(item => item.id === existing)) {
-        options.push([`agent:${existing}`, `当前 Agent 连接 · ${existing}`]);
+        options.push([`agent:${existing}`, '当前 Agent 连接（不可用）']);
     }
     for (const item of connections) {
         const version = item.revision ? ` · v${item.revision}` : '';
@@ -65,6 +66,7 @@ export function renderConnections({ draft, connections }, { state, getProviderIn
 export function renderWritingList({ pageHead }) {
     return `
         ${pageHead('创作工作台', '作品保存在当前账号下，可随时打开继续写。', `
+            <button type="button" class="secondary-button" data-transfer="import">导入作品</button>
             <button type="button" class="secondary-button" data-writing-action="refresh">
                 <i class="fa-solid fa-rotate" aria-hidden="true"></i> 刷新列表
             </button>
@@ -77,6 +79,8 @@ export function renderWritingList({ pageHead }) {
                 <input type="search" class="text-input writing-filter" data-writing-search="works" aria-label="搜索作品" placeholder="搜索标题、类型或当前场景">
             </div>
             <div data-writing-feedback role="status"></div>
+            <input type="file" hidden data-writing-file="work" accept=".json" aria-label="作品 JSON">
+            <div data-writing-import></div>
             <div class="writing-library" data-writing-works></div>
         </section>`;
 }
@@ -156,7 +160,10 @@ export function renderEditor(work, notices) {
         <header class="writing-editor-head">
             ${backButton}
             <div><h1 data-writing-heading class="page-title">${escapeHtml(work.title)}</h1>
-            <span class="writing-muted" data-writing-branch></span></div>
+            <div class="writing-muted writing-work-meta">
+                <span data-writing-branch></span>
+                <span data-writing-default></span>
+            </div></div>
             <div class="row-actions">
                 <span data-writing-status role="status"></span>
                 <a class="secondary-button" href="${agent}" target="_blank" rel="noopener noreferrer" title="在新标签页打开已保存的 Agent 会话">
@@ -190,6 +197,7 @@ export function renderEditor(work, notices) {
                     <button type="button" class="active" role="tab" id="writing-tab-sources" data-writing-tab="sources" aria-controls="writing-panel-sources" aria-selected="true">资料</button>
                     <button type="button" role="tab" id="writing-tab-director" data-writing-tab="director" aria-controls="writing-panel-director" aria-selected="false" tabindex="-1">导演</button>
                     <button type="button" role="tab" id="writing-tab-review" data-writing-tab="review" aria-controls="writing-panel-review" aria-selected="false" tabindex="-1">审稿</button>
+                    <button type="button" role="tab" id="writing-tab-workflow" data-writing-tab="workflow" aria-controls="writing-panel-workflow" aria-selected="false" tabindex="-1">流程</button>
                     <button type="button" role="tab" id="writing-tab-research" data-writing-tab="research" aria-controls="writing-panel-research" aria-selected="false" tabindex="-1">考据</button>
                     <button type="button" role="tab" id="writing-tab-timeline" data-writing-tab="timeline" aria-controls="writing-panel-timeline" aria-selected="false" tabindex="-1">分支</button>
                 </div>
@@ -198,14 +206,25 @@ export function renderEditor(work, notices) {
                         <summary>作品信息</summary>
                         <div class="writing-details">${workFields(work)}</div>
                     </details>
+                    <details>
+                        <summary>导出作品与正文</summary>
+                        <p class="writing-muted">正文只含当前分支。作品 JSON 包含所有分支及转换后的素材副本，需先保存。</p>
+                        <div class="row-actions">
+                            <button type="button" class="secondary-button" data-transfer="txt">正文 TXT</button>
+                            <button type="button" class="secondary-button" data-transfer="md">正文 Markdown</button>
+                            <button type="button" class="secondary-button" data-transfer="export">导出作品 JSON</button>
+                        </div>
+                    </details>
                     <details open>
                         <summary>素材来源</summary>
+                        <p class="writing-muted">原格式导出取自当前酒馆库中匹配的文件，可能与作品快照不同。</p>
                         <div class="writing-links" data-writing-links></div>
                         ${notices.length ? `<p class="panel-subtitle">创建时的提示</p>${renderNotices(notices)}` : ''}
                     </details>
                 </div>
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
                 <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden>${renderReview()}</div>
+                <div role="tabpanel" id="writing-panel-workflow" aria-labelledby="writing-tab-workflow" hidden>${renderWorkflow()}</div>
                 <div role="tabpanel" id="writing-panel-research" aria-labelledby="writing-tab-research" hidden>${renderResearch()}</div>
                 <div role="tabpanel" id="writing-panel-timeline" aria-labelledby="writing-tab-timeline" hidden></div>
             </aside>

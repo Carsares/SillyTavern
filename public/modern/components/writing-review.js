@@ -97,7 +97,7 @@ export function renderReview() {
 // 已保存的连接可能已删除，仍要显示出来，不能看似已改回默认。
 export function renderReviewConnections(connections, savedId, selected) {
     const missing = selected && selected !== savedId && !connections.some(item => item.id === selected);
-    return renderDirectorConnections(missing ? [...connections, { id: selected, name: `${selected}（不可用）` }] : connections, savedId, selected);
+    return renderDirectorConnections(missing ? [...connections, { id: selected, name: '连接不可用' }] : connections, savedId, selected);
 }
 
 export function renderReviewSteps(steps) {

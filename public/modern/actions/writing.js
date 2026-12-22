@@ -1,6 +1,8 @@
+import { isLegacyWorkflow } from '../../shared/conversation/writing-workflow.js';
 import { SCHEMA_VERSION, canonicalJson } from '../../shared/conversation/schemas/index.js';
 import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
+import { applyWritingSkills, validateWorkflow } from './writing-workflow.js';
 import { createWritingTask } from './writing-task.js';
 
 export const writingKinds = new Map([
@@ -73,6 +75,8 @@ function readWork(conversation, id) {
         id, title: conversation.title, contentRevision: conversation.contentRevision,
         writing: item, connectionId, savedConnectionId: connectionId,
         baseline: workBaseline(conversation),
+        // 留本地稿会更新冲突基线，旧扩展仍须与本地打开的作品一致。
+        ...(isLegacyWorkflow(item.workflow) ? { originalWorkflow: canonicalJson([id, item.workflow]) } : {}),
     };
 }
 
@@ -141,12 +145,13 @@ export function createWritingActions({ apiFetch }) {
     }
 
     // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
-    function createTask({ id, baseline }, spec) {
+    function createTask(draft, spec) {
+        const { id, baseline } = draft;
         return createWritingTask({
             request,
             readSnapshot: workId => request(path(workId)),
             isCurrent: conversation => workBaseline(conversation) === baseline,
-        }, id, spec);
+        }, id, applyWritingSkills(draft, spec));
     }
 
     async function preview(draft) {
@@ -163,6 +168,10 @@ export function createWritingActions({ apiFetch }) {
     }
 
     async function save(draft) {
+        const workflow = draft.writing.workflow;
+        if (isLegacyWorkflow(workflow)) {
+            if (canonicalJson([draft.id, workflow]) !== draft.originalWorkflow) throw new Error('旧流程扩展只能原样保留，请使用新版流程配置。');
+        } else if (workflow !== undefined) validateWorkflow(workflow);
         const settings = { writing: draft.writing };
         if (draft.connectionId !== draft.savedConnectionId) settings.connectionId = draft.connectionId || null;
         const write = async expectedContentRevision => {
@@ -216,17 +225,33 @@ export function createWritingActions({ apiFetch }) {
         if (!result?.id) throw new Error('未收到密钥保存确认。');
     }
 
-    return { works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey };
+    function exportWork({ id, contentRevision }) {
+        return request('/workspace/writing/export', {
+            schemaVersion: SCHEMA_VERSION, conversationId: id, expectedContentRevision: contentRevision,
+        });
+    }
+
+    async function importWork(bundle, preview = false) {
+        const result = await request('/workspace/writing/import', {
+            schemaVersion: SCHEMA_VERSION, bundle, ...(preview ? { preview: true } : {}),
+        });
+        if (preview) return result;
+        return { work: readWork(result?.conversation, result?.conversationId), notices: result.notices || [] };
+    }
+
+    return { exportWork, importWork, works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey };
 }
 
 export function writingProblem(error) {
     let problem;
     try { problem = JSON.parse(error.body)?.error; } catch { /* 本地校验错误或网络中断。 */ }
+    if (problem?.code === 'invalid-writing-bundle') return { message: problem.message || '作品包格式无效。' };
     if (problem?.code === 'conversation-busy') return { message: 'Agent 正在处理这个作品，请等本轮结束再保存。' };
     if (error.status === 409 && (!problem?.code || problem.code === 'revision-conflict')) {
         return { conflict: true, message: '版本冲突，服务器上的作品已有更新。本地草稿已保留。' };
     }
     if (error.status === 401 || error.status === 403) return { message: '登录状态已失效，请确认当前账号。' };
+    if (error.status === 413) return { message: '请求内容过大（HTTP 413）。请先在本地保留完整内容，再精简后重试。' };
     if (error.name === 'TimeoutError') return { message: '等待服务器响应超时。' };
     const detail = problem && describeAgentError({ code: problem.code, details: problem.details });
     if (detail) return { message: detail };

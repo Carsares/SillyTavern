@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
-
-const WRITING_KINDS = ['fanfic', 'original', 'short', 'interactive', 'continuation'];
+import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
 
 export function unsupported(...fields) { throw new ProtocolError('workspace-unsupported', 'Selected workspace settings cannot be represented by this Agent adapter', 422, { fields }); }
 export function check(ok, field) { if (!ok) unsupported(field); }
@@ -73,6 +72,19 @@ function checkResearch(research, scenes, characters) {
     }
 }
 
+function checkModel(id, lookup, field) {
+    if (id === '') return;
+    check(identifier(id), field);
+    if (!lookup) return;
+    const connection = lookup(id);
+    check(connection?.kind === 'connection' && ['chat', 'text'].includes(connection.data.type ?? 'chat'), field);
+}
+
+function checkWorkflow(workflow, lookup) {
+    check(!workflowError(workflow), 'writing.workflow');
+    for (const step of workflow.steps) checkModel(step.connectionId, lookup, 'writing.workflow.steps.connectionId');
+}
+
 function checkReview(review, lookup) {
     check(object(review), 'writing.review');
     const { checks, instructions, maxRounds, polish, models } = review;
@@ -83,10 +95,7 @@ function checkReview(review, lookup) {
     check(typeof polish === 'boolean', 'writing.review.polish');
     check(object(models), 'writing.review.models');
     for (const step of ['review', 'revise', 'polish']) {
-        const id = models[step];
-        if (id === '') continue;
-        const connection = identifier(id) && lookup(id);
-        check(connection?.kind === 'connection' && ['chat', 'text'].includes(connection.data.type ?? 'chat'), 'writing.review.models');
+        checkModel(models[step], lookup, 'writing.review.models');
     }
 }
 
@@ -121,11 +130,11 @@ function checkClock(clock, entries) {
     }
 }
 
-function checkLine(writing, { creating, characters, entries, lookup, previous }) {
+function checkLine(writing, { creating, characters, entries, lookup, previous, portable }) {
     check(object(writing), 'writing');
     checkClock(writing.worldInfo, entries);
     const members = new Set(characters.map(card => card.id));
-    if (lookup && writing.review !== undefined && !isDeepStrictEqual(writing.review, previous?.review)) checkReview(writing.review, lookup);
+    if ((lookup || portable) && writing.review !== undefined && !isDeepStrictEqual(writing.review, previous?.review)) checkReview(writing.review, lookup);
     const oldScenes = new Map(previous?.scenes?.map(scene => [scene.id, scene.versions]));
     const { kind, brief, scenes, activeSceneId } = writing;
     check(WRITING_KINDS.includes(kind), 'writing.kind');
@@ -150,7 +159,7 @@ function checkLine(writing, { creating, characters, entries, lookup, previous })
                 && text(memory.sourceText, 1000000), 'writing.scenes.memory');
             checkVisibility(memory.visibleTo, members, 'writing.scenes.memory.visibleTo');
         }
-        if (lookup && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
+        if ((lookup || portable) && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
     }
     check(ids.has(activeSceneId), 'writing.activeSceneId');
     if (writing.research !== undefined) checkResearch(writing.research, ids, characters);
@@ -168,11 +177,15 @@ function checkKeys(writing) {
     }
 }
 
-export function checkWriting(writing, { creating = false, characters = [], books = [], lookup, previous } = {}) {
+export function checkWriting(writing, { creating = false, characters = [], books = [], lookup, previous, portable = false } = {}) {
     check(object(writing), 'writing');
     if (creating) check(only(writing, ['kind', 'brief', 'scenes', 'activeSceneId']), 'writing');
     else check(writing.version === 1, 'writing.version');
     checkKeys(writing);
+    if (writing.workflow !== undefined) {
+        const unchanged = !portable && isLegacyWorkflow(writing.workflow) && isDeepStrictEqual(writing.workflow, previous?.workflow);
+        if (!unchanged) checkWorkflow(writing.workflow, lookup);
+    }
     const entries = new Map();
     for (const book of books) {
         if (book?.kind !== 'worldbook' || book.missing) continue;
@@ -180,7 +193,7 @@ export function checkWriting(writing, { creating = false, characters = [], books
             if (entry?.id && safeKey(entry.id)) entries.set(book.id + ':' + entry.id, { revision: book.revision, entry });
         }
     }
-    const options = { creating, characters, entries, lookup };
+    const options = { creating, characters, entries, lookup, portable };
     checkLine(writing, { ...options, previous: writing.timeline === undefined ? previous : undefined });
     const { timeline } = writing;
     if (timeline === undefined) return;

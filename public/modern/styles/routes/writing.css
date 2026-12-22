@@ -315,6 +315,28 @@
     padding: 10px;
 }
 
+[data-writing-import]:not(:empty) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    margin-block: 14px;
+}
+
+[data-writing-import] .writing-review {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    line-height: 1.6;
+}
+
+[data-writing-import] p {
+    margin: 0;
+}
+
+[data-writing-import] p + p {
+    margin-top: 10px;
+}
+
 .writing-review p {
     white-space: pre-wrap;
 }
@@ -437,10 +459,26 @@
     padding-top: 14px;
 }
 
+.writing-settings {
+    container: writing-tools / inline-size;
+}
+
 .writing-tabs {
     grid-auto-flow: row;
-    grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     margin-bottom: 14px;
+}
+
+@container writing-tools (min-width: 306px) {
+    .writing-tabs {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+}
+
+.writing-tabs button:focus-visible,
+[data-writing-import] .writing-review:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .writing-tabs button {
@@ -525,7 +563,7 @@
     accent-color: var(--accent);
 }
 
-:is(#writing-panel-director, #writing-panel-review, #writing-panel-research, #writing-panel-timeline) :is(p, .writing-error) {
+:is(#writing-panel-director, #writing-panel-review, [data-flow-preview], #writing-panel-research, #writing-panel-timeline) :is(p, .writing-error) {
     margin: 0;
 }
 
@@ -599,7 +637,7 @@
     border-left: 3px solid var(--accent);
 }
 
-[data-review="candidate"]:not(:empty) {
+:is([data-review="candidate"], [data-flow-preview]):not(:empty) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
@@ -609,12 +647,12 @@
     white-space: pre-wrap;
 }
 
-#writing-panel-review del {
+:is(#writing-panel-review, [data-flow-preview]) del {
     background: color-mix(in srgb, var(--danger) 16%, transparent);
     text-decoration-color: var(--danger);
 }
 
-#writing-panel-review ins {
+:is(#writing-panel-review, [data-flow-preview]) ins {
     background: color-mix(in srgb, var(--success) 20%, transparent);
     text-decoration-color: var(--success);
 }
@@ -796,9 +834,57 @@
     margin: 4px 0;
 }
 
-[data-writing-branch] {
+.writing-work-meta {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 12px;
+}
+
+.writing-work-meta span {
     display: block;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.writing-flow fieldset {
+    margin: 0;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    gap: 8px;
+}
+
+.writing-flow [data-flow-group] {
+    border-top: 1px solid var(--border);
+    margin-block: 10px;
+    padding-top: 6px;
+}
+
+.writing-flow .row-actions,
+.writing-settings .row-actions:has([data-transfer]),
+[data-writing-import] .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-flow :is(label, legend) {
+    font-size: 13px;
+}
+
+.writing-flow :is(.text-input, .select-input) {
+    display: block;
+    width: 100%;
+}
+
+.writing-flow [data-flow-live] {
+    white-space: pre-wrap;
+}
+
+.writing-flow [data-flow-plan] {
+    white-space: pre-line;
+}
+
+.writing-flow div:empty {
+    display: none;
 }
