@@ -38,7 +38,7 @@ export function createChatMessageActions({
             && !!message?.is_user === !!originalMessage.is_user);
     }
 
-    async function copyModernMessage(messageIndex) {
+    async function copyModernMessage(messageIndex, review = null) {
         const index = Number(messageIndex);
         const messages = getSelectedChatMessages();
         if (!Number.isInteger(index) || index < 0 || index >= messages.length) {
@@ -47,24 +47,38 @@ export function createChatMessageActions({
 
         const message = messages[index];
         // 复制眼前显示的那份：译文还是原文取决于「原文 / 译文」开关（见 core/translation.js 的 getMessageTranslationView）
-        const text = getMessageTranslationView(message, state.chatTranslation?.viewOriginal?.[getMessageUiKey(getCurrentDraftKey(), index)]).text;
+        const text = review ? review.reviewText : getMessageTranslationView(message, state.chatTranslation?.viewOriginal?.[getMessageUiKey(getCurrentDraftKey(), index)]).text;
         if (!text) {
             throw new Error('消息内容为空。');
         }
 
+        const output = review ? `请审阅以下正文，重点检查人物知情边界。逐处说明人物当时能从何处得知相关信息，区分亲历、听闻、推测和读者独知的信息。依据不足时标为待确认。
+保留作者有意的改编、情节走向和文风，不要擅自还原原作。只对明确的问题给出原句、理由和局部修订建议，不重写全文。
+
+【待审正文】
+${text}` : text;
         if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(text);
+            await navigator.clipboard.writeText(output);
         } else {
             const textarea = document.createElement('textarea');
-            textarea.value = text;
+            textarea.value = output;
             textarea.style.position = 'fixed';
             textarea.style.left = '-9999px';
             document.body.append(textarea);
-            textarea.select();
-            document.execCommand('copy');
-            textarea.remove();
+            try {
+                textarea.select();
+                if (!document.execCommand('copy')) {
+                    throw new Error('浏览器未允许复制。');
+                }
+            } finally {
+                textarea.remove();
+            }
         }
-        showToast('消息已复制', message.name || '当前聊天');
+        if (review) {
+            showToast('审稿材料已复制', '可粘贴到 Agent。');
+        } else {
+            showToast('消息已复制', message.name || '当前聊天');
+        }
     }
 
     async function deleteModernMessage(messageIndex) {

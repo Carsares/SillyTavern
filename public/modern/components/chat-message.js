@@ -161,6 +161,11 @@ export function createChatMessageComponents(ctx) {
                     <button class="icon-button mini" type="button" data-copy-message="${messageIndex}" title="复制消息">
                         <i class="fa-solid fa-copy"></i>
                     </button>
+                    ${!isEditing && !message.is_system && rawText.trim() ? `
+                        <button class="icon-button mini" type="button" data-copy-review="${messageIndex}" title="复制审稿材料" aria-label="复制审稿材料">
+                            <i class="fa-solid fa-clipboard-check"></i>
+                        </button>
+                    ` : ''}
                     <button class="icon-button mini" type="button" data-delete-message="${messageIndex}" title="编辑或删除消息" aria-label="编辑或删除消息" ${isDeleting ? 'disabled' : ''}>
                         <i class="fa-solid fa-ellipsis"></i>
                     </button>

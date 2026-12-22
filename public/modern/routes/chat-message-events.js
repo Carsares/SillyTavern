@@ -166,6 +166,24 @@ export function createChatMessageEvents(ctx) {
             return true;
         }
 
+        const reviewButton = event.target.closest('[data-copy-review]');
+        if (reviewButton) {
+            const article = reviewButton.closest('article.message');
+            if (article.querySelector('[data-opening-message-toggle]:not(:checked)')) {
+                showToast('请先展开开场消息', '展开后再复制审稿材料。');
+                return true;
+            }
+            // 仅取当前消息的可见正文，排除推理、附件、摘要和 Markdown 链接地址。
+            const body = article.querySelector(':scope > .message-body, :scope > .message-opening > .message-body');
+            try {
+                const reviewText = body?.getClientRects().length ? body.innerText.trim() : '';
+                await copyModernMessage(reviewButton.dataset.copyReview, { reviewText });
+            } catch (error) {
+                showToast('复制审稿材料失败', error.message);
+            }
+            return true;
+        }
+
         const copyMessageButton = event.target.closest('[data-copy-message]');
         if (copyMessageButton) {
             try {
