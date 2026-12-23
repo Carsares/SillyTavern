@@ -1147,7 +1147,10 @@ html:has(.writing-editor) {
     padding: 8px 0;
 }
 
-.writing-run [data-writing-progress]:not(:empty) {
+.writing-run [data-writing-progress] {
+    box-sizing: border-box;
+    min-height: calc(1.4em + 12px);
     padding-block: 6px;
+    line-height: 1.4;
     font-variant-numeric: tabular-nums;
 }

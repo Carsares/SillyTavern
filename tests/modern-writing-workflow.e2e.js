@@ -69,12 +69,17 @@ test('imports a preset, chains direct and compose, repairs and rechecks before e
     expect(saved().workflow).toBeUndefined();
     await saveWork(page);
     expect(saved().workflow.steps[1].connectionId).toBe(alternate.id);
+    const portableWorkflow = {
+        ...data.workflow,
+        steps: data.workflow.steps.map(({ connectionId: _, ...step }) => step),
+    };
     const exported = await downloadWriting(page, '导出预设', '.json');
-    expect(JSON.parse(exported)).toEqual(data);
+    expect(JSON.parse(exported)).toEqual({ ...data, workflow: portableWorkflow });
+    expect(exported).not.toContain('connectionId');
     await tab(page, '资料').click();
     await page.getByText('导出作品与正文', { exact: true }).click();
     const bundle = await downloadWriting(page, /导出作品/, '.json');
-    expect(JSON.parse(bundle).writing.workflow).toEqual(data.workflow);
+    expect(JSON.parse(bundle).writing.workflow).toEqual(portableWorkflow);
     expect(bundle).not.toContain(alternate.id);
     expect(writing.model.calls).toEqual([]);
 

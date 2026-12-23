@@ -341,7 +341,9 @@ test('composes as narrator on a narrow screen and appends only the accepted prev
     expect(writing.requests.turns).toHaveLength(1);
     const [request] = writing.requests.turns;
     expect(request.type).toBe('auxiliary');
-    expect(request.writingTask).toEqual({ kind: 'compose', sceneId: work.settings.writing.activeSceneId, connectionId: alternate.id });
+    expect(request.writingTask).toEqual({
+        kind: 'compose', sceneId: work.settings.writing.activeSceneId, connectionId: alternate.id, connectionRevision: 1,
+    });
     for (const text of [opening, '650', stopAt]) expect(request.content).toContain(text);
     expect(writing.model.calls[0].model).toBe('fake-story');
     const prompt = JSON.stringify(writing.model.calls[0].messages);
@@ -387,7 +389,7 @@ test('invalidates a pending preview on brief edit and restarts rotation in the s
     await expect(actor(page)).toHaveValue('rotate');
     await button(page, '推进一步').click();
     await expect(preview(page)).toContainText('她看见灯光闪了两下。');
-    const firstStep = { kind: 'direct', actorId: alice, sceneId };
+    const firstStep = { kind: 'direct', actorId: alice, sceneId, connectionId: work.settings.connectionId, connectionRevision: 1 };
     expect(writing.requests.turns.map(turn => turn.writingTask)).toEqual([firstStep, firstStep]);
     expect(writing.requests.turns[1].content).toContain(revisedBrief);
     expect(writing.requests.turns[1].content).not.toContain(discarded);
@@ -449,8 +451,9 @@ test('uses the newly saved scene and keeps previous-scene context out of an acto
     await button(page, '推进一步').click();
     await expect(preview(page)).toContainText('提箱上印着港口的名字。');
     const [character, narrator] = writing.requests.turns;
-    expect(character.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId, actorId: alice });
-    expect(narrator.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId });
+    const conn = { connectionId: work.settings.connectionId, connectionRevision: 1 };
+    expect(character.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId, actorId: alice, ...conn });
+    expect(narrator.writingTask).toEqual({ kind: 'direct', sceneId: activeSceneId, ...conn });
     expect(character.content).toContain(current);
     expect(character.content).not.toContain(opening);
     expect(narrator.content).toContain(current);

@@ -1239,7 +1239,9 @@ describe('Wave 1 · 真实出站和持久化状态', () => {
         const dropped = await stack.poll((await stack.start('direct', '继续')).turnId);
         assert.equal(dropped.status, 'failed');
         assert.equal(primary.requests.length, 1);
-        assert.ok((await events(stack, dropped.id)).some(e => e.type === 'reasoning.delta'));
+        const droppedEvents = await events(stack, dropped.id);
+        assert.ok(droppedEvents.some(e => e.type === 'turn.stage' && e.payload?.stage === 'reasoning'));
+        assert.equal(droppedEvents.some(e => e.type === 'reasoning.delta'), false);
         primary.clearRequests();
         primary.enqueueMany(Array(3).fill({ mode: 'http-error', status: 502, retryAfter: 0 }));
         const failed = await stack.poll((await stack.start('direct', '继续')).turnId);

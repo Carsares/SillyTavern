@@ -39,7 +39,7 @@ async function openStage(page, writing, cast = false) {
 }
 
 test('rewrites only the second multi-paragraph selection and keeps versions across undo', async ({ page, writing }) => {
-    const { saved } = await openStage(page, writing);
+    const { work, saved } = await openStage(page, writing);
     const replacement = '海面一暗。\n\n船停了。';
     writing.model.reply('雨停了。', replacement);
     await manuscript(page).focus();
@@ -56,7 +56,9 @@ test('rewrites only the second multi-paragraph selection and keeps versions acro
     for (const selector of ['html', '#content', '#writing-panel-director']) {
         expect(await page.locator(selector).evaluate(el => el.scrollWidth - el.clientWidth), selector).toBeLessThanOrEqual(1);
     }
-    expect(writing.requests.turns.map(turn => turn.writingTask)).toEqual(Array(2).fill({ kind: 'rewrite', sceneId: saved().activeSceneId }));
+    expect(writing.requests.turns.map(turn => turn.writingTask)).toEqual(
+        Array(2).fill({ kind: 'rewrite', sceneId: saved().activeSceneId, connectionId: work.settings.connectionId, connectionRevision: 1 }),
+    );
     await button(page, '采纳').click();
     const after = prefix + replacement + suffix;
     await expect(manuscript(page)).toHaveValue(after);
@@ -114,12 +116,14 @@ test('pauses planning, resumes with isolated actors and only counts enacted turn
     await expect(page.getByRole('tabpanel', { name: '导演' })).toContainText('信已送达', { timeout: 15000 });
     const { turns, completed } = writing.requests;
     const sceneId = saved().activeSceneId;
-    const plan = { kind: 'plan', sceneId };
+    const conn = { connectionId: work.settings.connectionId, connectionRevision: 1 };
+    const plan = { kind: 'plan', sceneId, ...conn };
     expect(turns.map(item => item.writingTask)).toEqual([
-        plan, { kind: 'direct', sceneId, actorId: bruno },
-        plan, { kind: 'direct', sceneId, actorId: alice, previousTurnId: completed[1].id }, plan,
+        plan, { kind: 'direct', sceneId, actorId: bruno, ...conn },
+        plan, { kind: 'direct', sceneId, actorId: alice, previousTurnId: completed[1].id, ...conn }, plan,
     ]);
-    for (const value of [brief, schedule, ending]) expect(turns[0].content).toContain(value);
+    for (const value of ['海港正在封航。', schedule, ending]) expect(turns[0].content).toContain(value);
+    expect(turns[0].content).not.toContain(brief);
     for (const [index, actor, other, action] of [[1, 'Bruno', 'Alice', '观察或沉默'], [3, 'Alice', 'Bruno', '开口说话']]) {
         const prompt = JSON.stringify(writing.model.calls[index].messages);
         for (const value of [actor + ' visible description.', '海港正在封航。', action]) expect(prompt).toContain(value);

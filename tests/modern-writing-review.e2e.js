@@ -51,10 +51,11 @@ test('repairs a single knowledge error, rechecks with the selected reviewer and 
     writing.model.reply(fail, patch, pass);
     await button(page, '审稿并返修').click();
     await expect(button(page, '采纳修订')).toBeEnabled({ timeout: 10000 });
+    const defaultConnectionId = writing.store.listConversations()[0].settings.connectionId;
     expect(writing.requests.turns.map(turn => turn.writingTask)).toEqual([
-        { kind: 'review', sceneId, connectionId: alternate.id },
-        { kind: 'revise', sceneId },
-        { kind: 'review', sceneId, connectionId: alternate.id },
+        { kind: 'review', sceneId, connectionId: alternate.id, connectionRevision: 1 },
+        { kind: 'revise', sceneId, connectionId: defaultConnectionId, connectionRevision: 1 },
+        { kind: 'review', sceneId, connectionId: alternate.id, connectionRevision: 1 },
     ]);
     expect(writing.model.calls.map(call => call.model)).toEqual(['fake-review', 'fake-agent', 'fake-review']);
     const [first, revise, recheck] = writing.requests.turns;

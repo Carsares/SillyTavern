@@ -550,7 +550,21 @@ test('previews a portable work on mobile and reopens a new copy with remapped pr
     expect(json).not.toMatch(/fake-agent|foreign-reviewer|127\.0\.0\.1|apiKey|baseUrl|合成写作连接/i);
     for (const item of resources.filter(item => item.kind === 'connection')) expect(json).not.toContain(item.id);
     expect(original.settings.writing.review.models.review).toBe(reviewer.id);
-    expect(bundle.writing.review.models).toEqual({ review: '', revise: '', polish: '' });
+    expect(bundle.writing.review.models).toBeUndefined();
+    expect(bundle.writing.tiers).toBeUndefined();
+    const forbiddenKeys = new Set(['connectionId', 'tiers', 'models']);
+    const visitKeys = value => {
+        if (!value || typeof value !== 'object') return;
+        if (Array.isArray(value)) {
+            value.forEach(visitKeys);
+            return;
+        }
+        for (const [key, nested] of Object.entries(value)) {
+            expect(forbiddenKeys.has(key), `unexpected key ${key} in exported bundle`).toBe(false);
+            visitKeys(nested);
+        }
+    };
+    visitKeys(bundle);
     expect(writing.requests.exports).toEqual([{ schemaVersion: 1, conversationId: id, expectedContentRevision: original.contentRevision }]);
 
     await page.setViewportSize({ width: 360, height: 800 });
