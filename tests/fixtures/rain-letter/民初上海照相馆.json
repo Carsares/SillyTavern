@@ -1,0 +1,73 @@
+{
+    "name": "民初上海照相馆",
+    "entries": {
+        "0": {
+            "uid": 0,
+            "key": ["光影照相馆", "照相馆", "暗房"],
+            "keysecondary": [],
+            "comment": "光影照相馆",
+            "content": "光影照相馆位于民国二年上海法租界霞飞路一处弄堂口，前堂摆着酸枝木柜台和玻璃橱窗，后屋是遮光严密的暗房，专洗玻璃干版与修补旧相。",
+            "constant": true,
+            "selective": true,
+            "selectiveLogic": 0,
+            "order": 100,
+            "position": 0,
+            "disable": false,
+            "probability": 100,
+            "useProbability": true,
+            "depth": 4,
+            "role": 0
+        },
+        "1": {
+            "uid": 1,
+            "key": ["底片", "玻璃干版", "显影"],
+            "keysecondary": [],
+            "comment": "玻璃干版底片",
+            "content": "民国初年照相馆多用玻璃干版作为底片，须在暗房红灯下以显影液与定影液处理。若底片被人调换，边角的编号刻痕与玻璃厚度往往会露出破绽。",
+            "constant": false,
+            "selective": true,
+            "selectiveLogic": 0,
+            "order": 90,
+            "position": 0,
+            "disable": false,
+            "probability": 100,
+            "useProbability": true,
+            "depth": 4,
+            "role": 0
+        },
+        "2": {
+            "uid": 2,
+            "key": ["电车", "有轨电车", "霞飞路"],
+            "keysecondary": [],
+            "comment": "上海有轨电车年代",
+            "content": "上海第一条有轨电车于1908年3月正式通车。1913年（民国二年）法租界霞飞路雨夜已有电车驶过，电车经过时轨道会发出清脆的铛铛铃声。",
+            "constant": false,
+            "selective": true,
+            "selectiveLogic": 0,
+            "order": 80,
+            "position": 0,
+            "disable": false,
+            "probability": 100,
+            "useProbability": true,
+            "depth": 4,
+            "role": 0
+        },
+        "3": {
+            "uid": 3,
+            "key": ["信封", "火漆", "来信"],
+            "keysecondary": [],
+            "comment": "雨夜牛皮纸信封",
+            "content": "来客放在柜台上的牛皮纸信封边缘微潮，背面压着一枚未破的暗红色火漆印。在未确认来客意图前，信封始终原样合拢。",
+            "constant": false,
+            "selective": true,
+            "selectiveLogic": 0,
+            "order": 70,
+            "position": 0,
+            "disable": false,
+            "probability": 100,
+            "useProbability": true,
+            "depth": 4,
+            "role": 0
+        }
+    }
+}
