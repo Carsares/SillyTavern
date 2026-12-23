@@ -1,5 +1,6 @@
 import { routeAliases, routeLabels } from '../core/constants.js';
 import { getScrollTop, restoreScrollTop } from '../core/scroll-state.js';
+import { setSidebarOpen } from './sidebar.js';
 
 const chatResourceListSelector = '.chat-browser .chat-browser-panel:first-child .resource-list';
 const groupRouteListSelector = '.split-grid > .panel:first-child .resource-list';
@@ -170,8 +171,9 @@ export function createRouter({
             if (routeButton.dataset.route === 'chat' && !openCharacterChat && !openGroupChat) {
                 selectLatestUnreadChatTarget();
             }
+            // 先收起再切换：不等聊天等页面读完数据，焦点随后由 setRoute 移到内容区
+            setSidebarOpen(elements, false);
             await setRoute(routeButton.dataset.route);
-            elements.app.querySelector('.sidebar')?.classList.remove('open');
             return;
         }
 

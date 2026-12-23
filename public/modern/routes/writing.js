@@ -136,6 +136,11 @@ function createWorkspace(ctx, ownerDocument) {
     let listRequest;
     let connectionLoading = false;
     let connectionError = '';
+    const headerSize = typeof ResizeObserver === 'function' ? new ResizeObserver(([entry]) => {
+        if (entry.target === find('.writing-editor-head')) {
+            page.style.setProperty('--writing-head-height', `${Math.ceil(entry.target.getBoundingClientRect().height)}px`);
+        }
+    }) : null;
     let previousBanner;
     let characters;
     let books;
@@ -271,6 +276,9 @@ function createWorkspace(ctx, ownerDocument) {
         const text = field('text');
         text.setSelectionRange(value.length, value.length);
         text.scrollTop = text.scrollHeight;
+        if (root.isConnected && state.route === 'writing') {
+            text.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+        }
     }
 
     function showLength() {
@@ -345,6 +353,7 @@ function createWorkspace(ctx, ownerDocument) {
         director.setWork(null);
         picker.update(null);
         Object.assign(view, { draft: null, error: '', conflict: false, remote: null, preview: null });
+        headerSize?.disconnect();
         page.innerHTML = renderWritingList(ctx);
         if (view.works.length) showWorks();
         void loadWorks();
@@ -458,6 +467,14 @@ function createWorkspace(ctx, ownerDocument) {
         listRequest = null;
         Object.assign(view, { draft: work, error: '', conflict: false, remote: null, preview: null });
         page.innerHTML = work.id ? renderEditor(work, notices) : renderNewWork(work, ctx);
+        headerSize?.disconnect();
+        if (work.id) {
+            headerSize?.observe(find('.writing-editor-head'), { box: 'border-box' });
+            // 浏览器可能只露出多行输入框的一小部分，焦点中心仍被作品栏遮住。
+            find('#writing-panel-director').addEventListener?.('focusin', ({ target }) => {
+                if (target.matches(':focus-visible')) target.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+            });
+        }
         field('brief').value = work.writing.brief;
         showScene();
         review.setWork(work);
@@ -494,6 +511,10 @@ function createWorkspace(ctx, ownerDocument) {
         } finally {
             view.busy = '';
             updateFeedback();
+            if (action === 'save' && view.conflict && root.isConnected && state.route === 'writing') {
+                find('[data-writing-feedback]').scrollIntoView({ block: 'start', behavior: 'instant' });
+                button('compare').scrollIntoView({ block: 'nearest', behavior: 'instant' });
+            }
         }
     }
 
@@ -723,6 +744,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function dispose() {
+        headerSize?.disconnect();
         transfer.reset();
         workflow.dispose();
         timeline.reset();

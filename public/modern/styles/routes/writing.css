@@ -350,7 +350,13 @@
 
 /* 键盘切换焦点时，页面滚动避开吸顶的顶栏和作品栏。 */
 html:has(.writing-editor) {
-    scroll-padding-top: calc(var(--modern-topbar-height, 66px) + 72px);
+    scroll-padding-top: var(--modern-topbar-height, 66px);
+}
+
+.writing-editor-head + [data-writing-feedback],
+.writing-editor-head + [data-writing-feedback] :focus,
+.writing-editor :focus {
+    scroll-margin-top: calc(var(--writing-head-height, 72px) + 8px);
 }
 
 /* 写作时把正文留在同一个控件，目录与作品信息独立滚动。 */
@@ -413,6 +419,7 @@ html:has(.writing-editor) {
     grid-column: 2;
     grid-row: 1 / 3;
     flex-direction: column;
+    max-height: max(190px, calc(100dvh - var(--modern-topbar-height, 66px) - var(--writing-head-height, 72px) - 16px));
     height: clamp(420px, calc(100dvh - var(--modern-topbar-height, 66px) - 110px), 1050px);
     padding: 0;
     overflow: hidden;
@@ -741,7 +748,7 @@ html:has(.writing-editor) {
     @container writing (min-width: 700.02px) {
         .writing-manuscript {
             position: sticky;
-            top: calc(var(--modern-topbar-height, 66px) + 72px);
+            top: calc(var(--modern-topbar-height, 66px) + var(--writing-head-height, 72px) + 8px);
         }
     }
 }

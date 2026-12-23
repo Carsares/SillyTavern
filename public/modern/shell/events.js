@@ -1,3 +1,5 @@
+import { bindSidebarBreakpoint, isSidebarOpen, setSidebarOpen, toggleSidebar } from './sidebar.js';
+
 export function bindShellEvents({
     state,
     elements,
@@ -19,7 +21,8 @@ export function bindShellEvents({
         // Re-render so views that display the theme (设置 preferences, inspector) reflect the toggle
         render();
     });
-    elements.mobileMenuButton.addEventListener('click', () => elements.app.querySelector('.sidebar')?.classList.toggle('open'));
+    bindSidebarBreakpoint(elements);
+    elements.mobileMenuButton.addEventListener('click', () => toggleSidebar(elements));
     elements.search.addEventListener('input', event => {
         const query = event.target.value.trim();
         if (query) {
@@ -69,17 +72,16 @@ export function bindShellEvents({
         }
     });
     function closeMobileSidebarOnOutsideClick(event) {
-        const sidebar = elements.app.querySelector('.sidebar');
-        if (!sidebar?.classList.contains('open') || !window.matchMedia('(max-width: 860px)').matches) {
+        if (!isSidebarOpen(elements)) {
             return false;
         }
 
         const target = event.target;
-        if (!(target instanceof Node) || sidebar.contains(target) || elements.mobileMenuButton.contains(target)) {
+        if (!(target instanceof Node) || elements.app.querySelector('.sidebar').contains(target) || elements.mobileMenuButton.contains(target)) {
             return false;
         }
 
-        sidebar.classList.remove('open');
+        setSidebarOpen(elements, false);
         return true;
     }
 
@@ -121,7 +123,9 @@ export function bindShellEvents({
         }
         if (event.key === 'Escape') {
             closePalette();
-            elements.app.querySelector('.sidebar')?.classList.remove('open');
+            if (isSidebarOpen(elements)) {
+                toggleSidebar(elements);
+            }
             if (closeChatSidebarOverlay() || closeChatBackups()) {
                 event.preventDefault();
             }

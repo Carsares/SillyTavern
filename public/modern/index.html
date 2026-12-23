@@ -32,7 +32,7 @@
 </head>
 <body>
     <div class="modern-app" id="modernApp">
-        <aside class="sidebar" aria-label="主导航">
+        <aside class="sidebar" id="sidebar" aria-label="主导航" tabindex="-1">
             <a class="brand" href="/modern/" aria-label="SillyTavern Modern">
                 <span class="brand-mark">ST</span>
                 <span>
@@ -45,7 +45,7 @@
 
         <div class="workspace">
             <header class="topbar">
-                <button class="icon-button mobile-menu" id="mobileMenuButton" type="button" title="导航">
+                <button class="icon-button mobile-menu" id="mobileMenuButton" type="button" title="导航" aria-label="导航" aria-controls="sidebar" aria-expanded="false">
                     <i class="fa-solid fa-bars"></i>
                 </button>
                 <label class="command-input" for="globalSearch">
