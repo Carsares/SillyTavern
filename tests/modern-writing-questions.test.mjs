@@ -26,9 +26,10 @@ const newWriting = () => ({
 test('accepts only the agreed structure and drops quotes that are not in the manuscript', () => {
     assert.deepEqual(parseQuestions(reply(good), text), [good]);
     assert.deepEqual(parseQuestions('```json\n' + reply({ ...good, quote: '编造的原文' }, good) + '\n```', text), [{ ...good, quote: '' }]);
+    assert.deepEqual(parseQuestions('好的，' + reply(good), text), [good]);
     assert.deepEqual(parseQuestions(reply(), text), []);
     for (const raw of [
-        '好的，' + reply(good), '[]', 'null', '{"questions":{}}', '{"questions":[],"search":true}',
+        '好的，没有 JSON', '[]', 'null', '{"questions":{}}', '{"questions":[],"search":true}',
         reply({ ...good, url: 'https://example.org' }), reply({ ...good, category: 'plot' }), reply({ ...good, question: '  ' }),
         reply({ ...good, gap: '缺'.repeat(questionLimits.gap + 1) }), reply(...Array(questionLimits.items + 1).fill(good)), reply(null),
     ]) assert.throws(() => parseQuestions(raw, text), /考据建议/);

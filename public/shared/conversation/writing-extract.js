@@ -1,3 +1,4 @@
+import { extractSingleJsonObject } from './writing-json.js';
 import { fields, nonempty } from './writing-workflow.js';
 
 const characterFields = ['name', 'description', 'personality', 'scenario', 'quote'];
@@ -83,26 +84,83 @@ function entryRows(values, min, source) {
     });
 }
 
+/**
+ * Validates one character row for extraction: schema/safety violations throw,
+ * while verbatim quote-grounding mismatches degrade into `rejected`.
+ */
+function parseCharacterCandidate(row, names, source, rejected) {
+    check(fields(row, characterFields), '角色字段不完整或含有未知字段。');
+    const name = labelText(row.name, '姓名', names);
+    const description = plain(row.description, '描述', 2000, true);
+    const personality = plain(row.personality, '性格', 2000, true);
+    const scenario = plain(row.scenario, '场景', 2000, true);
+    const rawQuote = plain(row.quote, '引文', 2000, true);
+    if (!rawQuote || !source.includes(row.quote)) {
+        names.delete(name.normalize('NFKC').toLowerCase());
+        rejected.push({ kind: 'character', label: name, reason: '引文不是原作中的连续原文。' });
+        return null;
+    }
+    if (![name, description, personality, scenario].every(text => rawQuote.includes(text))) {
+        names.delete(name.normalize('NFKC').toLowerCase());
+        rejected.push({ kind: 'character', label: name, reason: '姓名及人物资料须逐字摘自对应引文。' });
+        return null;
+    }
+    return { name, description, personality, scenario, quote: rawQuote };
+}
+
+/**
+ * Validates one entry row for extraction: schema/safety violations throw,
+ * while verbatim quote-grounding mismatches degrade into `rejected`.
+ */
+function parseEntryCandidate(row, titles, source, rejected) {
+    check(fields(row, entryFields), '世界书字段不完整或含有未知字段。');
+    const title = labelText(row.title, '标题', titles);
+    const seen = new Set();
+    const keys = list(row.keys, 1, 16, '关键词').map(key => labelText(key, '关键词', seen));
+    const content = plain(row.content, '条目正文');
+    const rawQuote = plain(row.quote, '引文', 2000, true);
+    if (!rawQuote || !source.includes(row.quote)) {
+        titles.delete(title.normalize('NFKC').toLowerCase());
+        rejected.push({ kind: 'entry', label: title, reason: '引文不是原作中的连续原文。' });
+        return null;
+    }
+    if (![content, ...keys].every(text => rawQuote.includes(text))) {
+        titles.delete(title.normalize('NFKC').toLowerCase());
+        rejected.push({ kind: 'entry', label: title, reason: '正文和关键词须逐字摘自对应引文。' });
+        return null;
+    }
+    return { title, keys, content, quote: rawQuote };
+}
+
 export function parseExtraction(raw, source) {
     checkSource(source);
     check(typeof raw === 'string' && raw.length <= 256000, '提取结果须为最多 256000 字的 JSON 文本。');
-    const text = raw.trim();
-    const json = /^```(?:json)?\s*\n([\s\S]*)\n```$/i.exec(text)?.[1] ?? text;
     let value;
     try {
-        value = JSON.parse(json);
-    } catch {
+        value = extractSingleJsonObject(raw, { maxLength: 256000, allowPreamble: false });
+    } catch (error) {
+        if (error?.code === 'duplicate-key') throw new Error('提取结果含重复字段。');
         throw new Error('提取结果不是有效的 JSON，请重新提取。');
     }
     check(fields(value, ['characters', 'entries']), '结果只能包含 characters 和 entries 两个数组。');
+
+    const rejected = [];
     const names = new Set();
-    const characters = list(value.characters, 0, 32, '角色').map(row => characterRow(row, names, source));
-    const entries = entryRows(value.entries, 0, source);
-    check(characters.length || entries.length, '没有提取到有依据的角色或条目。');
-    // JSON.parse silently overwrites duplicate properties. Count colons outside strings.
-    const count = json.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1;
-    check(count === 2 + characters.length * characterFields.length + entries.length * entryFields.length, '提取结果含重复字段。');
-    return { characters, entries };
+    const characters = [];
+    for (const row of list(value.characters, 0, 32, '角色')) {
+        const parsed = parseCharacterCandidate(row, names, source, rejected);
+        if (parsed) characters.push(parsed);
+    }
+
+    const titles = new Set();
+    const entries = [];
+    for (const row of list(value.entries, 0, 128, '世界书条目')) {
+        const parsed = parseEntryCandidate(row, titles, source, rejected);
+        if (parsed) entries.push(parsed);
+    }
+
+    check(characters.length || entries.length, rejected.length ? '提取结果均未通过逐字引文校验，请重新提取。' : '没有提取到有依据的角色或条目。');
+    return rejected.length ? { characters, entries, rejected } : { characters, entries };
 }
 
 // Manually reviewed edits may paraphrase the source. Revalidate the shape and

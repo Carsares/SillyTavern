@@ -1,5 +1,6 @@
+import { stripThinking } from '../../shared/conversation/writing-json.js';
 import { writingKinds } from './writing.js';
-import { section } from './writing-director.js';
+import { projectSceneTextForActor, section } from './writing-director.js';
 
 const rules = [
     '你是小说编辑，只按重写指令改写「选区」，其余正文保持不变。',
@@ -59,16 +60,30 @@ export function surrounding(text, { start, end }, before = beforeLimit, after = 
     };
 }
 
-export function rewriteContent({ work, scene, range, instructions }) {
-    const { before, after } = surrounding(scene.text, range);
-    const clipped = before.length < range.start || after.length < scene.text.length - range.end;
+export function rewriteContent({ work, scene, range, instructions, actor = null }) {
+    const strict = Boolean(work.research?.strict);
+    const { before: rawBefore, after: rawAfter } = surrounding(scene.text, range);
+    const clipped = rawBefore.length < range.start || rawAfter.length < scene.text.length - range.end;
+    const before = strict && actor
+        ? projectSceneTextForActor({ text: rawBefore, publicProjections: scene.publicProjections }, actor, true)
+        : rawBefore;
+    const after = strict && actor
+        ? projectSceneTextForActor({ text: rawAfter, publicProjections: scene.publicProjections }, actor, true)
+        : rawAfter;
+    const strictNote = strict
+        ? (actor
+            ? `当前处于严格角色视角（${actor.name}）：只可依据该角色已知信息改写，严禁泄露其他角色的私有秘密或未公开真名。`
+            : '当前作品已开启严格视角：改写选区时严禁引入或提前泄露作者幕后资料、隐藏秘密或未公开角色真名。')
+        : '';
     return [
-        rules.join('\n'),
+        [...rules, ...(strictNote ? [strictNote] : [])].join('\n'),
         section('作品', [
-            `标题：${work.title}`,
+            ...(strict ? [] : [`标题：${work.title}`]),
             `类型：${writingKinds.get(work.kind)}`,
-            `当前场景：${scene.title || '未命名场景'}`,
-            `创作简述：${work.brief || '（未填写）'}`,
+            ...(strict ? [`公开简述：${work.research?.publicBrief || '（未填写）'}`] : [
+                `当前场景：${scene.title || '未命名场景'}`,
+                `创作简述：${work.brief || '（未填写）'}`,
+            ]),
             ...clipped ? ['前文和后文较长，仅节选靠近选区的部分。'] : [],
         ].join('\n')),
         section('前文', before || '（选区位于正文开头）'),
@@ -80,7 +95,7 @@ export function rewriteContent({ work, scene, range, instructions }) {
 
 /** 去掉模型误加的外层标记，返回替换文字。 */
 export function readRewrite(raw, original) {
-    let text = raw.replace(/^\s*<think>[\s\S]*?<\/think>/i, '').trim();
+    let text = stripThinking(raw).trim();
     text = (/^```[^\n]*\n([\s\S]*?)\n?```$/.exec(text)?.[1] ?? text).trim();
     text = (/^<选区>([\s\S]*)<\/选区>$/.exec(text)?.[1] ?? text).trim();
     if (!text) throw new Error('模型没有返回可用的替换文字，请重试。');

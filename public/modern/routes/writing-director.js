@@ -1,8 +1,9 @@
 import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
-import { appendDraft, directorContent } from '../actions/writing-director.js';
+import { appendDraft, directorContent, parseActorStepOutput } from '../actions/writing-director.js';
 import { planActions, planContent, readPlan } from '../actions/writing-plan.js';
 import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../actions/writing-rewrite.js';
+import { PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
 import { renderRewriteDiff, renderRewritePreview } from '../components/writing-rewrite.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
@@ -105,7 +106,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         button('resume').textContent = phase === 'unknown' ? '检查状态' : '继续下一步';
         const status = phase === 'running' ? run.stopping ? '正在停止…'
             : `${run.planning ? '正在选择下一位人物' : `正在生成：${run.label}`}…${run.pausing ? '完成后暂停。' : ''}`
-            : phase === 'paused' ? stale ? '已暂停，后续步骤不能继续。' : `已暂停，还有 ${run.remaining} 步。可修改导演指令后继续。` : notice;
+            : phase === 'paused' ? stale ? '已暂停，后续步骤不能继续。' : `已暂停，还有 ${run.remaining} 步。可修改导演指令后继续。${run.truncated ? `注意：${PROSE_TRUNCATION_WARNING}` : ''}` : notice;
         // 流式更新时不重复播报相同状态。
         if (part('status').textContent !== status) part('status').textContent = status;
         part('result').hidden = !run?.steps.length && !run?.live;
@@ -248,11 +249,23 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             current.task = api.createTask(work, { ...spec, sceneId: scene.id, connectionId: field('connection').value });
         };
         current.planning = false;
+        const selectedActorMode = field('actor').value;
+        const knownCharacters = characters || work.characters || [];
         if (current.mode === 'rewrite') {
             current.label = '选区重写';
+            const rewriteActor = writing.research?.strict && !['', 'rotate', 'auto'].includes(selectedActorMode)
+                ? knownCharacters.find(item => item.id === selectedActorMode) || null
+                : null;
+            current.actor = rewriteActor;
+            current.actorMode = selectedActorMode;
+            current.strictMulti = false;
             createTask({
                 kind: 'rewrite',
-                content: rewriteContent({ work: details, scene, range: current.range, instructions: field('rewrite').value.trim() }),
+                ...(rewriteActor ? { actorId: rewriteActor.id } : {}),
+                content: rewriteContent({
+                    work: details, scene, range: current.range, instructions: field('rewrite').value.trim(),
+                    actor: rewriteActor,
+                }),
             });
             return;
         }
@@ -262,7 +275,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const directive = field('directive').value.trim();
         const ending = field('ending').value.trim();
         const words = readNumber('words', '目标字数');
-        const auto = !compose && field('actor').value === 'auto';
+        const auto = !compose && selectedActorMode === 'auto';
         if (auto) {
             const ids = actorIds();
             if (!characters || !ids.length) throw new Error('请至少勾选一位可自主行动的人物。');
@@ -282,12 +295,17 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         }
         const { plan } = current;
         const actor = plan ? plan.actor : compose ? null : nextActor(current.firstTurn + current.steps.length);
+        const strictMulti = Boolean(writing.research?.strict && actor && ['auto', 'rotate'].includes(selectedActorMode) && knownCharacters.length >= 2);
+        current.actor = actor;
+        current.actorMode = selectedActorMode;
+        current.strictMulti = strictMulti;
         const content = directorContent({
             mode: current.mode, work: details, scene, previous, steps: current.steps, actor,
             action: plan && planActions.get(plan.action), directive, words,
             // 步数和停笔安排属于调度，不告诉自主行动的演员。
             ending: plan ? '' : ending,
             step: plan ? 1 : current.total - current.remaining + 1, total: plan ? 1 : current.total,
+            characters: knownCharacters, strictMulti,
         });
         current.label = compose ? '短篇' : `第 ${current.steps.length + 1} 步 · ${actor?.name || '叙述者'}`;
         createTask({
@@ -298,11 +316,17 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
 
     // 只有演绎结果计入步数和世界书计时。
     function receive(current, text) {
-        const { turn } = current.task;
+        const { turn, truncated } = current.task;
+        const isTruncated = Boolean(truncated || turn?.finishReason === 'length');
         current.live = '';
         if (current.planning) {
             const { content, cast: ids } = current.planInput;
-            const plan = readPlan(text, characters, ids);
+            let plan;
+            try {
+                plan = readPlan(text, characters, ids);
+            } catch (problem) {
+                throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
+            }
             if (plan.stop) {
                 current.remaining = 0;
                 current.ended = `人物自主停笔${plan.reason ? `：${plan.reason}` : ''}。`;
@@ -310,23 +334,47 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
                 current.plan = { ...plan, content };
             }
         } else if (current.mode === 'rewrite') {
-            current.steps = [{ label: current.label, text: readRewrite(text, current.original) }];
+            let rewritten;
+            try {
+                rewritten = readRewrite(text, current.original);
+            } catch (problem) {
+                throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
+            }
+            if (isTruncated) current.truncated = true;
+            current.steps = [{ label: current.label, text: rewritten }];
             current.remaining = 0;
         } else {
             current.previousTurnId = turn?.id;
             current.worldInfo = turn?.writingWorldInfo;
-            current.steps.push({ label: current.label, text });
+            if (isTruncated) current.truncated = true;
+            const knownCharacters = characters || work.characters || [];
+            const privateFacts = (work.writing.research?.facts || []).filter(item => item?.visibleTo !== null);
+            const parsed = parseActorStepOutput(text, {
+                strictMulti: Boolean(current.strictMulti),
+                actorId: current.actor?.id || '',
+                actorName: current.actor?.name || '',
+                aliases: work.writing.research?.aliases,
+                characters: knownCharacters,
+                privateFacts,
+            });
+            current.steps.push({
+                label: current.label,
+                text: parsed.text,
+                ...(current.actor ? { actorId: current.actor.id } : {}),
+                ...(parsed.publicText !== parsed.text ? { publicText: parsed.publicText } : {}),
+            });
             current.plan = null;
             current.remaining--;
         }
         current.task = null;
     }
 
-    function finishNotice({ stopping, ended, steps }) {
+    function finishNotice({ stopping, ended, steps, truncated }) {
         const kept = steps.length ? '已完成的部分可以采纳或放弃。' : '正文没有改动。';
-        if (ended) return ended + kept;
-        if (stopping) return `已停止，${kept}`;
-        return run.mode === 'rewrite' ? '重写完成，采纳后才会替换选区。' : '生成完成，采纳后才会加入草稿。';
+        const warning = truncated && steps.length ? `注意：${PROSE_TRUNCATION_WARNING}` : '';
+        if (ended) return ended + kept + warning;
+        if (stopping) return `已停止，${kept}${warning}`;
+        return (run.mode === 'rewrite' ? '重写完成，采纳后才会替换选区。' : '生成完成，采纳后才会加入草稿。') + warning;
     }
 
     async function advance() {
@@ -408,7 +456,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             firstTurn: sceneProgress(currentScene()).rotation, steps: [], live: '', task: null,
             ...range ? { range, original: text.slice(range.start, range.end) } : {},
         };
-        Object.assign(run, { mode, total, remaining: total, stopping: false, plan: null, ended: '' });
+        Object.assign(run, { mode, total, remaining: total, stopping: false, plan: null, ended: '', truncated: false });
         await advance();
     }
 
@@ -459,6 +507,16 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const updates = {};
         if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
         if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
+        const newProjections = run.steps
+            .filter(step => step.actorId && step.publicText && step.publicText !== step.text)
+            .map(({ actorId, text: stepText, publicText }) => ({ actorId, text: stepText, publicText }));
+        if (newProjections.length) {
+            const existing = Array.isArray(currentScene().publicProjections) ? currentScene().publicProjections : [];
+            const merged = [...existing, ...newProjections]
+                .filter(item => item?.actorId && item?.text && item?.publicText && text.includes(item.text))
+                .slice(-64);
+            if (merged.length) updates.publicProjections = merged;
+        }
         adopt(text, updates);
         clear('已加入草稿，请检查后保存作品。');
     }
