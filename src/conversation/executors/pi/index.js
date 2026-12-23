@@ -1,6 +1,6 @@
 import { Agent } from '@earendil-works/pi-agent-core';
-import { Type } from '@earendil-works/pi-ai';
-import { ProtocolError, TOOL_LIMITS } from '../../../../public/shared/conversation/schemas/index.js';
+import { AssistantMessageEventStream, Type } from '@earendil-works/pi-ai';
+import { ProtocolError, TOOL_LIMITS, validateConnectionOptions } from '../../../../public/shared/conversation/schemas/index.js';
 import { getCapabilities, validateCapabilities, reasoningEffort } from '../../capabilities/core/index.js';
 import { createCapturedFetch, createRedactor, estimateContext, estimatePiContext, fail } from '../../providers/core/index.js';
 import { createPrimaryModel, createPrimaryStream, samplingParameters } from '../../providers/primary/index.js';
@@ -11,27 +11,114 @@ import { normalizePiUsage, updatePiUsage, usageSemantics } from './usage.js';
 export { getCapabilities };
 export { createPiStreamBridge } from './bridge.js';
 
-/** Adapter failures keep their local code; upstream HTTP rejections add only the numeric status, named as in the SDK gateway. */
-function providerFailure(message) {
-    if (Number.isSafeInteger(message.upstreamStatus)) return new ProtocolError(message.errorCode ?? 'provider-http-error', 'Model provider rejected request', 502, { upstreamStatus: message.upstreamStatus });
-    return fail(typeof message.errorCode === 'string' ? message.errorCode : 'provider-error', 'Model request failed');
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const TIMEOUT_ERROR_CODES = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+const STREAM_OUTPUT_EVENTS = new Set([
+    'text_start', 'text_delta', 'text_end',
+    'thinking_start', 'thinking_delta', 'thinking_end',
+    'toolcall_start', 'toolcall_delta', 'toolcall_end',
+]);
+
+function extractHttpStatus(message, transportState) {
+    for (const candidate of [message?.upstreamStatus, message?.status, message?.statusCode, transportState?.lastHttpStatus]) {
+        if (Number.isSafeInteger(candidate) && candidate >= 400 && candidate <= 599) return candidate;
+    }
+    if (typeof message?.errorMessage === 'string') {
+        const match = message.errorMessage.match(/^\s*(?:HTTP\s+|status(?:\s+code)?\s*[:=]?\s*)?([45]\d{2})(?:\b|\s|:)/i)
+            ?? message.errorMessage.match(/\bHTTP\s+([45]\d{2})\b/i)
+            ?? message.errorMessage.match(/\b([45]\d{2})\s+status\s+code\b/i);
+        if (match) {
+            const parsed = Number(match[1]);
+            if (Number.isSafeInteger(parsed) && parsed >= 400 && parsed <= 599) return parsed;
+        }
+    }
+    return undefined;
+}
+
+function isTimeoutFailure(message, transportState) {
+    if (transportState?.timedOut || message?.errorCode === 'provider-timeout') return true;
+    return typeof message?.errorMessage === 'string' && /\b(?:timed?\s*out|timeout)\b/i.test(message.errorMessage);
+}
+
+function isTransientNetworkFailure(message, transportState) {
+    if (transportState?.transientNetworkError || message?.errorCode === 'provider-network-error') return true;
+    return typeof message?.errorMessage === 'string'
+        && /\b(?:connection error|fetch failed|econnreset|econnrefused|epipe|socket hang up|network error|und_err_socket)\b/i.test(message.errorMessage);
+}
+
+function isRetryableFailure(message, transportState) {
+    const status = extractHttpStatus(message, transportState);
+    if (status !== undefined) return RETRYABLE_HTTP_STATUSES.has(status);
+    return isTransientNetworkFailure(message, transportState);
+}
+
+function providerTimeoutError() {
+    return new ProtocolError('provider-timeout', '模型请求超时，可调大连接超时或更换响应更快的模型', 504, { retryable: true, category: 'timeout' });
+}
+
+/** Map upstream failures to structured, sanitized ProtocolErrors without leaking provider text or credentials. */
+function providerFailure(message, transportState) {
+    const status = extractHttpStatus(message, transportState);
+    if (status === 429) {
+        return new ProtocolError('provider-rate-limited', '上游模型服务限流（HTTP 429），请稍后重试', 502, { status: 429, retryable: true, category: 'rate-limit' });
+    }
+    if (status === 502 || status === 503 || status === 504) {
+        return new ProtocolError('provider-gateway-error', `上游模型网关异常（HTTP ${status}），请检查本地代理或稍后重试`, 502, { status, retryable: true, category: 'gateway' });
+    }
+    if (status === 401 || status === 403) {
+        return new ProtocolError('provider-auth-error', `上游模型服务鉴权失败（HTTP ${status}），请检查 API 密钥`, 502, { status, retryable: false, category: 'auth' });
+    }
+    if (status !== undefined) {
+        return new ProtocolError('provider-http-error', `上游模型服务返回错误（HTTP ${status}）`, 502, { status, retryable: false, category: 'http' });
+    }
+    if (isTimeoutFailure(message, transportState)) return providerTimeoutError();
+    if (isTransientNetworkFailure(message, transportState)) {
+        return new ProtocolError('provider-network-error', '上游模型连接失败，请检查网络或本地代理后重试', 502, { retryable: true, category: 'network' });
+    }
+    return fail(typeof message?.errorCode === 'string' ? message.errorCode : 'provider-error', 'Model request failed');
+}
+
+function resolveRetryDelay(retryDelayMs, attempt) {
+    if (typeof retryDelayMs === 'number' && Number.isFinite(retryDelayMs)) return Math.max(0, retryDelayMs);
+    if (typeof retryDelayMs === 'function') {
+        const computed = Number(retryDelayMs(attempt));
+        return Number.isFinite(computed) ? Math.max(0, computed) : 0;
+    }
+    return Math.min(4000, 250 * (2 ** attempt));
+}
+
+function sleepAbortable(ms, signal) {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+        const onAbort = () => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
 }
 
 /** Uses pi 1.0.2's Agent loop; stream/model injection changes transport, never scheduling. */
-export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fetch: fetchImpl, capabilityResolver = getCapabilities, modelFactory = createPrimaryModel } = {}) {
+export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fetch: fetchImpl, capabilityResolver = getCapabilities, modelFactory = createPrimaryModel, retryDelayMs } = {}) {
     return {
         async runTurn({ requestPlan, connection, tools = [], limits = {}, signal, beforeRequest, onEvent }) {
             const c = connection?.data ?? connection;
+            validateConnectionOptions(c);
             const capabilities = validateCapabilities(c, capabilityResolver(c));
             if (!capabilities.supported) throw fail('unsupported-capability', capabilities.reason);
             const providerReasoning = Array.isArray(capabilities.reasoning);
             if (providerReasoning && !streamFn && reasoningEffort(c) !== 'off') throw fail('unsupported-reasoning', 'Provider-native reasoning requires an injected protocol stream');
             const type = requestPlan?.type ?? 'send';
             if (!capabilities.types.includes(type)) throw fail('unsupported-type', 'Unsupported generation type');
-            const bounds = { ...TOOL_LIMITS, ...limits };
+            const connectionTimeoutMs = c.timeoutMs;
+            const hasExplicitLimitTimeout = Object.hasOwn(limits, 'turnTimeoutMs') && limits.turnTimeoutMs !== undefined;
+            const effectiveTurnTimeoutMs = hasExplicitLimitTimeout
+                ? (connectionTimeoutMs !== undefined && limits.turnTimeoutMs === TOOL_LIMITS.turnTimeoutMs ? connectionTimeoutMs : limits.turnTimeoutMs)
+                : (connectionTimeoutMs ?? TOOL_LIMITS.turnTimeoutMs);
+            const bounds = { ...TOOL_LIMITS, ...limits, turnTimeoutMs: effectiveTurnTimeoutMs };
             for (const key of ['rounds', 'callsPerRound', 'resultBytes', 'timeoutMs', 'turnTimeoutMs']) {
                 if (!Number.isSafeInteger(bounds[key]) || bounds[key] <= 0) throw fail('invalid-limits', `Invalid ${key} limit`);
             }
+            const maxRetries = c.maxRetries ?? 2;
             const outputLimit = bounds.maxOutputTokens ?? c.maxOutputTokens;
             if (!Number.isSafeInteger(outputLimit) || outputLimit <= 0 || outputLimit > c.maxOutputTokens || outputLimit > capabilities.outputLimit) throw fail('invalid-limits', 'Invalid output token limit');
             const inputBudget = Math.min(capabilities.inputLimit, c.contextWindow - outputLimit, c.workingBudget, requestPlan?.budget?.workingBudget ?? Infinity);
@@ -57,12 +144,15 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
             const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
             let outputMedia = [];
             let agent, fatal, requests = 0, calls = 0, content = '', reasoning = '', finishReason = 'stop';
+            let hasEmittedOutput = false;
+            const transportState = { lastHttpStatus: undefined, transientNetworkError: false, timedOut: false };
             const usage = { ...usageSemantics, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0, totalTokens: 0, complete: false, cost: null, costUsd: null, costSource: null, costEstimated: null, requests: [] };
             function check() { if (fatal) throw fatal; effectiveSignal.throwIfAborted(); }
             function stop(error) { fatal ??= error; controller.abort(); agent?.abort(); }
             let timer;
             async function emit(event) {
                 check();
+                if (['text.delta', 'reasoning.delta', 'tool.call', 'tool.result'].includes(event.type)) hasEmittedOutput = true;
                 try { await onEvent?.(redact(event)); } catch { const error = fail('event-persistence-failed', 'Could not persist the executor event'); stop(error); throw error; }
                 check();
             }
@@ -118,14 +208,33 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                     throw fatal;
                 }
             }
-            const capturedFetch = createCapturedFetch({ fetchImpl, redact, check, beforeDispatch: text => checkWireSize(Buffer.byteLength(text, 'utf8')), onRequest: async trace => {
+            const baseCapturedFetch = createCapturedFetch({ fetchImpl, redact, check, beforeDispatch: text => checkWireSize(Buffer.byteLength(text, 'utf8')), onRequest: async trace => {
                 try { await onRequest?.({ ...trace, requestIndex: requests }); } catch { stop(fail('request-capture-failed', 'Could not persist the request capture')); throw fatal; }
             } });
+            const capturedFetch = async (input, init) => {
+                transportState.lastHttpStatus = undefined;
+                transportState.transientNetworkError = false;
+                transportState.timedOut = false;
+                try {
+                    const res = await baseCapturedFetch(input, init);
+                    if (res && !res.ok && Number.isSafeInteger(res.status)) transportState.lastHttpStatus = res.status;
+                    return res;
+                } catch (error) {
+                    if (!fatal && !effectiveSignal.aborted && error?.name !== 'ProtocolError') {
+                        const code = error?.code ?? error?.cause?.code;
+                        if (error?.name === 'TimeoutError' || TIMEOUT_ERROR_CODES.has(code)) transportState.timedOut = true;
+                        else transportState.transientNetworkError = true;
+                    }
+                    throw error;
+                }
+            };
             const stream = streamFn ?? createPrimaryStream(c, model);
             const abortAgent = () => agent?.abort();
             try {
-                timer = setTimeout(() => stop(fail('turn-timeout', 'Turn deadline exceeded')), bounds.turnTimeoutMs);
+                timer = setTimeout(() => stop(providerTimeoutError()), bounds.turnTimeoutMs);
+                timer.unref?.();
                 check();
+                let rawUsage;
                 agent = new Agent({
                     initialState: { model, messages: [], tools: sdkTools, thinkingLevel: providerReasoning ? 'off' : reasoningEffort(c) },
                     toolExecution: 'sequential',
@@ -146,19 +255,110 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                     },
                     streamFn: (activeModel, context, options) => {
                         check();
-                        return stream(activeModel, context, { ...options, maxTokens: outputLimit, maxRetries: 0, timeoutMs: bounds.turnTimeoutMs, transport: 'sse', samplingParams: parameters, fetch: capturedFetch,
-                            async onPayload(payload) {
-                                check();
-                                try { checkTextContext(payload.negative_prompt); if (c.type === 'text') checkTextContext(payload.prompt ?? payload.input); } catch (error) { stop(error); throw fatal; }
-                                checkWireSize(Buffer.byteLength(JSON.stringify(payload), 'utf8'));
-                            },
-                            async onProviderStreamEvent(raw) {
-                                check();
-                                if (raw?.usage) {
-                                    rawUsage = structuredClone(raw.usage);
+                        const outer = new AssistantMessageEventStream();
+                        void (async () => {
+                            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                                rawUsage = undefined;
+                                transportState.lastHttpStatus = undefined;
+                                transportState.transientNetworkError = false;
+                                transportState.timedOut = false;
+                                let pendingStart = null;
+                                let attemptStreamed = false;
+                                try {
+                                    const inner = await stream(activeModel, context, {
+                                        ...options,
+                                        maxTokens: outputLimit,
+                                        maxRetries: 0,
+                                        timeoutMs: bounds.turnTimeoutMs,
+                                        transport: 'sse',
+                                        samplingParams: parameters,
+                                        fetch: capturedFetch,
+                                        async onPayload(payload) {
+                                            check();
+                                            try { checkTextContext(payload.negative_prompt); if (c.type === 'text') checkTextContext(payload.prompt ?? payload.input); } catch (error) { stop(error); throw fatal; }
+                                            checkWireSize(Buffer.byteLength(JSON.stringify(payload), 'utf8'));
+                                        },
+                                        async onProviderStreamEvent(raw) {
+                                            check();
+                                            if (raw?.usage) {
+                                                rawUsage = structuredClone(raw.usage);
+                                            }
+                                        },
+                                    });
+                                    let retryAttempt = false;
+                                    let finished = false;
+                                    for await (const event of inner) {
+                                        if (event.type === 'start') {
+                                            pendingStart = event;
+                                            continue;
+                                        }
+                                        if (STREAM_OUTPUT_EVENTS.has(event.type)) {
+                                            attemptStreamed = true;
+                                            if (['text_delta', 'thinking_delta', 'toolcall_start', 'toolcall_delta', 'toolcall_end'].includes(event.type)) hasEmittedOutput = true;
+                                            if (pendingStart) { outer.push(pendingStart); pendingStart = null; }
+                                            outer.push(event);
+                                            continue;
+                                        }
+                                        if (event.type === 'error') {
+                                            const canRetry = !hasEmittedOutput && !attemptStreamed && !fatal && !effectiveSignal.aborted
+                                                && attempt < maxRetries && isRetryableFailure(event.error, transportState);
+                                            if (canRetry) {
+                                                retryAttempt = true;
+                                                break;
+                                            }
+                                            if (pendingStart) { outer.push(pendingStart); pendingStart = null; }
+                                            outer.push(event);
+                                            outer.end();
+                                            finished = true;
+                                            break;
+                                        }
+                                        if (pendingStart) { outer.push(pendingStart); pendingStart = null; }
+                                        outer.push(event);
+                                        if (event.type === 'done') {
+                                            outer.end();
+                                            finished = true;
+                                            break;
+                                        }
+                                    }
+                                    if (finished) return;
+                                    if (retryAttempt) {
+                                        await sleepAbortable(resolveRetryDelay(retryDelayMs, attempt), effectiveSignal);
+                                        if (fatal || effectiveSignal.aborted) {
+                                            const aborted = { role: 'assistant', api: activeModel.api, provider: activeModel.provider, model: activeModel.id, content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'aborted', timestamp: Date.now() };
+                                            outer.push({ type: 'error', reason: 'aborted', error: aborted });
+                                            outer.end();
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    // Stream terminated without done/error.
+                                    outer.end();
+                                    return;
+                                } catch (error) {
+                                    const errorMsg = {
+                                        role: 'assistant', api: activeModel.api, provider: activeModel.provider, model: activeModel.id, content: [],
+                                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                                        stopReason: effectiveSignal.aborted ? 'aborted' : 'error',
+                                        errorMessage: typeof error?.message === 'string' ? error.message : 'Model request failed',
+                                        ...(typeof error?.code === 'string' ? { errorCode: error.code } : {}),
+                                        ...(Number.isSafeInteger(error?.status) ? { status: error.status } : {}),
+                                        timestamp: Date.now(),
+                                    };
+                                    const canRetry = !hasEmittedOutput && !attemptStreamed && !fatal && !effectiveSignal.aborted
+                                        && error?.name !== 'ProtocolError' && attempt < maxRetries && isRetryableFailure(errorMsg, transportState);
+                                    if (canRetry) {
+                                        await sleepAbortable(resolveRetryDelay(retryDelayMs, attempt), effectiveSignal);
+                                        if (!fatal && !effectiveSignal.aborted) continue;
+                                        errorMsg.stopReason = 'aborted';
+                                    }
+                                    if (pendingStart) { outer.push(pendingStart); pendingStart = null; }
+                                    outer.push({ type: 'error', reason: errorMsg.stopReason, error: errorMsg });
+                                    outer.end();
+                                    return;
                                 }
-                            },
-                        });
+                            }
+                        })();
+                        return outer;
                     },
                     async beforeToolCall({ assistantMessage }) {
                         check();
@@ -169,7 +369,6 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                     },
                     finishTurn() { if (fatal || effectiveSignal.aborted) return { action: 'end' }; },
                 });
-                let rawUsage;
                 agent.subscribe(async event => {
                     if (fatal || effectiveSignal.aborted) return;
                     if (event.type === 'turn_start') rawUsage = undefined;
@@ -184,7 +383,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                     } else if (event.type === 'message_end' && event.message.role === 'assistant' && requests > 0) {
                         const message = event.message;
                         finishReason = message.stopReason;
-                        if (finishReason === 'error') stop(providerFailure(message));
+                        if (finishReason === 'error') stop(providerFailure(message, transportState));
                         else if (finishReason === 'aborted') stop(fail('aborted', 'Model request aborted'));
                         else if (!['stop', 'length', 'toolUse'].includes(finishReason)) stop(fail('unsupported-finish', 'Unsupported provider completion state'));
                         if (fatal) return;
@@ -209,7 +408,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 if (fatal) throw fatal;
                 if (effectiveSignal.aborted) throw fail('aborted', 'Turn aborted');
                 // Preserve local validation codes, never provider exceptions or connection secrets.
-                if (error?.name === 'ProtocolError') throw fail(error.code, redact(error.message));
+                if (error?.name === 'ProtocolError') throw new ProtocolError(error.code, redact(error.message), error.status, redact(error.details ?? {}));
                 throw fail('executor-error', 'PI execution failed');
             } finally {
                 clearTimeout(timer);

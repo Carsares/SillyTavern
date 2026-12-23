@@ -289,3 +289,46 @@ test('wire-request estimates already include tool declarations and are not charg
         await runtime.close();
     }
 });
+
+test('runtime enforces connection.timeoutMs, preserves finishReason and sanitized error details', async () => {
+    let seenLimits;
+    const executor = {
+        async runTurn(options) {
+            seenLimits = options.limits;
+            return { content: 'cut off', finishReason: 'length' };
+        },
+    };
+    const { runtime, store } = setup(executor);
+    store.getConnection = () => ({ id: 'connection', revision: 1, data: { model: 'test', contextWindow: 8192, maxOutputTokens: 512, workingBudget: 4096, timeoutMs: 300000 } });
+    runtime.start('c', request);
+    const turn = await runtime.wait('turn');
+    assert.equal(turn.status, 'completed');
+    assert.equal(turn.finishReason, 'length');
+    assert.equal(seenLimits.turnTimeoutMs, 300000);
+    await runtime.close();
+
+    const slow = setup({
+        async runTurn({ signal }) {
+            await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new ProtocolError('aborted', 'Turn aborted')), { once: true }));
+        },
+    });
+    slow.store.getConnection = () => ({ id: 'connection', revision: 1, data: { model: 'test', contextWindow: 8192, maxOutputTokens: 512, workingBudget: 4096, timeoutMs: 30 } });
+    slow.runtime.start('c', request);
+    const timedOut = await slow.runtime.wait('turn');
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(timedOut.finishReason, 'error');
+    assert.equal(timedOut.error.code, 'provider-timeout');
+    assert.deepEqual(timedOut.error.details, { retryable: true, category: 'timeout' });
+    await slow.runtime.close();
+
+    const rateLimited = setup(fakeExecutor({
+        failure: new ProtocolError('provider-rate-limited', '上游模型服务限流（HTTP 429），请稍后重试', 502, { status: 429, retryable: true, category: 'rate-limit', secret: 'must-not-persist' }),
+    }));
+    rateLimited.runtime.start('c', request);
+    const failed = await rateLimited.runtime.wait('turn');
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.finishReason, 'error');
+    assert.equal(failed.error.code, 'provider-rate-limited');
+    assert.deepEqual(failed.error.details, { status: 429, retryable: true, category: 'rate-limit' });
+    await rateLimited.runtime.close();
+});

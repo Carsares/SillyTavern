@@ -7,6 +7,17 @@ export const WRITING_TASK_KINDS = Object.freeze(['direct', 'compose', 'review', 
 export const TERMINAL_STATES = Object.freeze(['completed', 'stopped', 'failed', 'interrupted']);
 export const RESOURCE_KINDS = Object.freeze(['character', 'persona', 'preset', 'worldbook', 'group', 'connection']);
 export const TOOL_LIMITS = Object.freeze({ rounds: 5, callsPerRound: 8, resultBytes: 32768, timeoutMs: 30000, turnTimeoutMs: 180000 });
+export const MAX_TOKENS_FIELDS = Object.freeze(['max_tokens', 'max_completion_tokens']);
+export const PRIMARY_COMPAT_BOOLEAN_KEYS = Object.freeze([
+    'supportsFinishReason',
+    'supportsUsageInStreaming',
+    'supportsStore',
+    'supportsDeveloperRole',
+    'supportsReasoningEffort',
+]);
+export const PRIMARY_COMPAT_KEYS = Object.freeze(['maxTokensField', ...PRIMARY_COMPAT_BOOLEAN_KEYS]);
+export const CONNECTION_TIMEOUT_MS_MAX = 600000;
+export const CONNECTION_MAX_RETRIES_MAX = 2;
 
 export class ProtocolError extends Error {
     constructor(code, message, status = 400, details = {}) {
@@ -89,6 +100,34 @@ export function validateSourceRef(ref) {
 
 export function sourceRef(message) {
     return { messageId: message.id, revision: message.revision, candidateId: message.candidateId ?? null, candidateRevision: message.candidateRevision ?? null };
+}
+
+export function validateConnectionOptions(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+    if (data.maxTokensField !== undefined) {
+        invariant(MAX_TOKENS_FIELDS.includes(data.maxTokensField), 'invalid-connection', 'maxTokensField must be max_tokens or max_completion_tokens');
+    }
+    if (data.compat !== undefined) {
+        invariant(data.compat && typeof data.compat === 'object' && !Array.isArray(data.compat), 'invalid-connection', 'compat must be an object');
+        for (const [key, value] of Object.entries(data.compat)) {
+            invariant(PRIMARY_COMPAT_KEYS.includes(key), 'invalid-connection', `Unsupported compat field: ${key}`);
+            if (value === undefined) continue;
+            if (key === 'maxTokensField') {
+                invariant(MAX_TOKENS_FIELDS.includes(value), 'invalid-connection', 'compat.maxTokensField must be max_tokens or max_completion_tokens');
+            } else {
+                invariant(typeof value === 'boolean', 'invalid-connection', `compat.${key} must be a boolean`);
+            }
+        }
+    }
+    if (data.maxRetries !== undefined) {
+        invariant(Number.isSafeInteger(data.maxRetries) && data.maxRetries >= 0 && data.maxRetries <= CONNECTION_MAX_RETRIES_MAX,
+            'invalid-connection', `maxRetries must be an integer 0..${CONNECTION_MAX_RETRIES_MAX}`);
+    }
+    if (data.timeoutMs !== undefined) {
+        invariant(Number.isSafeInteger(data.timeoutMs) && data.timeoutMs >= 1 && data.timeoutMs <= CONNECTION_TIMEOUT_MS_MAX,
+            'invalid-connection', `timeoutMs must be 1..${CONNECTION_TIMEOUT_MS_MAX}`);
+    }
+    return data;
 }
 
 export function serializeError(error) {

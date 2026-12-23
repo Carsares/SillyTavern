@@ -260,13 +260,21 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         if (success && t.type === 'auxiliary' && t.request.writingTask && result.writingContext) {
             t.writingContext = redact(result.writingContext);
         }
-        Object.assign(t, redact({ status: result.status, content, reasoning: result.reasoning ?? t.reasoning, usage: result.usage ?? t.usage, error: result.error, completedAt: now() }));
+        Object.assign(t, redact({
+            status: result.status,
+            content,
+            reasoning: result.reasoning ?? t.reasoning,
+            usage: result.usage ?? t.usage,
+            error: result.error,
+            completedAt: now(),
+            ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
+        }));
         c.activeTurnId = null;
         const memoryBeforeRelease = c.memoryRevision;
         invalidate(s, c.id);
         if (c.memoryRevision !== memoryBeforeRelease) event(s, c.id, 'memory.updated', { reason: 'turn-resource-scope-ended' }, tid);
         for (const tool of Object.values(s.tools)) if (tool.turnId === tid && ['intent', 'running'].includes(tool.status)) tool.status = 'unknown';
-        event(s, c.id, `turn.${t.status}`, { turnId: tid, status: t.status, recovery }, tid); return t;
+        event(s, c.id, `turn.${t.status}`, { turnId: tid, status: t.status, recovery, ...(t.finishReason !== undefined ? { finishReason: t.finishReason } : {}) }, tid); return t;
     };
     const attachmentReferenced = (s, aid) => {
         const references = value => Array.isArray(value) ? value.some(references) : value && typeof value === 'object' ? value.attachmentId === aid || value.id === aid || Object.values(value).some(references) : false;

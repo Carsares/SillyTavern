@@ -44,17 +44,26 @@ function castText(characters, actor, research) {
 function researchText({ research, scenes, activeSceneId }, characters, actor, kind) {
     const order = new Map(scenes.map((scene, index) => [scene.id, index]));
     const current = order.get(activeSceneId);
+    const publicOnly = !actor && Boolean(research?.strict) && kind === 'rewrite';
     // Filter before resolving overrides. A later or private adaptation cannot
     // even suppress the original for a character who has not learned it.
     const facts = research.facts.filter(fact =>
         (!fact.fromSceneId || order.get(fact.fromSceneId) <= current)
         && (fact.kind !== 'pending' || !actor && kind === 'review')
-        && (!actor || fact.visibleTo === null || fact.visibleTo.includes(actor.id)));
+        && (actor ? fact.visibleTo === null || fact.visibleTo.includes(actor.id)
+            : !publicOnly || fact.visibleTo == null));
     const overridden = new Set(facts.map(fact => fact.overrides).filter(Boolean));
     if (actor) {
         // Titles, citations and internal IDs can themselves reveal an identity.
         return ['只按当前视点已知的事实行动，未经告知不得推断其他人物的真实身份。',
             ...facts.filter(fact => !overridden.has(fact.id)).map(fact => `【${FACT_LABELS[fact.kind]}】${fact.text}`)].join('\n');
+    }
+    if (publicOnly) {
+        const visible = facts.filter(fact => !overridden.has(fact.id));
+        return visible.length
+            ? ['仅参考以下公开事实，不要推断或泄露未公开的幕后秘密。',
+                ...visible.map(fact => `【${FACT_LABELS[fact.kind]}】${fact.text}`)].join('\n')
+            : '';
     }
 
     const names = new Map(characters.map((card, index) => [card.id, `人物${index + 1}（${card.name}）`]));
@@ -74,7 +83,7 @@ function researchText({ research, scenes, activeSceneId }, characters, actor, ki
     return lines.join('\n');
 }
 
-function memoryBlocks(scenes, current, characters, actor, block) {
+function memoryBlocks(scenes, current, characters, actor, block, { publicOnly = false } = {}) {
     const names = new Map(characters.map(card => [card.id, card.name]));
     const blocks = [];
     let remaining = 6000;
@@ -82,7 +91,7 @@ function memoryBlocks(scenes, current, characters, actor, block) {
         const { memory, progress, text } = scenes[index];
         const lines = [];
         let clipped = false;
-        if (!actor && index === current - 1 && progress) {
+        if (!actor && !publicOnly && index === current - 1 && progress) {
             const { location, relationships, notes } = progress;
             clipped = [location, relationships, notes].some(value => value.length > 300);
             if (location) lines.push('地点与时间：' + location.slice(0, 300));
@@ -90,8 +99,10 @@ function memoryBlocks(scenes, current, characters, actor, block) {
             if (notes) lines.push('物件与备注：' + notes.slice(0, 300));
             if (lines.length) lines.unshift('作者状态（仅供叙述和审修）');
         }
-        if (memory && memory.sourceText === text && (!actor || memory.visibleTo === null || memory.visibleTo.includes(actor.id))) {
-            if (!actor) {
+        if (memory && memory.sourceText === text && (actor
+            ? memory.visibleTo === null || memory.visibleTo.includes(actor.id)
+            : !publicOnly || memory.visibleTo == null)) {
+            if (!actor && !publicOnly) {
                 const scope = memory.visibleTo === null ? '公开' : memory.visibleTo.map(id => names.get(id)).join('、') || '仅作者和叙述者';
                 lines.push('记忆知情范围：' + scope);
             }
@@ -176,12 +187,16 @@ export function prepareWritingTask(store, snapshot, request) {
     invariant(connection.kind === 'connection' && ['chat', 'text'].includes(mode), 'unsupported-connection', '请选择聊天或文本连接', 422);
 
     const extract = task.kind === 'extract';
+    const publicOnlyRewrite = !actor && Boolean(writing.research?.strict) && task.kind === 'rewrite';
     const cast = extract ? '' : castText(characters, actor, writing.research);
     const block = { layer: 'L1', placement: { type: 'prefix' }, priority: 1, template: false };
     const blocks = cast ? [{ ...block, id: 'writing:cast', content: cast }] : [];
-    if (!extract && writing.research) blocks.push({ ...block, id: 'writing:research', content: researchText(writing, characters, actor, task.kind) });
+    if (!extract && writing.research) {
+        const researchContent = researchText(writing, characters, actor, task.kind);
+        if (researchContent) blocks.push({ ...block, id: 'writing:research', content: researchContent });
+    }
     const current = writing.scenes.findIndex(scene => scene.id === task.sceneId);
-    if (!extract && task.kind !== 'summarize') blocks.push(...memoryBlocks(writing.scenes, current, characters, actor, block));
+    if (!extract && task.kind !== 'summarize') blocks.push(...memoryBlocks(writing.scenes, current, characters, actor, block, { publicOnly: publicOnlyRewrite }));
     const preset = { id: 'writing-task', kind: 'preset', data: { mode, blocks } };
     if (INSTRUCTIONS[task.kind]) preset.data.generationInstructions = { auxiliary: INSTRUCTIONS[task.kind] };
     const strict = extract || actor && writing.research?.strict;

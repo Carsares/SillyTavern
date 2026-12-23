@@ -1,7 +1,28 @@
 import { createModels, createProvider } from '@earendil-works/pi-ai';
 import * as completions from '@earendil-works/pi-ai/api/openai-completions';
+import { MAX_TOKENS_FIELDS, PRIMARY_COMPAT_BOOLEAN_KEYS, validateConnectionOptions } from '../../../../public/shared/conversation/schemas/index.js';
 import { fail } from '../core/index.js';
 import { CHAT_PROVIDERS } from '../../capabilities/chat/index.js';
+
+function resolvePrimaryCompat(connection) {
+    validateConnectionOptions(connection);
+    // Preserve system messages, including those interleaved with user/assistant history.
+    const compat = {
+        supportsDeveloperRole: false,
+        supportsMidConvoSystemMessages: true,
+        supportsMidConvoToolAdditions: true,
+        supportsUsageInStreaming: true,
+        supportsStore: false,
+    };
+    const maxTokensField = connection?.compat?.maxTokensField ?? connection?.maxTokensField;
+    if (MAX_TOKENS_FIELDS.includes(maxTokensField)) compat.maxTokensField = maxTokensField;
+    if (connection?.compat && typeof connection.compat === 'object' && !Array.isArray(connection.compat)) {
+        for (const key of PRIMARY_COMPAT_BOOLEAN_KEYS) {
+            if (typeof connection.compat[key] === 'boolean') compat[key] = connection.compat[key];
+        }
+    }
+    return compat;
+}
 
 export function createPrimaryModel(connection, capabilities = {}) {
     return {
@@ -10,8 +31,7 @@ export function createPrimaryModel(connection, capabilities = {}) {
         thinkingLevelMap: capabilities.reasoningEnabled ? Object.fromEntries(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(level => [level, capabilities.reasoningEfforts.includes(level) ? level : null])) : undefined,
         contextWindow: connection.contextWindow, maxTokens: connection.maxOutputTokens,
         cost: { input: NaN, output: NaN, cacheRead: NaN, cacheWrite: NaN },
-        // Preserve system messages, including those interleaved with user/assistant history.
-        compat: { supportsDeveloperRole: false, supportsMidConvoSystemMessages: true, supportsMidConvoToolAdditions: true, supportsUsageInStreaming: true, supportsStore: false },
+        compat: resolvePrimaryCompat(connection),
     };
 }
 

@@ -109,6 +109,11 @@ function remap(writing, worldInfo, actors, reset, notices) {
         for (const scene of line.scenes) {
             clean(scene.worldInfo);
             visibility(scene.memory);
+            if (Array.isArray(scene.publicProjections)) {
+                scene.publicProjections = scene.publicProjections
+                    .filter(item => actors.has(item.actorId))
+                    .map(item => ({ ...item, actorId: actors.get(item.actorId) }));
+            }
         }
         if (!line.research) continue;
         const research = line.research;

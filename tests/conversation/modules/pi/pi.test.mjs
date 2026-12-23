@@ -146,7 +146,12 @@ test('malformed tool arguments never execute, provider errors are sanitized, ret
         if (network === 1) return response({ tool_calls: [{ index: 0, id: 'bad', type: 'function', function: { name: 'lookup', arguments: '{"unexpected":123}' } }] }, 'tool_calls');
         return new Response(JSON.stringify({ error: { message: connection.apiKey } }), { status: 500, headers: { 'content-type': 'application/json' } });
     } });
-    await assert.rejects(run(executor, { tools: [{ ...tool, execute: async () => { executions++; } }] }), error => error.code === 'provider-error' && !error.message.includes(connection.apiKey));
+    await assert.rejects(run(executor, { tools: [{ ...tool, execute: async () => { executions++; } }] }), error => {
+        assert.equal(error.code, 'provider-http-error');
+        assert.deepEqual(error.details, { status: 500, retryable: false, category: 'http' });
+        assert.ok(!error.message.includes(connection.apiKey));
+        return true;
+    });
     assert.equal(executions, 0); assert.equal(network, 2);
 });
 
@@ -493,15 +498,180 @@ test('native adapter failures keep local codes and numeric upstream HTTP status 
     const native = (c, fetch) => createPiExecutor({ capabilityResolver: getChatCapabilities, model: createProviderModel(c), streamFn: createProviderStream(c), fetch });
     const anthropic = { ...connection, executor: 'native', provider: 'anthropic', stream: false };
     await assert.rejects(run(native(anthropic, async () => new Response(JSON.stringify({ error: { message: `invalid key ${connection.apiKey}` } }), { status: 401, headers: { 'content-type': 'application/json' } })), { connection: anthropic, requestPlan: { messages: [{ role: 'user', content: 'hello' }] } }), error => {
-        assert.equal(error.code, 'provider-http-error'); assert.equal(error.status, 502);
-        assert.deepEqual(error.details, { upstreamStatus: 401 });
+        assert.equal(error.code, 'provider-auth-error'); assert.equal(error.status, 502);
+        assert.equal(error.message, '上游模型服务鉴权失败（HTTP 401），请检查 API 密钥');
+        assert.deepEqual(error.details, { status: 401, retryable: false, category: 'auth' });
         assert.ok(!JSON.stringify([error.message, error.details]).includes(connection.apiKey));
         return true;
     });
     let sent = 0;
     const deepseek = { ...connection, executor: 'native', provider: 'deepseek', stream: false, parameters: { top_p: 0.9 } };
-    await assert.rejects(run(native(deepseek, async () => { sent++; return Response.json({}); }), { connection: deepseek }), error => error.code === 'unsupported-parameters' && error.details?.upstreamStatus === undefined);
+    await assert.rejects(run(native(deepseek, async () => { sent++; return Response.json({}); }), { connection: deepseek }), error => error.code === 'unsupported-parameters' && error.details?.status === undefined);
     // The shared plan has a mid-history system message, which the native Anthropic codec rejects locally.
     await assert.rejects(run(native(anthropic, async () => { sent++; return Response.json({}); }), { connection: anthropic }), { code: 'unsupported-system-placement' });
     assert.equal(sent, 0);
+});
+
+test('primary model forwards maxTokensField and whitelisted compat options to pi-ai wire payload', async () => {
+    const model = createPrimaryModel({
+        ...connection,
+        maxTokensField: 'max_tokens',
+        compat: {
+            supportsFinishReason: false,
+            supportsUsageInStreaming: false,
+            supportsStore: true,
+            supportsDeveloperRole: true,
+            supportsReasoningEffort: false,
+        },
+    });
+    assert.equal(model.compat.maxTokensField, 'max_tokens');
+    assert.equal(model.compat.supportsFinishReason, false);
+    assert.equal(model.compat.supportsUsageInStreaming, false);
+    assert.equal(model.compat.supportsStore, true);
+    assert.equal(model.compat.supportsDeveloperRole, true);
+    assert.equal(model.compat.supportsReasoningEffort, false);
+    assert.equal(model.compat.supportsMidConvoSystemMessages, true);
+    assert.equal(model.compat.supportsMidConvoToolAdditions, true);
+
+    let wireBody;
+    const executor = createPiExecutor({
+        fetch: async request => {
+            wireBody = await request.json();
+            return response({ content: 'Compat ok' });
+        },
+    });
+    const result = await run(executor, {
+        connection: {
+            ...connection,
+            maxTokensField: 'max_tokens',
+            compat: { supportsUsageInStreaming: false, supportsStore: true },
+        },
+    });
+    assert.equal(result.content, 'Compat ok');
+    assert.equal(wireBody.max_tokens, 1000);
+    assert.equal(wireBody.max_completion_tokens, undefined);
+    assert.equal(wireBody.stream_options, undefined);
+    assert.equal(wireBody.store, false);
+
+    assert.throws(() => createPrimaryModel({ ...connection, maxTokensField: 'bad_field' }), { code: 'invalid-connection' });
+    assert.throws(() => createPrimaryModel({ ...connection, compat: { unknownFlag: true } }), { code: 'invalid-connection' });
+});
+
+test('bounded pre-first-byte retries recover from 429, 502 and transient network failures', async () => {
+    for (const scenario of ['429', '502', 'network']) {
+        let attempts = 0;
+        const executor = createPiExecutor({
+            retryDelayMs: 0,
+            fetch: async () => {
+                attempts++;
+                if (attempts === 1) {
+                    if (scenario === 'network') throw new TypeError('fetch failed');
+                    return new Response(JSON.stringify({ error: { message: `secret ${connection.apiKey}` } }), { status: Number(scenario), headers: { 'content-type': 'application/json' } });
+                }
+                return response({ content: `Recovered ${scenario}` });
+            },
+        });
+        const result = await run(executor);
+        assert.equal(attempts, 2);
+        assert.equal(result.content, `Recovered ${scenario}`);
+        assert.equal(result.finishReason, 'stop');
+    }
+});
+
+test('exhausted retries classify 429, 502/503/504, 401/403 and other HTTP errors without leaking credentials', async () => {
+    const cases = [
+        { status: 429, maxRetries: 2, expectedAttempts: 3, code: 'provider-rate-limited', category: 'rate-limit', retryable: true, message: '上游模型服务限流（HTTP 429），请稍后重试' },
+        { status: 502, maxRetries: 2, expectedAttempts: 3, code: 'provider-gateway-error', category: 'gateway', retryable: true, message: '上游模型网关异常（HTTP 502），请检查本地代理或稍后重试' },
+        { status: 503, maxRetries: 1, expectedAttempts: 2, code: 'provider-gateway-error', category: 'gateway', retryable: true, message: '上游模型网关异常（HTTP 503），请检查本地代理或稍后重试' },
+        { status: 504, maxRetries: 0, expectedAttempts: 1, code: 'provider-gateway-error', category: 'gateway', retryable: true, message: '上游模型网关异常（HTTP 504），请检查本地代理或稍后重试' },
+        { status: 401, maxRetries: 2, expectedAttempts: 1, code: 'provider-auth-error', category: 'auth', retryable: false, message: '上游模型服务鉴权失败（HTTP 401），请检查 API 密钥' },
+        { status: 403, maxRetries: 2, expectedAttempts: 1, code: 'provider-auth-error', category: 'auth', retryable: false, message: '上游模型服务鉴权失败（HTTP 403），请检查 API 密钥' },
+        { status: 400, maxRetries: 2, expectedAttempts: 1, code: 'provider-http-error', category: 'http', retryable: false, message: '上游模型服务返回错误（HTTP 400）' },
+    ];
+    for (const item of cases) {
+        let attempts = 0;
+        const executor = createPiExecutor({
+            retryDelayMs: 0,
+            fetch: async () => {
+                attempts++;
+                return new Response(JSON.stringify({ error: { message: `leaked ${connection.apiKey}` } }), { status: item.status, headers: { 'content-type': 'application/json' } });
+            },
+        });
+        await assert.rejects(run(executor, { connection: { ...connection, maxRetries: item.maxRetries } }), error => {
+            assert.equal(error.code, item.code);
+            assert.equal(error.message, item.message);
+            assert.deepEqual(error.details, { status: item.status, retryable: item.retryable, category: item.category });
+            assert.ok(!JSON.stringify([error.message, error.details]).includes(connection.apiKey));
+            return true;
+        });
+        assert.equal(attempts, item.expectedAttempts);
+    }
+});
+
+test('retries never run after text delta emission or abort', async () => {
+    let attempts = 0;
+    const events = [];
+    const model = createPrimaryModel(connection);
+    const executor = createPiExecutor({
+        model,
+        retryDelayMs: 0,
+        streamFn: () => {
+            attempts++;
+            const stream = new AssistantMessageEventStream();
+            const partial = { role: 'assistant', api: model.api, provider: model.provider, model: model.id, content: [{ type: 'text', text: 'Partial' }], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'pending', timestamp: 0 };
+            stream.push({ type: 'start', partial });
+            stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Partial', partial });
+            stream.push({ type: 'error', reason: 'error', error: { ...partial, stopReason: 'error', upstreamStatus: 502, errorMessage: '502 Bad Gateway' } });
+            stream.end();
+            return stream;
+        },
+    });
+    await assert.rejects(run(executor, { onEvent: event => events.push(event) }), error => {
+        assert.equal(error.code, 'provider-gateway-error');
+        assert.deepEqual(error.details, { status: 502, retryable: true, category: 'gateway' });
+        return true;
+    });
+    assert.equal(attempts, 1);
+    assert.deepEqual(events.map(event => event.type), ['text.delta']);
+
+    const controller = new AbortController();
+    let abortedAttempts = 0;
+    const abortExecutor = createPiExecutor({
+        retryDelayMs: () => {
+            controller.abort();
+            return 50;
+        },
+        fetch: async () => {
+            abortedAttempts++;
+            return new Response(JSON.stringify({ error: { message: 'rate limited' } }), { status: 429, headers: { 'content-type': 'application/json' } });
+        },
+    });
+    await assert.rejects(run(abortExecutor, { signal: controller.signal }), { code: 'aborted' });
+    assert.equal(abortedAttempts, 1);
+});
+
+test('connection.timeoutMs constrains model call timeout and maps to provider-timeout', async () => {
+    const executor = createPiExecutor({
+        retryDelayMs: 0,
+        fetch: (_request) => new Promise((_resolve, reject) => {
+            _request.signal.addEventListener('abort', () => reject(_request.signal.reason), { once: true });
+        }),
+    });
+    const started = Date.now();
+    await assert.rejects(run(executor, { connection: { ...connection, timeoutMs: 40, maxRetries: 0 } }), error => {
+        assert.equal(error.code, 'provider-timeout');
+        assert.equal(error.message, '模型请求超时，可调大连接超时或更换响应更快的模型');
+        assert.deepEqual(error.details, { retryable: true, category: 'timeout' });
+        return true;
+    });
+    assert.ok(Date.now() - started < 2000);
+});
+
+test('length finishReason is preserved on executor output', async () => {
+    const executor = createPiExecutor({
+        fetch: async () => response({ content: 'Truncated output' }, 'length'),
+    });
+    const result = await run(executor);
+    assert.equal(result.content, 'Truncated output');
+    assert.equal(result.finishReason, 'length');
 });

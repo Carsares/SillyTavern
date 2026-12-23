@@ -1,8 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
+import { CONNECTION_TIMEOUT_MS_MAX, ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
 import { prepareWritingTask, writingCandidate } from './writing.js';
 import { writingContext } from './writing-context.js';
+
+function validConnectionTimeout(connection) {
+    const value = connection?.timeoutMs;
+    return Number.isSafeInteger(value) && value >= 1 && value <= CONNECTION_TIMEOUT_MS_MAX ? value : undefined;
+}
+
+function sanitizeErrorDetails(details) {
+    if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined;
+    const safe = {};
+    if (Number.isSafeInteger(details.status) && details.status >= 100 && details.status <= 599) safe.status = details.status;
+    if (typeof details.retryable === 'boolean') safe.retryable = details.retryable;
+    if (typeof details.category === 'string' && /^[a-z0-9-]{1,32}$/.test(details.category)) safe.category = details.category;
+    return Object.keys(safe).length ? safe : undefined;
+}
 
 /** Owns business turns, not the SDK's model/tool loop. All dependencies are injected. */
 export function createRuntime({ store, executor, compile, memory, retrieval, tools, trace, groups, capabilities }) {
@@ -161,10 +175,15 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             traceId = trace?.begin?.({ conversationId: turn.conversationId, turnId: turn.id, memberRunId: member?.id, requestPlan, connection });
             callNumber = 0;
             let dispatched = false;
+            const connectionTimeoutMs = validConnectionTimeout(connection);
+            const effectiveTurnTimeoutMs = connectionTimeoutMs
+                ?? snapshot.settings.toolLimits?.turnTimeoutMs
+                ?? snapshot.settings.turnTimeoutMs
+                ?? TOOL_LIMITS.turnTimeoutMs;
             try {
                 result = await chosen.runTurn({
                     snapshot: preparedSnapshot, requestPlan, connection, tools: toolDefinitions, traceId,
-                    limits: { ...TOOL_LIMITS, ...snapshot.settings.toolLimits, maxOutputTokens: connection.maxOutputTokens }, signal,
+                    limits: { ...TOOL_LIMITS, ...snapshot.settings.toolLimits, turnTimeoutMs: effectiveTurnTimeoutMs, maxOutputTokens: connection.maxOutputTokens }, signal,
                     beforeRequest: async context => {
                         check();
                         const current = store.getTurn(turn.id);
@@ -212,7 +231,13 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
         trace?.finish?.(traceId, result);
         if (request.writingTask) {
-            const output = { content: result.content, reasoning: result.reasoning, usage: result.usage, writingContext: contextView };
+            const output = {
+                content: result.content,
+                reasoning: result.reasoning,
+                usage: result.usage,
+                writingContext: contextView,
+                ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
+            };
             if (['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
             return output;
         }
@@ -226,8 +251,16 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
     async function execute(turn, snapshot, request, controller) {
         let timer;
         try {
-            const timeout = Math.min(Math.max(snapshot.settings.turnTimeoutMs ?? TOOL_LIMITS.turnTimeoutMs, 1000), 3600000);
-            timer = setTimeout(() => controller.abort(new ProtocolError('turn-timeout', 'Turn deadline exceeded', 408)), timeout);
+            let connectionTimeout;
+            try { connectionTimeout = validConnectionTimeout(connectionFor(snapshot)); } catch { connectionTimeout = undefined; }
+            const memberCount = request.type === 'group' ? Math.max(1, turn.plannedMembers?.length ?? 1) : 1;
+            const timeout = connectionTimeout !== undefined
+                ? Math.min(connectionTimeout * memberCount, 3600000)
+                : Math.min(Math.max(snapshot.settings.turnTimeoutMs ?? TOOL_LIMITS.turnTimeoutMs, 1000), 3600000);
+            const timeoutError = connectionTimeout !== undefined
+                ? new ProtocolError('provider-timeout', '模型请求超时，可调大连接超时或更换响应更快的模型', 504, { retryable: true, category: 'timeout' })
+                : new ProtocolError('turn-timeout', 'Turn deadline exceeded', 408, { retryable: true, category: 'timeout' });
+            timer = setTimeout(() => controller.abort(timeoutError), timeout);
             timer.unref?.();
             phase(turn, 'preparing');
             let result;
@@ -237,6 +270,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 store.appendEvent(turn.conversationId, 'group.started', { members }, turn.id);
                 const usages = [];
                 const proposals = [];
+                let groupFinishReason = 'stop';
                 for (const member of members) {
                     controller.signal.throwIfAborted();
                     store.startMember?.(turn.id, { memberRunId: member.id, characterId: member.characterId }, turn.attemptEpoch);
@@ -246,8 +280,9 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                     store.commitMember(turn.id, { memberRunId: member.id, characterId: member.characterId, ...result }, turn.attemptEpoch);
                     usages.push(result.usage);
                     proposals.push(...result.memoryProposals);
+                    if (result.finishReason === 'length') groupFinishReason = 'length';
                 }
-                result = { content: '', reasoning: '', usage: { members: usages }, memoryProposals: proposals };
+                result = { content: '', reasoning: '', usage: { members: usages }, memoryProposals: proposals, finishReason: groupFinishReason };
             } else result = await runMember(turn, snapshot, request, controller.signal);
             if (!request.writingTask && tools?.memoryProposals) result.memoryProposals = tools.memoryProposals(turn.id);
             const toolFailure = tools?.fatalError?.(turn.id);
@@ -271,11 +306,23 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 automatic.delete(turn.conversationId);
                 store.appendEvent(turn.conversationId, 'automatic.changed', { enabled: false, reason: 'turn-failed-or-stopped' });
             }
-            const stopped = controller.signal.aborted && controller.signal.reason?.code !== 'turn-timeout';
+            const timedOut = controller.signal.aborted && ['turn-timeout', 'provider-timeout'].includes(controller.signal.reason?.code);
+            const stopped = controller.signal.aborted && !timedOut;
+            const finalError = timedOut && (!error || error.code === 'aborted') ? controller.signal.reason : error;
             const current = store.getTurn(turn.id);
             if (!TERMINAL_STATES.includes(current.status)) {
-                store.finishTurn(turn.id, { status: stopped ? 'stopped' : 'failed', content: current.content ?? '', reasoning: current.reasoning ?? '', usage: null,
-                    error: { code: error.code ?? (stopped ? 'stopped' : 'generation-failed'), message: error instanceof ProtocolError ? error.message : 'Generation failed; inspect the sanitized trace' },
+                const safeDetails = sanitizeErrorDetails(finalError instanceof ProtocolError ? finalError.details : undefined);
+                store.finishTurn(turn.id, {
+                    status: stopped ? 'stopped' : 'failed',
+                    content: current.content ?? '',
+                    reasoning: current.reasoning ?? '',
+                    usage: null,
+                    finishReason: stopped ? 'aborted' : 'error',
+                    error: {
+                        code: finalError?.code ?? (stopped ? 'stopped' : 'generation-failed'),
+                        message: finalError instanceof ProtocolError ? finalError.message : 'Generation failed; inspect the sanitized trace',
+                        ...(safeDetails ? { details: safeDetails } : {}),
+                    },
                 }, turn.attemptEpoch);
             }
         } finally {

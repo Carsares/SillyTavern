@@ -1,4 +1,4 @@
-import { invariant, requireObject, requireString, RESOURCE_KINDS } from '../../../public/shared/conversation/schemas/index.js';
+import { invariant, requireObject, requireString, RESOURCE_KINDS, validateConnectionOptions } from '../../../public/shared/conversation/schemas/index.js';
 import { validateConnectionProxy } from '../providers/core/proxy.js';
 
 const RESERVED_PARAMETERS = new Set(['messages', 'prompt', 'tools', 'tool_choice', 'model', 'stream', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'api_key', 'authorization']);
@@ -8,6 +8,7 @@ export function validateResource({ kind, name, data }) {
     requireObject(data, 'data');
     if (kind === 'connection') {
         validateConnectionProxy(data);
+        validateConnectionOptions(data);
         requireString(data.provider, 'provider', 80);
         invariant(['pi', 'native', 'claude', 'codex'].includes(data.executor ?? 'pi'), 'invalid-executor', 'Unknown executor');
         requireString(data.model, 'model', 256);

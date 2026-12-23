@@ -3,7 +3,30 @@ import { SCHEMA_VERSION, BACKUP_MAX_BYTES, RESOURCE_KINDS, requireObject, requir
 import { summarizeUsage } from '../traces/usage.js';
 
 const wrap = handler => (req, res, next) => Promise.resolve().then(() => handler(req, res)).catch(next);
-const publicTurn = turn => ({ ...turn, payloadHash: undefined, request: turn.request ? { ...turn.request, apiKey: undefined } : undefined });
+
+function sanitizePublicError(error) {
+    if (!error || typeof error !== 'object' || Array.isArray(error)) return error;
+    const rawDetails = error.details;
+    const details = {};
+    if (rawDetails && typeof rawDetails === 'object' && !Array.isArray(rawDetails)) {
+        if (Number.isSafeInteger(rawDetails.status) && rawDetails.status >= 100 && rawDetails.status <= 599) details.status = rawDetails.status;
+        if (typeof rawDetails.retryable === 'boolean') details.retryable = rawDetails.retryable;
+        if (typeof rawDetails.category === 'string' && /^[a-z0-9-]{1,32}$/.test(rawDetails.category)) details.category = rawDetails.category;
+    }
+    return {
+        code: typeof error.code === 'string' ? error.code : 'generation-failed',
+        message: typeof error.message === 'string' ? error.message : 'Generation failed',
+        ...(Object.keys(details).length ? { details } : {}),
+    };
+}
+
+const publicTurn = turn => ({
+    ...turn,
+    payloadHash: undefined,
+    request: turn.request ? { ...turn.request, apiKey: undefined } : undefined,
+    ...(turn.error !== undefined ? { error: sanitizePublicError(turn.error) } : {}),
+    ...(turn.finishReason !== undefined ? { finishReason: turn.finishReason } : {}),
+});
 
 function writingHistory(store, conversationId, query) {
     function positive(value, max) {

@@ -125,8 +125,9 @@ function checkPortable(writing, exporting, books) {
         }
         for (const scene of line.scenes) {
             checkDelay(scene.worldInfo);
-            fields(scene, ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions'], 'writing.scenes');
+            fields(scene, ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions', 'publicProjections'], 'writing.scenes');
             for (const version of scene.versions ?? []) fields(version, ['id', 'at', 'label', 'text'], 'writing.scenes.versions');
+            for (const projection of scene.publicProjections ?? []) fields(projection, ['actorId', 'text', 'publicText'], 'writing.scenes.publicProjections');
         }
     }
 }
@@ -153,6 +154,11 @@ function remap(writing, actors, books) {
         for (const scene of line.scenes) {
             clock(scene.worldInfo);
             if (scene.memory) visibility(scene.memory);
+            if (Array.isArray(scene.publicProjections)) {
+                scene.publicProjections = scene.publicProjections
+                    .filter(item => actors.has(item.actorId))
+                    .map(item => ({ ...item, actorId: actors.get(item.actorId) }));
+            }
         }
     }
 }

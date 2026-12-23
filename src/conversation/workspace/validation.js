@@ -116,6 +116,18 @@ function checkVersions(versions) {
     }
 }
 
+function checkPublicProjections(projections) {
+    const field = 'writing.scenes.publicProjections';
+    check(Array.isArray(projections) && projections.length <= 200, field);
+    for (const item of projections) {
+        check(only(item, ['actorId', 'text', 'publicText'])
+            && Object.hasOwn(item, 'actorId') && Object.hasOwn(item, 'text') && Object.hasOwn(item, 'publicText')
+            && identifier(item.actorId)
+            && text(item.text, 65536)
+            && text(item.publicText, 65536), field);
+    }
+}
+
 const only = (value, keys) => object(value) && Object.keys(value).every(key => keys.includes(key));
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -156,7 +168,7 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
         check(typeof scene.text === 'string', 'writing.scenes.text');
         ids.add(scene.id);
         checkClock(scene.worldInfo, entries);
-        const { progress, memory, versions } = scene;
+        const { progress, memory, versions, publicProjections } = scene;
         if (progress !== undefined) {
             check(only(progress, ['rotation', 'location', 'relationships', 'notes']) && count(progress.rotation)
                 && [progress.location, progress.relationships, progress.notes].every(value => text(value, 16000)), 'writing.scenes.progress');
@@ -166,6 +178,7 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
                 && text(memory.sourceText, 1000000), 'writing.scenes.memory');
             checkVisibility(memory.visibleTo, members, 'writing.scenes.memory.visibleTo');
         }
+        if (publicProjections !== undefined) checkPublicProjections(publicProjections);
         if ((lookup || portable) && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
     }
     check(ids.has(activeSceneId), 'writing.activeSceneId');
