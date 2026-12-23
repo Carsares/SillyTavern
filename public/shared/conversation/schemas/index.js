@@ -3,6 +3,7 @@ export const SCHEMA_VERSION = 1;
 export const BACKUP_MAX_BYTES = 256 * 1024 * 1024;
 export const API_BASE = '/api/conversation/v1';
 export const TURN_TYPES = Object.freeze(['send', 'regenerate', 'continue', 'impersonate', 'auxiliary', 'group']);
+export const WRITING_TASK_KINDS = Object.freeze(['direct', 'compose', 'review', 'revise', 'polish', 'summarize', 'extract', 'rewrite', 'plan', 'research']);
 export const TERMINAL_STATES = Object.freeze(['completed', 'stopped', 'failed', 'interrupted']);
 export const RESOURCE_KINDS = Object.freeze(['character', 'persona', 'preset', 'worldbook', 'group', 'connection']);
 export const TOOL_LIMITS = Object.freeze({ rounds: 5, callsPerRound: 8, resultBytes: 32768, timeoutMs: 30000, turnTimeoutMs: 180000 });
@@ -51,7 +52,28 @@ export function validateTurnRequest(body) {
     invariant(TURN_TYPES.includes(body.type), 'invalid-request', 'Unknown generation type');
     if (body.type === 'send' || body.type === 'group') requireString(body.content, 'content');
     if (body.type === 'regenerate' || body.type === 'continue') requireString(body.targetMessageId, 'targetMessageId', 128);
+    if (body.writingTask !== undefined) validateWritingTask(body);
     return body;
+}
+
+export function validateWritingTask(body) {
+    const task = requireObject(body.writingTask, 'writingTask');
+    invariant(body.type === 'auxiliary' && body.writingContext === undefined && WRITING_TASK_KINDS.includes(task.kind)
+        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'previousTurnId'].includes(key)), 'invalid-request', '无效的写作任务');
+    invariant(body.targetMessageId === undefined && (body.media === undefined || Array.isArray(body.media) && !body.media.length),
+        'invalid-request', '写作任务仅接受文本指令');
+    requireString(body.content, 'content');
+    requireString(task.sceneId, 'writingTask.sceneId', 256);
+    if (task.actorId !== undefined) {
+        invariant(!['extract', 'plan'].includes(task.kind), 'invalid-request', '提取与调度不能指定演员视角');
+        requireString(task.actorId, 'writingTask.actorId', 256);
+    }
+    if (task.connectionId !== undefined) requireString(task.connectionId, 'writingTask.connectionId', 256);
+    if (task.previousTurnId !== undefined) {
+        invariant(['direct', 'compose'].includes(task.kind), 'invalid-request', '仅连续创作可承接上一步计时');
+        requireString(task.previousTurnId, 'writingTask.previousTurnId', 256);
+    }
+    return task;
 }
 
 export function validateSourceRef(ref) {

@@ -1,0 +1,56 @@
+import { createRedactor } from '../providers/core/index.js';
+import { redact } from '../traces/index.js';
+
+const MAX_ITEMS = 256;
+const MAX_TEXT = 65536;
+
+// IDs can include private names or original entry keys. Only expose their category.
+function source(id) {
+    if (id === 'draft') return 'draft';
+    if (id === 'writing:cast') return 'cast';
+    if (id === 'writing:research') return 'research';
+    if (id.startsWith('writing:memory:')) return 'memory';
+    if (id.startsWith('character:')) return 'character';
+    if (id.startsWith('world:')) return 'world';
+    return 'instruction';
+}
+
+/** Freeze a display-only projection of the plan handed to the executor, never the snapshot or wire request. */
+export function writingContext(plan, kind, skills, connection) {
+    const scrub = createRedactor(connection);
+    const clean = value => redact(scrub(value))
+        .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
+        .replace(/\bsk-[\w-]{16,}/g, '[REDACTED]')
+        .replace(/\b(?:api[-_]?key|(?:(?:access|refresh)[-_]?)?token|password|secret|authorization|cookie)["']?\s*[:=]\s*[^\r\n]+/gi, '[REDACTED]');
+    let truncated = plan.omitted.length > MAX_ITEMS;
+    function clip(value, limit) {
+        const text = clean(value);
+        if (text.length <= limit) return text;
+        truncated = true;
+        return text.slice(0, limit).toWellFormed();
+    }
+    const messages = [];
+    let remaining = MAX_TEXT;
+    for (const [index, message] of plan.messages.entries()) {
+        const block = plan.blocks[index];
+        const category = source(block.id);
+        // Reserve space for the draft and generation instruction even with many world entries.
+        const reserved = block.id === 'draft' || block.id === 'runtime:generation-type';
+        if (!reserved && (messages.length >= MAX_ITEMS - 2 || !remaining)) {
+            truncated = true;
+            continue;
+        }
+        const content = clip(message.content, reserved ? MAX_TEXT : remaining);
+        if (!reserved) remaining -= content.length;
+        messages.push({ role: message.role, source: category, content, ...(block.clipped ? { clipped: true } : {}) });
+    }
+    const { workingBudget, hardInputBudget, safetyTokens } = plan.budget;
+    return {
+        version: 1, kind, mode: plan.mode, messages,
+        ...(plan.mode === 'text' ? { prompt: clip(plan.prompt, MAX_TEXT) } : {}),
+        skills: skills.map(name => clip(name, 128)), estimatedTokens: plan.estimatedTokens,
+        budget: { workingBudget, hardInputBudget, safetyTokens },
+        omitted: plan.omitted.slice(0, MAX_ITEMS).map(item => ({ source: source(item.id), reason: item.reason })),
+        truncated,
+    };
+}

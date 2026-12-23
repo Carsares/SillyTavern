@@ -5,6 +5,31 @@ import { summarizeUsage } from '../traces/usage.js';
 const wrap = handler => (req, res, next) => Promise.resolve().then(() => handler(req, res)).catch(next);
 const publicTurn = turn => ({ ...turn, payloadHash: undefined, request: turn.request ? { ...turn.request, apiKey: undefined } : undefined });
 
+function writingHistory(store, conversationId, query) {
+    function positive(value, max) {
+        invariant(typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value) && Number(value) <= max,
+            'invalid-request', '无效的上下文分页参数');
+        return Number(value);
+    }
+    const limit = positive(query.limit ?? '30', 100);
+    const before = query.before === undefined ? Infinity : positive(query.before, Number.MAX_SAFE_INTEGER);
+    const events = store.events(conversationId, 0);
+    const items = [];
+    let cursor;
+    for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index];
+        if (event.seq >= before || event.type !== 'turn.completed' || !event.turnId) continue;
+        const turn = store.getTurn(event.turnId);
+        if (turn.conversationId !== conversationId || turn.status !== 'completed' || turn.type !== 'auxiliary'
+            || !turn.request?.writingTask || turn.writingContext?.version !== 1) continue;
+        if (items.length === limit) return { items, nextBefore: cursor };
+        const { kind, sceneId } = turn.request.writingTask;
+        items.push({ turnId: turn.id, kind, sceneId, completedAt: turn.completedAt });
+        cursor = event.seq;
+    }
+    return { items, nextBefore: null };
+}
+
 export function createRouter({ store, runtime, capabilities, maintenance, resources, attachments, providerJobs }) {
     const router = express.Router();
     const normalBody = express.json({ limit: '20mb' });
@@ -39,6 +64,7 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
     router.get('/conversations/:id', wrap((req, res) => res.json(store.getConversation(req.params.id))));
     router.delete('/conversations/:id', wrap((req, res) => res.json(store.deleteConversation(req.params.id, requireRevision(req.body.expectedContentRevision)))));
     router.post('/conversations/:id/turns', wrap((req, res) => res.status(202).json(runtime.start(req.params.id, req.body))));
+    router.get('/conversations/:id/writing-contexts', wrap((req, res) => res.json(writingHistory(store, req.params.id, req.query))));
     router.get('/turns/:id', wrap((req, res) => res.json(publicTurn(store.getTurn(req.params.id)))));
     router.post('/turns/:id/stop', wrap((req, res) => res.json(publicTurn(runtime.stop(req.params.id)))));
     router.post('/conversations/:id/commands', wrap((req, res) => {

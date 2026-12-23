@@ -3,6 +3,7 @@ import { open, realpath } from 'node:fs/promises';
 import { resolve, dirname, relative, sep } from 'node:path';
 import { read as readCard } from '../../character-card-parser.js';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
+import { CARD_MATCH_FIELDS, selectWorldInfo } from '../../../public/shared/conversation/world-info/index.js';
 import { CHAT_PROVIDERS } from '../capabilities/chat/index.js';
 import { check, checkWriting, checkWritingTitle, object, unsupported } from './validation.js';
 
@@ -31,7 +32,7 @@ function rejectActive(source, fields, prefix) { for (const field of fields) if (
 function reader(directories) {
     let remaining = 64 * 1024 * 1024;
     let root;
-    return async (directoryKey, name, { optional = false, png = false, limit = MAX_FILE, field = 'resourceId' } = {}) => {
+    return async (directoryKey, name, { optional = false, png = false, limit = MAX_FILE, field = 'resourceId', fallback } = {}) => {
         check(typeof directories[directoryKey] === 'string', `directories.${directoryKey}`);
         identifier(name, field);
         let handle;
@@ -62,6 +63,7 @@ function reader(directories) {
             check(object(value), 'resource.format');
             return value;
         } catch (error) {
+            if (fallback && error.code === 'ENOENT') return fallback;
             if (optional && error.code === 'ENOENT') return {};
             if (error instanceof ProtocolError) throw error;
             throw new ProtocolError('workspace-resource-unavailable', 'Selected workspace resource is missing, unreadable or invalid', 422, { fields: [field] });
@@ -196,40 +198,93 @@ function preset(source, character, person, power) {
 
 // Tavern times sticky/cooldown against chat.length. Agent duration and cooldown
 // advance by committed turns, so there is no lossless conversion between them.
-const UNSUPPORTED_ENTRY_FIELDS = ['vectorized', 'group', 'delay', 'delayUntilRecursion', 'excludeRecursion',
-    'preventRecursion', 'useGroupScoring', 'matchPersonaDescription', 'matchCharacterDescription', 'matchCharacterPersonality',
-    'matchCharacterDepthPrompt', 'matchScenario', 'matchCreatorNotes', 'outletName', 'triggers', 'automationId', 'ignoreBudget'];
+const ADVANCED_FIELDS = ['group', 'delay', 'delayUntilRecursion', 'excludeRecursion', 'preventRecursion', 'useGroupScoring',
+    ...Object.keys(CARD_MATCH_FIELDS), 'triggers'];
+const UNSUPPORTED_ENTRY_FIELDS = ['vectorized', 'matchPersonaDescription', 'matchCharacterDepthPrompt', 'matchCreatorNotes',
+    'outletName', 'automationId', 'ignoreBudget'];
 
-function entryOptions(entry, useWritingTiming) {
+function characterFilter(source) {
+    const field = 'worldbook.characterFilter';
+    const filter = source.characterFilter ?? {};
+    check(object(filter) && Object.keys(filter).every(key => ['names', 'tags', 'isExclude', 'is_exclude'].includes(key)), field);
+    for (const tags of [filter.tags, source.characterFilterTags]) {
+        check(tags === undefined || Array.isArray(tags) && !tags.length, field + '.tags');
+    }
+    const modes = [filter.isExclude, filter.is_exclude, source.characterFilterExclude].filter(value => value !== undefined);
+    check(modes.every(value => typeof value === 'boolean' && value === modes[0]), field);
+    const lists = [filter.names, source.characterFilterNames].filter(value => value !== undefined);
+    check(lists.every(names => Array.isArray(names) && names.length <= 256 && names.length === lists[0].length
+        && names.every((name, i) => typeof name === 'string' && name === lists[0][i])), field);
+    if (lists[0]?.length) return { names: lists[0], isExclude: modes[0] ?? false };
+}
+
+function entryOptions(entry, useWritingTiming, tavern) {
     const extensions = entry.extensions ?? {};
     check(object(extensions), 'worldbook.entry');
     // Imported books can keep snake_case card extensions alongside native fields.
-    const options = Object.fromEntries(Object.entries(extensions).map(([key, value]) => [key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
+    const normalize = source => {
+        const result = Object.fromEntries(Object.entries(source).map(([key, value]) => [key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
+        check(Object.keys(source).length === Object.keys(result).length, 'worldbook.entry.extensions');
+        return result;
+    };
+    const options = normalize(extensions);
+    const native = normalize(entry);
     const timing = {};
-    for (const source of [entry, options]) {
-        for (const field of ['sticky', 'duration', 'cooldown']) {
+    let filter, triggers;
+    for (const source of [native, options]) {
+        for (const field of tavern ? ['sticky', 'duration', 'cooldown', 'delay'] : ['sticky', 'duration', 'cooldown']) {
             const value = source[field];
-            if (inactive(value)) continue;
+            if (tavern ? value == null || value === 0 : inactive(value)) continue;
             const key = field === 'sticky' ? 'duration' : field;
             check(useWritingTiming && Number.isSafeInteger(value) && value > 0
                 && (timing[key] === undefined || timing[key] === value), `worldbook.entry.${field}`);
             timing[key] = value;
         }
         rejectActive(source, UNSUPPORTED_ENTRY_FIELDS, 'worldbook.entry');
-        check(!source.characterFilter?.names?.length && !source.characterFilter?.tags?.length && !source.characterFilterNames?.length && !source.characterFilterTags?.length, 'worldbook.characterFilter');
-        check(inactive(source.use_regex) && inactive(source.useRegex), 'worldbook.entry.use_regex');
+        if (!tavern) rejectActive(source, ADVANCED_FIELDS, 'worldbook.entry');
+        // Never silently lose an access restriction to a second, stale copy.
+        const current = characterFilter(source);
+        if (current) {
+            check(tavern && (!filter || JSON.stringify(filter) === JSON.stringify(current)), 'worldbook.characterFilter');
+            filter = current;
+        }
+        if (tavern && source.triggers != null) {
+            check(Array.isArray(source.triggers) && source.triggers.length <= 6 && source.triggers.every(value => typeof value === 'string')
+                && (!triggers || JSON.stringify(triggers) === JSON.stringify(source.triggers)), 'worldbook.entry.triggers');
+            triggers = source.triggers;
+        }
+        check(tavern ? source.useRegex == null || typeof source.useRegex === 'boolean' : inactive(source.use_regex) && inactive(source.useRegex), 'worldbook.entry.use_regex');
     }
     check(Number.isSafeInteger((timing.duration ?? 1) + (timing.cooldown ?? 0)), 'worldbook.entry.cooldown');
-    return { ...entry, ...options, timing };
+    // Linked Tavern worlds may retain the original, now stale, card extensions.
+    if (!tavern) return { ...entry, ...options, timing };
+    const result = entry.key !== undefined ? { ...options, ...native } : { ...native, ...options };
+    return { ...result, timing, characterFilter: filter, triggers };
 }
 
-function worldbook(raw, settings, useWritingTiming) {
+function advancedOptions(x, global) {
+    const delay = x.delayUntilRecursion;
+    const group = x.group ?? '';
+    check(typeof group === 'string', 'worldbook.entry.group');
+    return {
+        ...Object.fromEntries(Object.keys(CARD_MATCH_FIELDS).filter(key => x[key] != null).map(key => [key, x[key]])),
+        ...(x.characterFilter ? { characterFilter: x.characterFilter } : {}),
+        ...(x.triggers?.length ? { triggers: x.triggers } : {}),
+        group: group.trim(), groupWeight: x.groupWeight ?? 100, groupOverride: x.groupOverride ?? false,
+        useGroupScoring: x.useGroupScoring ?? global.world_info_use_group_scoring ?? false,
+        excludeRecursion: x.excludeRecursion ?? false, preventRecursion: x.preventRecursion ?? false,
+        delayUntilRecursion: delay === true ? 1 : delay === false || delay == null ? 0 : delay,
+        ...(x.scanDepth != null ? { scanDepth: x.scanDepth } : {}),
+    };
+}
+
+function worldbook(raw, settings, { useWritingTiming, useWritingWorldInfo: tavern } = {}) {
     const global = settings.world_info_settings ?? {};
     check(object(global), 'world_info_settings');
-    rejectActive(global, ['world_info_min_activations', 'world_info_use_group_scoring'], 'world_info_settings');
-    const scanDepth = global.world_info_depth ?? 2;
+    rejectActive(global, tavern ? ['world_info_min_activations'] : ['world_info_min_activations', 'world_info_use_group_scoring'], 'world_info_settings');
+    const scanDepth = (tavern ? raw.scan_depth : undefined) ?? global.world_info_depth ?? 2;
     check(Number.isSafeInteger(scanDepth) && scanDepth >= 0, 'world_info_settings.world_info_depth');
-    const recursive = global.world_info_recursive ?? false;
+    const recursive = (tavern ? raw.recursive_scanning : undefined) ?? global.world_info_recursive ?? false;
     check(typeof recursive === 'boolean', 'world_info_settings.world_info_recursive');
     // Tavern counts the initial scan as step one. Agent numbers that scan zero.
     const steps = recursive ? global.world_info_max_recursion_steps ?? 0 : 0;
@@ -239,18 +294,37 @@ function worldbook(raw, settings, useWritingTiming) {
     check(Object.keys(entries).length <= 2000, 'worldbook.entries.limit');
     const converted = Object.entries(entries).map(([id, entry]) => {
         check(id && object(entry), 'worldbook.entry');
+        if (tavern) {
+            if (Array.isArray(entries) && entry.id !== undefined) {
+                check(typeof entry.id === 'string' || Number.isSafeInteger(entry.id) && entry.id >= 0, 'worldbook.entry.id');
+                id = String(entry.id);
+            }
+            check(id.trim() && id.length <= 256 && !['__proto__', 'prototype', 'constructor'].includes(id), 'worldbook.entry.id');
+        }
         check([entry.disable, entry.enabled].every(value => value == null || typeof value === 'boolean'), 'worldbook.entry.enabled');
-        if (entry.disable === true || entry.enabled === false) return { id, enabled: false, content: text(entry.content, 'worldbook.content') };
-        const x = entryOptions(entry, useWritingTiming);
+        let content = text(entry.content, 'worldbook.content');
+        if (entry.disable === true || entry.enabled === false) return { id, enabled: false, content };
+        let activate = false;
+        if (tavern && content.startsWith('@@')) {
+            const directive = /^@@(activate|dont_activate)\r?\n/.exec(content);
+            check(directive && !content.slice(directive[0].length).startsWith('@@'), 'worldbook.entry.decorators');
+            content = content.slice(directive[0].length);
+            if (directive[1] === 'dont_activate') return { id, enabled: false, content };
+            activate = true;
+        }
+        const x = entryOptions(entry, useWritingTiming, tavern);
         if (Object.keys(x.timing).length) check(!['__proto__', 'prototype', 'constructor'].includes(id), 'worldbook.entry.id');
         check([entry.constant, entry.selective, x.useProbability].every(value => value == null || typeof value === 'boolean'), 'worldbook.entry');
-        check(x.scanDepth == null || x.scanDepth === scanDepth, 'worldbook.entry.scanDepth');
-        const keys = entry.key ?? entry.keys ?? [], secondaryKeys = entry.keysecondary ?? entry.secondary_keys ?? [];
-        check(Array.isArray(keys) && Array.isArray(secondaryKeys) && [...keys, ...secondaryKeys].every(k => typeof k === 'string' && k && !/^\/.*\/[a-z]*$/i.test(k)), 'worldbook.keys');
+        check(tavern || x.scanDepth == null || x.scanDepth === scanDepth, 'worldbook.entry.scanDepth');
+        const keywords = values => {
+            check(Array.isArray(values) && values.every(k => typeof k === 'string' && (tavern ? k.trim() : k && !/^\/.*\/[a-z]*$/i.test(k))), 'worldbook.keys');
+            return tavern ? values.map(k => k.trim()) : values;
+        };
+        const keys = keywords(entry.key ?? entry.keys ?? []), secondaryKeys = keywords(entry.keysecondary ?? entry.secondary_keys ?? []);
         const position = x.position ?? 0;
         check([0, 1, 4, 'before_char', 'after_char'].includes(position), 'worldbook.position');
         const logic = x.selectiveLogic ?? 0;
-        check([0, 2, 3].includes(logic), 'worldbook.secondaryLogic');
+        check([0, 2, 3].includes(logic) || tavern && logic === 1, 'worldbook.secondaryLogic');
         const role = x.role ?? 0, depth = x.depth ?? 4;
         check([0, 1, 2].includes(role), 'worldbook.entry.role');
         check(position !== 4 || Number.isSafeInteger(depth) && depth >= 0, 'worldbook.entry.depth');
@@ -261,12 +335,13 @@ function worldbook(raw, settings, useWritingTiming) {
         check(Number.isFinite(probability) && probability >= 0 && probability <= 100, 'worldbook.entry.probability');
         check(Number.isFinite(priority), 'worldbook.entry.order');
         check(typeof matchWholeWords === 'boolean' && typeof caseSensitive === 'boolean', 'worldbook.entry.match');
-        return { id, enabled: true, content: text(entry.content, 'worldbook.content'), keys, secondaryKeys: entry.selective === false ? [] : secondaryKeys,
-            secondaryMode: { 0: 'any', 2: 'none', 3: 'all' }[logic], constant: entry.constant === true,
+        return { id, enabled: true, content, keys, secondaryKeys: entry.selective === false ? [] : secondaryKeys,
+            secondaryMode: { 0: 'any', 1: 'notAll', 2: 'none', 3: 'all' }[logic], constant: activate || entry.constant === true,
+            ...(tavern ? advancedOptions(x, global) : {}),
             matchWholeWords, recursive, caseSensitive, probability, priority, ...x.timing,
             role: ['system', 'user', 'assistant'][role], placement: position === 4 ? { type: 'depth', depth } : { type: 'prefix' } };
     });
-    return { entries: converted, scanDepth, maxRecursion: recursive ? (steps ? steps - 1 : 4) : 0 };
+    return { entries: converted, scanDepth, maxRecursion: recursive ? (steps ? steps - 1 : 4) : 0, ...(tavern ? { tavern: true } : {}) };
 }
 
 async function readCharacter(read, characterId, field) {
@@ -296,12 +371,36 @@ function extraWorldbooks(settings, characterId) {
     return names;
 }
 
-async function readWorldbooks(read, names, settings, useWritingTiming = false) {
+async function readWorldbooks(read, names, settings, { options, embedded = new Map(), notices, embeddedWorldbookNames, retainedBooks } = {}) {
     const books = [];
     for (const name of names) {
         identifier(name, 'worldbookId');
-        const raw = await read('worlds', `${name}.json`, { field: 'worldbookIds' });
-        books.push({ kind: 'worldbook', name, data: worldbook(raw, settings, useWritingTiming) });
+        if (retainedBooks?.has(name)) {
+            books.push(retainedBooks.get(name));
+            embedded.delete(name);
+            continue;
+        }
+        const fallback = options?.worldbookIds.includes(name) ? undefined : embedded.get(name);
+        const raw = await read('worlds', `${name}.json`, { field: 'worldbookIds', fallback });
+        if (embedded.delete(name)) {
+            if (raw === fallback) embeddedWorldbookNames.push(name);
+            notices.push(raw === fallback ? `未找到关联书《${name}》，已使用卡内嵌副本。` : `《${name}》已关联外部世界书，跳过同名卡内嵌副本。`);
+        }
+        // Imported Tavern worlds can retain the original card book under a new filename.
+        const original = raw.originalData?.name;
+        if (!names.has(original) && !retainedBooks?.has(original) && embedded.delete(original)) {
+            notices.push(`《${name}》源自《${original}》，跳过同源卡内嵌副本。`);
+        }
+        books.push({ kind: 'worldbook', name, data: worldbook(raw, settings, options) });
+    }
+    for (const [name, raw] of embedded) {
+        if (retainedBooks?.has(name)) {
+            books.push(retainedBooks.get(name));
+            continue;
+        }
+        embeddedWorldbookNames.push(name);
+        books.push({ kind: 'worldbook', name, data: worldbook(raw, settings, options) });
+        notices.push(`已包含卡内嵌世界书《${name}》。`);
     }
     return books;
 }
@@ -349,7 +448,7 @@ export async function projectWorkspace(directories, body) {
     ] };
 }
 
-const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'useWritingTiming', 'writing']);
+const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'useWritingTiming', 'useWritingWorldInfo', 'writing']);
 
 export function sourceIds(values, field) {
     check(Array.isArray(values), field);
@@ -363,10 +462,35 @@ export function sourceIds(values, field) {
     return [...ids];
 }
 
+// The binding stores filenames in cast order. A group edited independently of
+// rebind may have changed that order without changing the number of members.
+export function writingFilenames(store, { settings, resources }, characters) {
+    const ids = settings.writing.sources?.characterIds;
+    if (!Array.isArray(ids) || ids.length !== characters.length) return;
+    try {
+        sourceIds(ids, 'characterIds');
+    } catch (error) {
+        if (error instanceof ProtocolError) return;
+        throw error;
+    }
+    const names = ids.map(id => id.slice(0, -4));
+    if (new Set(names).size !== names.length) return;
+    if (settings.groupId) {
+        const group = resources.find(item => item.id === settings.groupId);
+        if (!Number.isSafeInteger(group?.revision)) return;
+        if (group.revision !== 1) {
+            const original = store.getResource(group.id, 1).data.members;
+            if (original.length !== characters.length || characters.some((card, i) => card.id !== original[i])) return;
+        }
+    }
+    return names;
+}
+
 function writingSettings(body) {
     check(object(body), 'request');
     check(Object.keys(body).every(key => WRITING_FIELDS.has(key)), 'request.fields');
     checkWritingTitle(body.title);
+    check(body.useWritingWorldInfo === undefined || typeof body.useWritingWorldInfo === 'boolean', 'useWritingWorldInfo');
     check(body.useWritingTiming === undefined || typeof body.useWritingTiming === 'boolean', 'useWritingTiming');
     check(body.useWorkspaceConnection === undefined || typeof body.useWorkspaceConnection === 'boolean', 'useWorkspaceConnection');
     if (body.connectionId !== undefined) {
@@ -381,15 +505,80 @@ function writingSettings(body) {
     return { version: 1, kind, brief, sources, scenes, activeSceneId, ...(body.useWritingTiming ? { worldInfo: { turnIndex: 0, state: {} } } : {}) };
 }
 
+function writingBookError(error) {
+    if (!(error instanceof ProtocolError) || !['invalid-worldbook', 'workspace-unsupported'].includes(error.code)) throw error;
+    const fields = error.details.fields ?? ['worldbook.entry'];
+    const field = fields[0];
+    if (!/^(worldbook\.|world_info_settings|character\.(character_book|depth_prompt|extensions\.regex_scripts))/.test(field)) throw error;
+    let hint = '请检查高级世界书开关，或在素材副本中关闭该选项、改用普通关键词。';
+    if (error.code === 'invalid-worldbook' && field.startsWith('worldbook.keys')) hint = error.message;
+    if (/\.(sticky|duration|cooldown|delay)$/.test(field)) hint = '请启用按采纳步数计时，检查数值为非负整数，或关闭该计时。';
+    if (field.endsWith('.group')) hint = '请启用高级世界书，用英文逗号分隔最多 32 个不同的非空组名，总长不超过 256 个字符。';
+    if (field.endsWith('.characterFilter')) hint = '请启用高级世界书，以不带扩展名的角色卡文件名设置包含或排除，移除路径和相互冲突的过滤条件。';
+    if (field.endsWith('.characterFilter.tags')) hint = '作品没有酒馆账号标签映射，请在素材副本中将标签换成对应的角色卡文件名。';
+    if (field.endsWith('.triggers')) hint = '请启用高级世界书，使用不重复的 normal、continue、regenerate 或 quiet。创作没有 swipe 换回复和 impersonate 代用户发言，请改用原聊天。';
+    if (/\.(matchPersonaDescription|matchCreatorNotes|matchCharacterDepthPrompt)$/.test(field)) hint = '作品没有用户人设、创作者备注或深度提示扫描。请移除相应条件并改用角色描述、性格或场景。';
+    if (/\.(automationId|vectorized|outletName|ignoreBudget)$/.test(field)) hint = '作品不执行自动化、向量激活、自定义出口或免预算插入。请在副本中关闭对应选项，或使用原聊天。';
+    if (field.endsWith('.extensions')) hint = '存在重复命名的设置，请在副本中只保留一套字段。';
+    if (field === 'character.extensions.regex_scripts') hint = '创作不执行角色卡正则脚本，请在卡片副本中停用脚本后重试。';
+    if (field === 'character.depth_prompt') hint = '创作不插入角色深度提示，请在卡片副本中移除或转写为描述。';
+    if (field === 'worldbook.position') hint = '创作支持角色前、角色后或指定深度。请在副本中调整插入位置，或在原聊天使用其他位置。';
+    if (field === 'world_info_settings.world_info_min_activations') hint = '创作不为凑足激活数而扩展扫描深度。请关闭最少激活数，或在原聊天使用。';
+    if (field === 'worldbook.content.macros') hint = '创作仅支持 char、user、scenario 和 type 文本变量，请将其他宏改成普通文本。';
+    if (field.endsWith('.decorators')) hint = '请只保留单行 @@activate 或 @@dont_activate，或改用常驻、停用开关。';
+    if (field.endsWith('.delayUntilRecursion')) hint = '请开启递归扫描并关闭排除递归，或取消递归延迟。';
+    const source = field.startsWith('character.') ? '角色卡' : '世界书';
+    throw new ProtocolError('workspace-unsupported', `无法转换${source}（${field}）。${hint}`, 422, { fields });
+}
+
+export function checkTavernBooks(books, notices) {
+    const advanced = books.filter(book => book.data.tavern);
+    if (!advanced.length) return;
+    try {
+        selectWorldInfo(advanced.map(({ data }, id) => ({ id, revision: 1, data })));
+    } catch (error) { writingBookError(error); }
+    notices.push('高级世界书仅将 /表达式/标志 格式识别为受限正则，其他关键词按字面匹配。分组依次考虑持续、命中评分、优先顺序和带种子的权重抽取。');
+    const has = predicate => advanced.some(book => book.data.entries.some(predicate));
+    if (has(entry => entry.group?.includes(','))) notices.push('高级世界书多组条目须在所列各组同时胜出，落选不补抽。');
+    if (has(entry => entry.characterFilter || Object.keys(CARD_MATCH_FIELDS).some(key => entry[key]))) {
+        notices.push('高级世界书仅扫描当前视点角色勾选的描述、性格和场景。过滤按卡文件名（去掉 .png）精确匹配。无视点或来源不明时跳过过滤条目，严格角色视角不使用世界书。');
+    }
+    if (has(entry => entry.triggers?.length)) {
+        notices.push('高级世界书生成条件：演绎 normal，续写合稿 continue，修订、润色、选区重写 regenerate，审稿、摘要、调度、考据 quiet。提取不使用世界书。');
+    }
+    notices.push('按创作输入扫描，使用作品上下文预算。角色前后插入统一前置，保留深度插入。需要独立令牌预算或精确位置时，请沿用原聊天。');
+    const depth = Math.max(...advanced.map(book => book.data.maxRecursion));
+    if (depth) notices.push(`按各书设置最多递归 ${depth} 层，初次匹配不计入层数。未指定步数时上限为 4 层。`);
+    if (advanced.some(book => book.data.entries.some(entry => entry.delay || entry.duration || entry.cooldown))) {
+        notices.push('延迟、持续和冷却均按采纳步数计时，延迟从第 0 步起算。');
+    }
+}
+
 /** Resolve only the explicitly selected writing sources and the books linked to those cards. */
-export async function projectWriting(directories, body) {
+export async function projectWriting(directories, body, { retainedBooks = new Map() } = {}) {
+    // Only rebind can supply snapshots, separately from the allowlisted HTTP body.
+    check(retainedBooks instanceof Map && retainedBooks.size <= 32, 'writing.sources');
+    for (const [name, book] of retainedBooks) {
+        identifier(name, 'writing.sources');
+        check(book?.kind === 'worldbook' && book.name === name && object(book.data)
+            && Array.isArray(book.data.entries), 'writing.sources');
+    }
+    const result = await projectWritingSources(directories, body, retainedBooks).catch(writingBookError);
+    checkTavernBooks(result.worldbooks, result.notices);
+    return result;
+}
+
+async function projectWritingSources(directories, body, retainedBooks) {
     const writing = writingSettings(body);
     const { characterIds, worldbookIds } = writing.sources;
+    check(!worldbookIds.some(name => retainedBooks.has(name)), 'writing.sources');
     const read = reader(directories);
     const settings = characterIds.length || worldbookIds.length || body.useWorkspaceConnection
         ? await read('root', 'settings.json', { optional: !body.useWorkspaceConnection, field: 'settings' }) : {};
     const characters = [];
     const names = new Set(worldbookIds);
+    const notices = [];
+    const embedded = new Map();
     for (const id of characterIds) {
         const character = await readCharacter(read, id, 'characterIds');
         check(!character.extensions?.depth_prompt?.prompt, 'character.depth_prompt');
@@ -398,18 +587,31 @@ export async function projectWriting(directories, body) {
         if (primary != null && primary !== '') names.add(primary);
         for (const name of extraWorldbooks(settings, id)) names.add(name);
         check(names.size <= 32, 'worldbookIds.limit');
+        const book = character.character_book;
+        if (book == null) continue;
+        if (!body.useWritingWorldInfo) {
+            notices.push('检测到卡内嵌世界书，默认仅使用外部关联书。要使用内嵌内容，请开启高级世界书后重新预检。');
+            continue;
+        }
+        check(object(book) && (book.name == null || typeof book.name === 'string'), 'character.character_book');
+        const name = book.name?.trim() || primary || id.replace(/\.png$/i, '') + '（内嵌）';
+        identifier(name, 'character.character_book.name');
+        if (embedded.has(name)) notices.push(`多个角色内嵌《${name}》，仅保留首张卡的副本。如需分别使用，请先改名。`);
+        else embedded.set(name, book);
     }
-    const worldbooks = await readWorldbooks(read, sourceIds([...names], 'worldbookIds'), settings, body.useWritingTiming);
+    check(new Set([...names, ...embedded.keys()]).size <= 32, 'worldbookIds.limit');
+    const embeddedWorldbookNames = [];
+    const worldbooks = await readWorldbooks(read, new Set(sourceIds([...names], 'worldbookIds')), settings, { options: body, embedded, notices, embeddedWorldbookNames, retainedBooks });
     const workspaceConnection = body.useWorkspaceConnection ? await readConnection(read, settings) : undefined;
-    const notices = [];
     if (body.useWritingTiming) notices.push('世界书持续与冷却按采纳步数计时，与原聊天消息数不等价。');
     if (!body.connectionId && !workspaceConnection) notices.push('未选择模型，可手动编辑和保存作品。');
     if (characters.length) notices.push('角色卡仅使用描述、性格和场景，不导入旧聊天、开场白、人设或聊天预设。');
     if (characters.length > 1) notices.push('角色按选择顺序组成群组，默认使用第一张角色卡。');
     if (names.size > worldbookIds.length) notices.push(`另包含角色关联的 ${names.size - worldbookIds.length} 本世界书。`);
-    if (worldbooks.length) {
+    if (worldbooks.length && !body.useWritingWorldInfo) {
         const { maxRecursion } = worldbooks[0].data;
         notices.push('世界书按 Agent 的关键词匹配和上下文预算生效。' + (maxRecursion ? `最多递归匹配 ${maxRecursion} 层。` : ''));
     }
-    return { title: body.title, writing, characters, worldbooks, connectionId: body.connectionId, workspaceConnection, notices };
+    return { title: body.title, writing, characters, worldbooks, connectionId: body.connectionId, workspaceConnection, notices,
+        ...(embeddedWorldbookNames.length ? { embeddedWorldbookNames } : {}) };
 }

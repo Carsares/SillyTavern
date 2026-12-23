@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
 import { prepareWritingTask, writingCandidate } from './writing.js';
+import { writingContext } from './writing-context.js';
 
 /** Owns business turns, not the SDK's model/tool loop. All dependencies are injected. */
 export function createRuntime({ store, executor, compile, memory, retrieval, tools, trace, groups, capabilities }) {
@@ -133,6 +134,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             }
         }
         await prepare();
+        const contextView = request.writingTask && writingContext(requestPlan, request.writingTask.kind, snapshot.writingSkills, connection);
         let traceId;
         let callNumber = 0;
         const memoryProposals = [];
@@ -210,7 +212,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
         trace?.finish?.(traceId, result);
         if (request.writingTask) {
-            const output = { content: result.content, reasoning: result.reasoning, usage: result.usage };
+            const output = { content: result.content, reasoning: result.reasoning, usage: result.usage, writingContext: contextView };
             if (['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
             return output;
         }

@@ -257,6 +257,9 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         if (success && t.type === 'auxiliary' && ['direct', 'compose'].includes(t.request.writingTask?.kind) && result.writingWorldInfo) {
             t.writingWorldInfo = copy(result.writingWorldInfo);
         }
+        if (success && t.type === 'auxiliary' && t.request.writingTask && result.writingContext) {
+            t.writingContext = redact(result.writingContext);
+        }
         Object.assign(t, redact({ status: result.status, content, reasoning: result.reasoning ?? t.reasoning, usage: result.usage ?? t.usage, error: result.error, completedAt: now() }));
         c.activeTurnId = null;
         const memoryBeforeRelease = c.memoryRevision;
@@ -275,6 +278,17 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         s.resources[r.id] = { revision: 1, versions: { 1: r } };
         return r;
     };
+    const allocate = s => input => {
+        const { id, kind, revision } = insertResource(s, input);
+        return { id, kind, revision };
+    };
+    const writingBinding = (s, cid, revision) => {
+        const c = conv(s, cid);
+        idle(c);
+        check(c.contentRevision, revision);
+        invariant(c.settings.writing?.version === 1, 'invalid-writing', '请选择已保存的作品。', 422);
+        return { c, resourceRefs: refs(s, c) };
+    };
     const createConversation = (s, { title = '', settings = {}, resourceRefs = [] } = {}) => {
         if (settings.writing !== undefined) checkStoredWriting(settings, rid => resource(s, rid));
         const c = { id: id(), title, contentRevision: 0, memoryRevision: 0, activeTurnId: null, resourceRefs: copy(resourceRefs), explicitResourceRefs: copy(resourceRefs),
@@ -292,12 +306,32 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         createConversation: input => tx(s => createConversation(s, input)),
         // Bind generated IDs (including group members) and check all references in the same commit.
         createConversationWithResources: build => tx(s => {
-            const conversation = build(input => {
-                const { id, kind, revision } = insertResource(s, input);
-                return { id, kind, revision };
-            });
+            const conversation = build(allocate(s));
             invariant(conversation?.settings && typeof conversation.then !== 'function', 'invalid-conversation', 'Expected synchronous conversation settings');
             return createConversation(s, conversation);
+        }),
+        // Read only the binding, without loading message history or exposing connection bodies.
+        getWritingBinding: (cid, revision) => {
+            const s = read();
+            const { c, resourceRefs } = writingBinding(s, cid, revision);
+            const { writing, characterId, groupId, worldbookIds = [], connectionId, worldInfo } = c.settings;
+            const resources = resourceRefs.map(ref => resource(s, ref.id)).filter(r => ['character', 'group', 'worldbook'].includes(r.kind));
+            return { title: c.title, writing, characterId, groupId, worldbookIds, connectionId, worldInfo, resourceRefs, resources };
+        },
+        rebindWriting: (cid, revision, expectedRefs, build) => tx(s => {
+            const { c, resourceRefs } = writingBinding(s, cid, revision);
+            invariant(canonicalJson(resourceRefs) === canonicalJson(expectedRefs), 'revision-conflict', 'Bound resources changed', 409);
+            const next = build(allocate(s));
+            const previous = c.settings.writing;
+            for (const key of ['characterId', 'groupId', 'worldbookIds', 'writing', 'worldInfo']) {
+                if (next[key] === undefined) delete c.settings[key];
+                else c.settings[key] = next[key];
+            }
+            checkStoredWriting(c.settings, rid => resource(s, rid), previous);
+            c.resourceRefs = refs(s, c);
+            c.contentRevision++;
+            event(s, cid, 'conversation.changed', { type: 'writing.rebind' });
+            return redact(c);
         }),
         listConversations: () => redact(Object.values(read().conversations)),
         getConversation: cid => snapshot(read(), cid),

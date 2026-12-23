@@ -1,6 +1,7 @@
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { validateResource } from '../resources/index.js';
-import { sourceIds, text as projectedText } from './projection.js';
+import { CARD_MATCH_FIELDS } from '../../../public/shared/conversation/world-info/index.js';
+import { checkTavernBooks, sourceIds, text as projectedText, writingFilenames } from './projection.js';
 import { check, checkWriting, checkWritingTitle, object, writingCharacters } from './validation.js';
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -15,15 +16,20 @@ function checkText(value, field) {
     check(typeof value === 'string' && projectedText(value, field) === value, field);
 }
 
-// Accept only the literal subset produced by the workspace projection. Never interpret
-// an imported entry as a raw Tavern card, regex, extension or template program.
+// Only projected fields are portable. Raw cards, extensions and script rules never
+// cross this boundary. Advanced books also pass through the bounded matcher below.
 function checkBook(data) {
     const field = 'worldbook';
-    fields(data, ['entries', 'scanDepth', 'maxRecursion'], field);
+    fields(data, ['entries', 'scanDepth', 'maxRecursion', 'tavern'], field);
+    check(data.tavern === undefined || data.tavern === true, 'worldbook.tavern');
+    const advanced = data.tavern ? ['delay', 'scanDepth', 'excludeRecursion', 'preventRecursion',
+        'delayUntilRecursion', 'group', 'groupOverride', 'groupWeight', 'useGroupScoring',
+        'characterFilter', 'triggers', ...Object.keys(CARD_MATCH_FIELDS)] : [];
     check(natural(data.scanDepth) && natural(data.maxRecursion) && data.maxRecursion <= 32 && data.entries.length <= 2000, field);
     const ids = new Set();
     for (const entry of data.entries) {
         check(object(entry) && safeId(entry.id) && !ids.has(entry.id) && typeof entry.enabled === 'boolean', field);
+        check(!data.tavern || entry.id.length <= 256, 'worldbook.entry.id');
         ids.add(entry.id);
         checkText(entry.content, field);
         const base = ['id', 'enabled', 'content'];
@@ -32,13 +38,13 @@ function checkBook(data) {
             continue;
         }
         const flags = ['constant', 'matchWholeWords', 'recursive', 'caseSensitive'];
-        fields(entry, [...base, ...flags, 'keys', 'secondaryKeys', 'secondaryMode', 'probability', 'priority',
+        fields(entry, [...base, ...flags, ...advanced, 'keys', 'secondaryKeys', 'secondaryMode', 'probability', 'priority',
             'duration', 'cooldown', 'role', 'placement'], field);
-        check(flags.every(key => typeof entry[key] === 'boolean') && ['any', 'none', 'all'].includes(entry.secondaryMode)
+        check(flags.every(key => typeof entry[key] === 'boolean') && (['any', 'none', 'all'].includes(entry.secondaryMode) || data.tavern && entry.secondaryMode === 'notAll')
             && ['system', 'user', 'assistant'].includes(entry.role) && Number.isFinite(entry.priority)
             && Number.isFinite(entry.probability) && entry.probability >= 0 && entry.probability <= 100, field);
         for (const keys of [entry.keys, entry.secondaryKeys]) {
-            check(Array.isArray(keys) && keys.every(key => typeof key === 'string' && key && !/^\/.*\/[a-z]*$/i.test(key)), field);
+            check(Array.isArray(keys) && keys.every(key => typeof key === 'string' && key && (data.tavern || !/^\/.*\/[a-z]*$/i.test(key))), field);
         }
         const { duration = 1, cooldown = 0, placement } = entry;
         check(natural(duration) && natural(cooldown) && natural(Math.max(1, duration) + cooldown), field);
@@ -76,7 +82,7 @@ function lines(writing) {
 
 // Ordinary saves tolerate legacy extensions. Portable copies have a closed schema,
 // including historical lines, even when a particular field is currently inactive.
-function checkPortable(writing, exporting) {
+function checkPortable(writing, exporting, books) {
     fields(writing, ['version', 'kind', 'brief', 'sources', 'scenes', 'activeSceneId', 'worldInfo',
         'research', 'review', 'timeline', 'workflow'], 'writing');
     fields(writing.sources, ['characterIds', 'worldbookIds'], 'writing.sources');
@@ -89,10 +95,24 @@ function checkPortable(writing, exporting) {
         if (exporting) item[key] = '';
     };
     for (const step of writing.workflow?.steps ?? []) clear(step, 'connectionId');
+    const delays = new Map();
+    for (const book of books) {
+        if (!book.data.tavern) continue;
+        for (const entry of book.data.entries) if (entry.delay) delays.set(book.id + ':' + entry.id, entry.delay);
+    }
+    const checkDelay = clock => {
+        if (!clock || !delays.size) return;
+        for (const [key, timing] of Object.entries(clock.state)) check(timing.activatedTurn >= (delays.get(key) ?? 0), 'worldbook.entry.delay');
+    };
     for (const line of lines(writing)) {
+        checkDelay(line.worldInfo);
         const { review, research } = line;
         if (review !== undefined) {
-            fields(review, ['checks', 'instructions', 'maxRounds', 'polish', 'models'], 'writing.review');
+            fields(review, ['checks', 'instructions', 'maxRounds', 'polish', 'models', 'reviewers'], 'writing.review');
+            for (const reviewer of review.reviewers ?? []) {
+                fields(reviewer, ['name', 'instructions', 'checks', 'connectionId', 'when'], 'writing.review.reviewers');
+                clear(reviewer, 'connectionId');
+            }
             const models = ['review', 'revise', 'polish'];
             fields(review.models, models, 'writing.review.models');
             for (const key of models) clear(review.models, key);
@@ -100,10 +120,11 @@ function checkPortable(writing, exporting) {
         if (research !== undefined) {
             fields(research, ['aliases', 'facts', 'strict', 'publicBrief'], 'writing.research');
             for (const alias of research.aliases) fields(alias, ['actorId', 'label'], 'writing.research.aliases');
-            for (const fact of research.facts) fields(fact, ['id', 'kind', 'text', 'source', 'quote', 'url', 'at',
+            for (const fact of research.facts) fields(fact, ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at',
                 'fromSceneId', 'visibleTo', 'overrides'], 'writing.research.facts');
         }
         for (const scene of line.scenes) {
+            checkDelay(scene.worldInfo);
             fields(scene, ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions'], 'writing.scenes');
             for (const version of scene.versions ?? []) fields(version, ['id', 'at', 'label', 'text'], 'writing.scenes.versions');
         }
@@ -136,20 +157,29 @@ function remap(writing, actors, books) {
     }
 }
 
-function validate(bundle, originals) {
+function validate(bundle, originals, notices = []) {
     fields(bundle, ['format', 'version', 'title', 'writing', 'characters', 'worldbooks'], 'bundle');
     check(bundle.format === 'modern-writing' && bundle.version === 1, 'bundle.version');
     checkWritingTitle(bundle.title);
     checkResources(bundle);
+    checkTavernBooks(bundle.worldbooks, notices);
     const books = originals ?? bundle.worldbooks.map(book => ({ ...book, kind: 'worldbook', revision: 1 }));
     // No lookup of account resources during preview, even for malicious model IDs.
     checkWriting(bundle.writing, { characters: bundle.characters, books, portable: true });
-    checkPortable(bundle.writing, Boolean(originals));
+    checkPortable(bundle.writing, Boolean(originals), books);
+    if (hasFilters(books)) {
+        const ids = bundle.writing.sources.characterIds;
+        check(ids.length === bundle.characters.length && new Set(ids.map(id => id.slice(0, -4))).size === ids.length, 'writing.sources');
+    }
     if (originals) {
         remap(bundle.writing, new Map(bundle.characters.map(card => [card.id, card.id])),
             new Map(books.map(book => [book.id, { id: book.id, sourceRevision: book.revision, revision: 1 }])));
     }
     check(Buffer.byteLength(JSON.stringify(bundle)) <= MAX_BYTES, 'bundle.size');
+}
+
+function hasFilters(books) {
+    return books.some(book => book.data.tavern && book.data.entries.some(entry => entry.characterFilter));
 }
 
 export function exportWriting(store, body) {
@@ -165,6 +195,7 @@ export function exportWriting(store, body) {
         return book;
     });
     const snapshot = ({ id, name, data }) => ({ id, name, data });
+    if (hasFilters(books)) check(writingFilenames(store, { settings, resources }, characters), 'writing.sources');
     const writing = structuredClone(settings.writing);
     const bundle = { format: 'modern-writing', version: 1, title: conversation.title, writing,
         characters: characters.map(snapshot), worldbooks: books.map(snapshot) };
@@ -176,9 +207,9 @@ export function importWriting(store, body) {
     fields(body, ['schemaVersion', 'bundle', 'preview'], 'request');
     check(body.preview === undefined || typeof body.preview === 'boolean', 'preview');
     const { bundle } = body;
-    validate(bundle);
-    const { title, writing, characters, worldbooks } = bundle;
     const notices = ['仅新建作品和素材副本，来源文件名仅供参考。请重新选择模型连接。'];
+    validate(bundle, undefined, notices);
+    const { title, writing, characters, worldbooks } = bundle;
     if (writing.workflow?.skills.length || writing.workflow?.steps.length) notices.push('含自定义技能或流程文本指令，请阅读并确认可信后再导入。');
     if (body.preview) return { title, scenes: writing.scenes.length, characters: characters.length, worldbooks: worldbooks.length, notices };
     const conversation = store.createConversationWithResources(add => {

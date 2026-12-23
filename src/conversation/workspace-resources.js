@@ -5,6 +5,7 @@ import { validateResource } from './resources/index.js';
 import { projectWorkspace, projectWriting } from './workspace/projection.js';
 import { exportWriting, importWriting } from './workspace/bundle.js';
 import { prepareWriting } from './workspace/writing.js';
+import { rebindWriting } from './workspace/rebind.js';
 
 function createProjectedConversation({ store, resources }, build) {
     if (store.createConversationWithResources) return store.createConversationWithResources(build);
@@ -94,6 +95,28 @@ export function createWorkspaceRouter(services) {
     router.post('/writing/import', portable(importWriting));
     router.post('/writing/preview', writing(false));
     router.post('/writing/create', writing(true));
+    router.post('/writing/rebind', workspaceRequest(async (req, res) => {
+        try {
+            return res.json(await rebindWriting(services, req.user.directories, req.body));
+        } catch (error) {
+            if (!(error instanceof ProtocolError) || error.status >= 500) throw error;
+            const message = {
+                'revision-conflict': '作品、素材或选择已变更，请刷新后重新预览。',
+                'conversation-busy': '作品正在生成，请结束后重新预览。',
+                'not-found': '找不到作品或绑定的素材。',
+                'invalid-writing': '请选择已保存的作品。',
+                'workspace-resource-unavailable': '所选素材缺失、无法读取或格式无效。',
+            }[error.code] ?? {
+                'worldbook.keys.regex': '世界书正则不受支持，请简化正则或改用普通关键词。',
+                'worldbook.entry.delay': '请检查世界书延迟值并启用按采纳步数计时。',
+                'worldbook.entry.sticky': '请检查世界书持续步数并启用按采纳步数计时。',
+                'worldbook.entry.cooldown': '请检查世界书冷却步数并启用按采纳步数计时。',
+                'connection.budget': '所选素材超出当前模型的上下文预算。',
+            }[error.details?.fields?.[0]] ?? '素材选择或预览参数无效，请检查来源、计时选项和预览令牌。';
+            return res.status(error.status).json({ error: { code: error.code, message,
+                ...(error.details?.fields ? { details: { fields: error.details.fields } } : {}) } });
+        }
+    }));
     router.use((error, req, res, next) => {
         if (res.headersSent) return next(error);
         const known = error instanceof ProtocolError;

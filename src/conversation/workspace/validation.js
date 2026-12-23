@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
+import { FACT_CATEGORIES, reviewersError, validReviewChecks } from '../../../public/shared/conversation/writing-panel.js';
 
 export function unsupported(...fields) { throw new ProtocolError('workspace-unsupported', 'Selected workspace settings cannot be represented by this Agent adapter', 422, { fields }); }
 export function check(ok, field) { if (!ok) unsupported(field); }
@@ -57,6 +58,7 @@ function checkResearch(research, scenes, characters) {
     for (const fact of facts) {
         check(object(fact) && identifier(fact.id) && !kinds.has(fact.id), 'writing.research.facts.id');
         check(['canon', 'adaptation', 'pending'].includes(fact.kind), 'writing.research.facts.kind');
+        check(!Object.hasOwn(fact, 'category') || FACT_CATEGORIES.includes(fact.category), 'writing.research.facts.category');
         kinds.set(fact.id, fact.kind);
         check(text(fact.text, 8000, true), 'writing.research.facts.text');
         check(text(fact.source, 512), 'writing.research.facts.source');
@@ -77,7 +79,7 @@ function checkModel(id, lookup, field) {
     check(identifier(id), field);
     if (!lookup) return;
     const connection = lookup(id);
-    check(connection?.kind === 'connection' && ['chat', 'text'].includes(connection.data.type ?? 'chat'), field);
+    check(connection?.kind === 'connection' && !connection.missing && object(connection.data) && ['chat', 'text'].includes(connection.data.type ?? 'chat'), field);
 }
 
 function checkWorkflow(workflow, lookup) {
@@ -88,8 +90,11 @@ function checkWorkflow(workflow, lookup) {
 function checkReview(review, lookup) {
     check(object(review), 'writing.review');
     const { checks, instructions, maxRounds, polish, models } = review;
-    check(Array.isArray(checks) && checks.length > 0 && checks.length <= 4 && new Set(checks).size === checks.length
-        && checks.every(key => ['knowledge', 'canon', 'continuity', 'style'].includes(key)), 'writing.review.checks');
+    check(validReviewChecks(checks), 'writing.review.checks');
+    check(!reviewersError(review.reviewers), 'writing.review.reviewers');
+    for (const reviewer of review.reviewers ?? []) {
+        checkModel(reviewer.connectionId, lookup, 'writing.review.reviewers.connectionId');
+    }
     check(text(instructions, 16000), 'writing.review.instructions');
     check([0, 1, 2].includes(maxRounds), 'writing.review.maxRounds');
     check(typeof polish === 'boolean', 'writing.review.polish');
@@ -134,7 +139,9 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
     check(object(writing), 'writing');
     checkClock(writing.worldInfo, entries);
     const members = new Set(characters.map(card => card.id));
-    if ((lookup || portable) && writing.review !== undefined && !isDeepStrictEqual(writing.review, previous?.review)) checkReview(writing.review, lookup);
+    if (writing.review?.reviewers !== undefined || ((lookup || portable) && writing.review !== undefined && !isDeepStrictEqual(writing.review, previous?.review))) {
+        checkReview(writing.review, lookup);
+    }
     const oldScenes = new Map(previous?.scenes?.map(scene => [scene.id, scene.versions]));
     const { kind, brief, scenes, activeSceneId } = writing;
     check(WRITING_KINDS.includes(kind), 'writing.kind');
