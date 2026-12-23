@@ -95,8 +95,8 @@ function selectKoboldGuiPreset() {
 }
 
 export function loadKoboldSettings(data, preset, settings) {
-    koboldai_setting_names = data.koboldai_setting_names;
-    koboldai_settings = data.koboldai_settings;
+    koboldai_setting_names = Array.isArray(data?.koboldai_setting_names) ? data.koboldai_setting_names : [];
+    koboldai_settings = Array.isArray(data?.koboldai_settings) ? data.koboldai_settings : [];
     koboldai_settings.forEach(function (item, i, arr) {
         koboldai_settings[i] = JSON.parse(item);
     });

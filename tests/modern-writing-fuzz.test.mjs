@@ -195,9 +195,9 @@ test('combine 不误杀合法反证，放行同向微调建议，保留 pass/fai
 });
 
 // ============================================================================
-// 5. writing-extract: parseExtraction <think> + 逐条降级 + 全非法仍报错
+// 5. writing-extract: parseExtraction 严格模式(default) & 前端部分容错模式(partial: true)
 // ============================================================================
-test('parseExtraction 剥离思考块并逐条降级未命中引文项，全非法时仍报错', () => {
+test('parseExtraction 严格模式全量拒错，partial: true 剥离思考块并仅对引文错配逐条降级', () => {
     const source = [
         '林舟守在雾港码头。',
         '沈遥提着一盏汽灯走来。',
@@ -206,19 +206,23 @@ test('parseExtraction 剥离思考块并逐条降级未命中引文项，全非�
         '暗房里放着玻璃干版。',
     ].join('\n');
 
+    const lin = { name: '林舟', description: '守在雾港码头', personality: '', scenario: '', quote: '林舟守在雾港码头。' };
+    const shenBadQuote = { name: '沈遥', description: '提着一盏汽灯', personality: '冷静克制', scenario: '', quote: '沈遥提着一盏汽灯走来。' };
+    const fogEntry = { title: '雾港', keys: ['雾港'], content: '雾港终年多雾。', quote: '雾港终年多雾。' };
+    const ferryEntry = { title: '渡轮', keys: ['渡轮'], content: '码头停着旧式渡轮。', quote: '码头停着旧式渡轮。' };
+    const darkroomEntry = { title: '暗房', keys: ['玻璃干版'], content: '暗房里放着玻璃干版。', quote: '暗房里放着玻璃干版。' };
+
     const mixedRaw = '<think>整理原作角色和世界书</think>\n```json\n' + JSON.stringify({
-        characters: [
-            { name: '林舟', description: '守在雾港码头', personality: '', scenario: '', quote: '林舟守在雾港码头。' },
-            { name: '沈遥', description: '提着一盏汽灯', personality: '冷静克制', scenario: '', quote: '沈遥提着一盏汽灯走来。' }, // 性格未逐字出现 -> 降级淘汰
-        ],
-        entries: [
-            { title: '雾港', keys: ['雾港'], content: '雾港终年多雾。', quote: '雾港终年多雾。' },
-            { title: '渡轮', keys: ['渡轮'], content: '码头停着旧式渡轮。', quote: '码头停着旧式渡轮。' },
-            { title: '暗房', keys: ['玻璃干版'], content: '暗房里放着玻璃干版。', quote: '暗房里放着玻璃干版。' },
-        ],
+        characters: [lin, shenBadQuote],
+        entries: [fogEntry, ferryEntry, darkroomEntry],
     }) + '\n```';
 
-    const partial = parseExtraction(mixedRaw, source);
+    // 默认 partial: false 严格模式：单条引文未逐字命中即整批抛错
+    assert.throws(() => parseExtraction(mixedRaw, source), /逐字摘自/);
+    assert.throws(() => parseExtraction(mixedRaw, source, { partial: false }), /逐字摘自/);
+
+    // 前端 partial: true 模式：保留合法项并汇报 rejected
+    const partial = parseExtraction(mixedRaw, source, { partial: true });
     assert.equal(partial.characters.length, 1);
     assert.equal(partial.characters[0].name, '林舟');
     assert.equal(partial.entries.length, 3);
@@ -226,22 +230,32 @@ test('parseExtraction 剥离思考块并逐条降级未命中引文项，全非�
     assert.equal(partial.rejected[0].label, '沈遥');
     assert.match(partial.rejected[0].reason, /逐字/);
 
-    // 全部合法时保持既有返回结构（无 rejected 键）
-    const cleanRaw = JSON.stringify({
+    // 即使在 partial: true 下，重复项、未知字段、不安全字符、类型错误依然严格抛错
+    assert.throws(() => parseExtraction(JSON.stringify({ characters: [lin, lin], entries: [fogEntry] }), source, { partial: true }), /重复/);
+    assert.throws(() => parseExtraction(JSON.stringify({ characters: [shenBadQuote, { ...shenBadQuote, personality: '' }], entries: [fogEntry] }), source, { partial: true }), /重复/);
+    assert.throws(() => parseExtraction(JSON.stringify({ characters: [{ ...lin, extensions: {} }], entries: [fogEntry] }), source, { partial: true }), /未知字段/);
+    assert.throws(() => parseExtraction(JSON.stringify({ characters: [{ ...lin, description: '<script>x</script>' }], entries: [fogEntry] }), source, { partial: true }), /不安全/);
+    assert.throws(() => parseExtraction(JSON.stringify({ characters: [lin], entries: [{ ...fogEntry, content: 123 }] }), source, { partial: true }), /文本/);
+
+    // 全部合法时两种模式均保持既有返回结构（无 rejected 键）
+    const cleanRaw = '<think>整理</think>\n' + JSON.stringify({
         characters: [{ name: '林舟', description: '', personality: '', scenario: '', quote: '林舟守在雾港码头。' }],
         entries: [],
     });
-    assert.deepEqual(parseExtraction(cleanRaw, source), {
+    const expectedClean = {
         characters: [{ name: '林舟', description: '', personality: '', scenario: '', quote: '林舟守在雾港码头。' }],
         entries: [],
-    });
+    };
+    assert.deepEqual(parseExtraction(cleanRaw, source), expectedClean);
+    assert.deepEqual(parseExtraction(cleanRaw, source, { partial: true }), expectedClean);
 
     // 全部未通过引文校验时仍报错
     const allBad = JSON.stringify({
         characters: [{ name: '沈遥', description: '编造描述', personality: '', scenario: '', quote: '原作不存在的话' }],
         entries: [{ title: '假词条', keys: ['假'], content: '假内容', quote: '也不存在' }],
     });
-    assert.throws(() => parseExtraction(allBad, source), /逐字引文校验/);
+    assert.throws(() => parseExtraction(allBad, source), /连续原文/);
+    assert.throws(() => parseExtraction(allBad, source, { partial: true }), /逐字引文校验/);
 });
 
 // ============================================================================

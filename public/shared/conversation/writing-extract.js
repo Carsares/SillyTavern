@@ -85,7 +85,7 @@ function entryRows(values, min, source) {
 }
 
 /**
- * Validates one character row for extraction: schema/safety violations throw,
+ * Validates one character row for partial extraction: schema/safety/duplicate violations throw,
  * while verbatim quote-grounding mismatches degrade into `rejected`.
  */
 function parseCharacterCandidate(row, names, source, rejected) {
@@ -96,12 +96,10 @@ function parseCharacterCandidate(row, names, source, rejected) {
     const scenario = plain(row.scenario, '场景', 2000, true);
     const rawQuote = plain(row.quote, '引文', 2000, true);
     if (!rawQuote || !source.includes(row.quote)) {
-        names.delete(name.normalize('NFKC').toLowerCase());
         rejected.push({ kind: 'character', label: name, reason: '引文不是原作中的连续原文。' });
         return null;
     }
     if (![name, description, personality, scenario].every(text => rawQuote.includes(text))) {
-        names.delete(name.normalize('NFKC').toLowerCase());
         rejected.push({ kind: 'character', label: name, reason: '姓名及人物资料须逐字摘自对应引文。' });
         return null;
     }
@@ -109,7 +107,7 @@ function parseCharacterCandidate(row, names, source, rejected) {
 }
 
 /**
- * Validates one entry row for extraction: schema/safety violations throw,
+ * Validates one entry row for partial extraction: schema/safety/duplicate violations throw,
  * while verbatim quote-grounding mismatches degrade into `rejected`.
  */
 function parseEntryCandidate(row, titles, source, rejected) {
@@ -120,19 +118,17 @@ function parseEntryCandidate(row, titles, source, rejected) {
     const content = plain(row.content, '条目正文');
     const rawQuote = plain(row.quote, '引文', 2000, true);
     if (!rawQuote || !source.includes(row.quote)) {
-        titles.delete(title.normalize('NFKC').toLowerCase());
         rejected.push({ kind: 'entry', label: title, reason: '引文不是原作中的连续原文。' });
         return null;
     }
     if (![content, ...keys].every(text => rawQuote.includes(text))) {
-        titles.delete(title.normalize('NFKC').toLowerCase());
         rejected.push({ kind: 'entry', label: title, reason: '正文和关键词须逐字摘自对应引文。' });
         return null;
     }
     return { title, keys, content, quote: rawQuote };
 }
 
-export function parseExtraction(raw, source) {
+export function parseExtraction(raw, source, { partial = false } = {}) {
     checkSource(source);
     check(typeof raw === 'string' && raw.length <= 256000, '提取结果须为最多 256000 字的 JSON 文本。');
     let value;
@@ -143,6 +139,14 @@ export function parseExtraction(raw, source) {
         throw new Error('提取结果不是有效的 JSON，请重新提取。');
     }
     check(fields(value, ['characters', 'entries']), '结果只能包含 characters 和 entries 两个数组。');
+
+    if (!partial) {
+        const names = new Set();
+        const characters = list(value.characters, 0, 32, '角色').map(row => characterRow(row, names, source));
+        const entries = entryRows(value.entries, 0, source);
+        check(characters.length || entries.length, '没有提取到有依据的角色或条目。');
+        return { characters, entries };
+    }
 
     const rejected = [];
     const names = new Set();

@@ -10,7 +10,7 @@ import { write as writeCard } from '../src/character-card-parser.js';
 import { createRouter } from '../src/conversation/api/index.js';
 import { createConversationServices } from '../src/conversation/composition/index.js';
 import { createWorkspaceRouter } from '../src/conversation/workspace-resources.js';
-import { createModernResourceFixture, gotoModern, mockModernWorkspace } from './modern-test-utils.js';
+import { createModernResourceFixture, gotoModern, mockBridgeFrame, mockModernWorkspace } from './modern-test-utils.js';
 
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==', 'base64');
 const api = '/api/conversation/v1';
@@ -109,8 +109,10 @@ async function prepareSources(root, fixture) {
 // Opt in only for workshop tests. Accept simple synthetic JSON filenames and never
 // overwrite a source. The real workspace projection reads the resulting PNG/JSON.
 async function allowMaterialImports(page, origin, fixture, directories) {
-    // Worldbook import reloads the account. Keep the same synthetic identity across responses.
+    // Worldbook import reloads the account and syncs the legacy engine bridge.
+    // Keep the same synthetic identity across responses and stub the hidden bridge iframe.
     fixture.me.handle = 'writing-lab';
+    await mockBridgeFrame(page);
     const filename = /^([\p{L}\p{N}_-]{1,64})\.json$/u;
     const post = (path, handler) => page.route(origin + '/api/' + path, route =>
         route.request().method() === 'POST' ? handler(route, route.request()) : route.fallback());

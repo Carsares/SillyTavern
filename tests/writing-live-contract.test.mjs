@@ -352,7 +352,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
         // extract
         const exPrompt = extractPrompt(fixtures.excerptText, '提取人物周伯、阿青与照相馆相关词条。');
         const exTurn = await runWritingTurn({ kind: 'extract', content: exPrompt });
-        const extracted = parseExtraction(exTurn.content, fixtures.excerptText);
+        const extracted = parseExtraction(exTurn.content, fixtures.excerptText, { partial: true });
         const quoteAudit = auditExtractionQuotes(fixtures.excerptText, extracted);
         assert.equal(quoteAudit.ok, true, `extract quote audit failed: ${JSON.stringify(quoteAudit)}`);
 

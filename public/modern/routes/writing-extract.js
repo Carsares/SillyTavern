@@ -139,7 +139,7 @@ export function createExtract({ ctx, view, find, locked, pendingChanged, addSour
                 const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
                 let parsed;
                 try {
-                    parsed = parseExtraction(text, current.sent);
+                    parsed = parseExtraction(text, current.sent, { partial: true });
                 } catch (problem) {
                     throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
                 }

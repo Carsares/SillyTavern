@@ -47,7 +47,7 @@ function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
         'listen: false',
         'listenAddress:',
         '  ipv4: 127.0.0.1',
-        "  ipv6: '[::1]'",
+        '  ipv6: \'[::1]\'',
         'protocol:',
         '  ipv4: true',
         '  ipv6: false',

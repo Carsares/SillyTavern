@@ -457,7 +457,7 @@ async function runSingleEvaluation(runIndex, { apiBase, apiKey, model }) {
 
             const exPrompt = extractPrompt(fixtures.excerptText, '提取周伯、阿青以及照相馆与钟楼设定。');
             const exTurn = await executeTurn({ kind: 'extract', content: exPrompt });
-            const extracted = parseExtraction(exTurn.content, fixtures.excerptText);
+            const extracted = parseExtraction(exTurn.content, fixtures.excerptText, { partial: true });
             const quoteAudit = auditExtractionQuotes(fixtures.excerptText, extracted);
             recordCheck(checks, 'E5.extract_quotes', 'AI 素材工坊全部引文为原文连续子串', quoteAudit.ok, true, quoteAudit);
 

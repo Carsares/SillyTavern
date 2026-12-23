@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { startIsolatedServer } from './helpers/isolated-server.mjs';
 import {
@@ -83,8 +85,6 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
     let server;
     let fixtures;
     let connectionId;
-    let linzhouAvatar;
-    let shenyaoAvatar;
     let studioBook;
 
     test.beforeAll(async () => {
@@ -94,8 +94,8 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
         fixtures = await buildRainLetterFixtures();
         server = await startIsolatedServer();
 
-        linzhouAvatar = await importCharacterPng(server.client, 'linzhou.png', fixtures.pngs['linzhou.png']);
-        shenyaoAvatar = await importCharacterPng(server.client, 'shenyao.png', fixtures.pngs['shenyao.png']);
+        await importCharacterPng(server.client, 'linzhou.png', fixtures.pngs['linzhou.png']);
+        await importCharacterPng(server.client, 'shenyao.png', fixtures.pngs['shenyao.png']);
         studioBook = await importWorldbookJson(server.client, '民初上海照相馆', fixtures.worldbooks.shanghaiStudio);
 
         const connRes = await server.client.post(`${AGENT_API}/resources`, {
@@ -254,6 +254,7 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
         const repairedText = await page.locator('[data-writing-field="text"]').inputValue();
         expect(repairedText).not.toBe(REVIEW_MISKNOWLEDGE_DRAFT);
         await page.getByRole('button', { name: '保存作品' }).click();
+        await expect(page.getByRole('button', { name: '保存作品' })).toBeDisabled({ timeout: 15_000 });
 
         // Export sanitized JSON bundle.
         await page.getByRole('tab', { name: '资料', exact: true }).click();
@@ -262,18 +263,25 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
             page.waitForEvent('download'),
             page.locator('[data-transfer="export"]').click(),
         ]);
-        const downloadedPath = await download.path();
-        expect(downloadedPath).toBeTruthy();
-        const exportedRaw = await fsPromises.readFile(downloadedPath, 'utf8');
-        expect(exportedRaw.includes(connectionId)).toBe(false);
-        expect(exportedRaw.includes(GROK_API_KEY)).toBe(false);
+        const suggestedName = path.basename(download.suggestedFilename() || '');
+        expect(suggestedName.endsWith('.json'), `Expected .json download filename, got "${suggestedName}"`).toBe(true);
+        const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'st-golden-export-'));
+        const savedExportPath = path.join(tmpDir, suggestedName);
+        try {
+            await download.saveAs(savedExportPath);
+            const exportedRaw = await fsPromises.readFile(savedExportPath, 'utf8');
+            expect(exportedRaw.includes(connectionId)).toBe(false);
+            expect(exportedRaw.includes(GROK_API_KEY)).toBe(false);
 
-        // Return to work list and import as a new work.
-        await page.getByRole('button', { name: '作品列表' }).click();
-        await page.locator('[data-writing-file="work"]').setInputFiles(downloadedPath);
-        await expect(page.getByRole('region', { name: '导入预览' })).toBeVisible({ timeout: 15_000 });
-        await page.locator('[data-transfer="confirm"]').click();
-        await expect(page.locator('[data-writing-field="text"]')).toHaveValue(repairedText, { timeout: 20_000 });
+            // Return to work list and import as a new work.
+            await page.getByRole('button', { name: '作品列表' }).click();
+            await page.locator('[data-writing-file="work"]').setInputFiles(savedExportPath);
+            await expect(page.getByRole('region', { name: '导入预览' })).toBeVisible({ timeout: 15_000 });
+            await page.locator('[data-transfer="confirm"]').click();
+            await expect(page.locator('[data-writing-field="text"]')).toHaveValue(repairedText, { timeout: 20_000 });
+        } finally {
+            await fsPromises.rm(tmpDir, { recursive: true, force: true });
+        }
 
         telemetry.assertClean();
     });
@@ -291,11 +299,12 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
 
         // ?view=dashboard & ?view=activity smoke.
         await page.goto(`${server.baseUrl}/modern/?view=dashboard`, { waitUntil: 'domcontentloaded' });
-        await expect(page.locator('#content')).toBeVisible();
+        await expect(page.locator('#content h1.page-title')).toBeVisible({ timeout: 15_000 });
         await page.goto(`${server.baseUrl}/modern/?view=activity`, { waitUntil: 'domcontentloaded' });
-        await expect(page.locator('#content')).toBeVisible();
+        await expect(page.locator('#content h1.page-title')).toBeVisible({ timeout: 15_000 });
 
         // Light/dark theme toggle.
+        await expect(page.locator('html')).toHaveAttribute('data-theme', /^(light|dark)$/, { timeout: 15_000 });
         const themeBefore = await page.locator('html').getAttribute('data-theme');
         await page.locator('#themeButton').click();
         const themeAfter = await page.locator('html').getAttribute('data-theme');
@@ -305,7 +314,7 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
         await page.setViewportSize({ width: 390, height: 844 });
         for (const view of ['dashboard', 'writing']) {
             await page.goto(`${server.baseUrl}/modern/?view=${view}`, { waitUntil: 'domcontentloaded' });
-            await page.waitForTimeout(300);
+            await expect(page.locator('#content h1.page-title')).toBeVisible({ timeout: 15_000 });
             const scrollWidth = await page.locator('html').evaluate(el => el.scrollWidth);
             expect(scrollWidth, `Horizontal overflow on ?view=${view} at 390px`).toBeLessThanOrEqual(390);
         }
