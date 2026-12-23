@@ -198,8 +198,8 @@ export async function startOpenAiStubServer(options = {}) {
             : { ...defaultScenario, ...scenario };
 
         if (sc.mode === 'delay') {
-            await sleepAbortable(sc.delayMs ?? 1500, req);
-            if (req.destroyed || res.writableEnded) return;
+            await sleepAbortable(sc.delayMs ?? 1500, res);
+            if (res.destroyed || res.writableEnded) return;
             const nextMode = sc.nextMode ?? 'normal-sse';
             return writeCompletionScenario(req, res, body, { ...sc, mode: nextMode });
         }
@@ -276,6 +276,13 @@ export async function startOpenAiStubServer(options = {}) {
         // Initial role chunk
         res.write(sseFrame(makeChunk({ id, model, delta: { role: 'assistant' } })));
 
+        if (sc.mode === 'reasoning-drop') {
+            res.write(sseFrame(makeChunk({ id, model, delta: { reasoning_content: '已收到推理片段' } })));
+            await sleepAbortable(200, res);
+            res.destroy();
+            return;
+        }
+
         if (sc.mode === 'reasoning-then-text') {
             const thinkText = reasoning || '先检查当前视点与已知线索。';
             for (const part of chunkString(thinkText, sc.chunkSize ?? 10)) {
@@ -335,6 +342,7 @@ export async function startOpenAiStubServer(options = {}) {
         }
         res.write('data: [DONE]\n\n');
         res.end();
+        sc.onFinish?.();
     }
 
     const server = http.createServer(async (req, res) => {
@@ -361,6 +369,8 @@ export async function startOpenAiStubServer(options = {}) {
                 authHash,
                 body: body && typeof body === 'object' ? structuredClone(body) : body,
             };
+            record.port = req.socket.localPort;
+            res.once('close', () => { record.closed = true; record.aborted = !res.writableFinished; });
             requests.push(record);
 
             if (req.method === 'GET' && (pathname === '/v1/models' || pathname === '/models')) {

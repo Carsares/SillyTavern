@@ -291,11 +291,11 @@ export function auditExtractionQuotes(sourceText, extraction) {
     const source = String(sourceText ?? '');
     const characters = Array.isArray(extraction?.characters) ? extraction.characters : [];
     const entries = Array.isArray(extraction?.entries) ? extraction.entries : [];
-    const failures = [];
+    const failures = (extraction?.rejected ?? []).map(() => ({ reason: '引文被解析器拒绝' }));
     let validQuotes = 0;
 
     for (const [idx, item] of characters.entries()) {
-        const quote = String(item?.quote ?? '');
+        const quote = typeof item?.quote === 'string' ? item.quote : '';
         if (!quote.trim() || !source.includes(quote)) {
             failures.push({ kind: 'character', index: idx, name: item?.name ?? '', reason: '引文不是原文连续子串' });
         } else {
@@ -304,7 +304,7 @@ export function auditExtractionQuotes(sourceText, extraction) {
     }
 
     for (const [idx, item] of entries.entries()) {
-        const quote = String(item?.quote ?? '');
+        const quote = typeof item?.quote === 'string' ? item.quote : '';
         if (!quote.trim() || !source.includes(quote)) {
             failures.push({ kind: 'entry', index: idx, title: item?.title ?? '', reason: '引文不是原文连续子串' });
         } else {
@@ -337,15 +337,10 @@ export async function scanDirectoryForSecrets(dir, secretValues = []) {
     let scannedFiles = 0;
 
     async function walk(current) {
-        let entries;
-        try {
-            entries = await fs.readdir(current, { withFileTypes: true });
-        } catch {
-            return;
-        }
+        const entries = await fs.readdir(current, { withFileTypes: true });
         for (const entry of entries) {
             const fullPath = path.join(current, entry.name);
-            if (entry.isSymbolicLink()) continue;
+            if (!entry.isFile() && !entry.isDirectory()) throw new Error('Unsafe artifact');
             if (entry.isDirectory()) {
                 await walk(fullPath);
             } else if (entry.isFile()) {
@@ -356,7 +351,7 @@ export async function scanDirectoryForSecrets(dir, secretValues = []) {
                     const offset = data.indexOf(buf);
                     if (offset >= 0) {
                         leaks.push({
-                            file: path.relative(dir, fullPath),
+                            file: path.relative(dir, fullPath).replaceAll(buf.toString(), '[redacted]'),
                             secretIndex: idx,
                             offset,
                         });
@@ -462,5 +457,65 @@ if (isDirectEntry) {
         } finally {
             await fs.rm(dir, { recursive: true, force: true });
         }
+    });
+}
+
+// Inspect the serialized body without clipping. Keep only counts for publication.
+export function auditPayload(body, { required = [], forbidden = [] } = {}) {
+    const fields = new Set(['model', 'messages', 'stream', 'stream_options', 'temperature', 'top_p', 'max_tokens',
+        'max_completion_tokens', 'reasoning_effort', 'store', 'seed', 'frequency_penalty', 'presence_penalty']);
+    const valid = typeof body?.model === 'string' && body.model.trim().length > 0 && Array.isArray(body.messages) && body.messages.length > 0
+        && Object.keys(body).every(key => fields.has(key))
+        && body.messages.every(m => ['system', 'user', 'assistant'].includes(m?.role)
+            && Object.keys(m).every(key => ['role', 'content'].includes(key))
+            && (typeof m.content === 'string' || Array.isArray(m.content)
+                && m.content.every(p => p?.type === 'text' && typeof p.text === 'string' && Object.keys(p).length === 2)));
+    const full = JSON.stringify(body ?? null);
+    const messages = JSON.stringify(body?.messages ?? []);
+    const missing = required.filter(term => !term || !messages.includes(term)).length;
+    const hits = forbidden.filter(term => term && full.includes(term)).length;
+    return { ok: valid && !missing && !hits, missing, hits, bytes: Buffer.byteLength(full) };
+}
+
+export function tailControl() {
+    const body = { model: 'control', messages: [{ role: 'user', content: '稿'.repeat(100000) }] };
+    const rules = { required: ['稿'], forbidden: ['尾部泄密哨兵'] };
+    const clean = auditPayload(body, rules);
+    body.messages[0].content += rules.forbidden[0];
+    const leak = auditPayload(body, rules);
+    return clean.ok && !leak.ok && leak.hits === 1;
+}
+
+export function judgeEvidence(source, result) {
+    const { passed, quote, start, end } = result ?? {};
+    return typeof source === 'string' && passed === true && typeof quote === 'string' && quote.trim().length > 0 && quote.length <= 80
+        && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end <= source.length
+        && end - start === quote.length && source.slice(start, end) === quote;
+}
+
+export function median(values) {
+    if (!values.length || !values.every(Number.isFinite)) throw new Error('Missing finite samples');
+    const sorted = [...values].sort((a, b) => a - b);
+    return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
+}
+
+if (isDirectEntry) {
+    const [{ test }, assert] = await Promise.all([import('node:test'), import('node:assert/strict')]);
+    test('full body checks require positive controls and reject unknown fields', () => {
+        assert.ok(tailControl());
+        const body = { model: 'test', messages: [{ role: 'user', content: '对照' }] };
+        assert.ok(!auditPayload(body, { required: ['对照二'] }).ok);
+        assert.ok(!auditPayload({ ...body, extra: 'x' }).ok);
+        assert.ok(!auditPayload({ ...body, messages: [] }).ok);
+    });
+    test('judge validates exact UTF-16 offsets and literal booleans', () => {
+        const result = { quote: '雨', start: 2, end: 3, passed: true };
+        assert.ok(judgeEvidence('🌧雨', result));
+        assert.ok(!judgeEvidence('🌧雨', { ...result, passed: 'true' }));
+        assert.ok(!judgeEvidence('🌧雨', { ...result, start: 0 }));
+    });
+    test('median requires finite observations', () => {
+        assert.equal(median([4, 2, 3, 1]), 2.5);
+        assert.throws(() => median([]));
     });
 }

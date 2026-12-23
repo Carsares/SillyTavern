@@ -4,7 +4,11 @@ import fs from 'node:fs/promises';
 import { after, before, describe, test } from 'node:test';
 import { startIsolatedServer } from './helpers/isolated-server.mjs';
 import { startOpenAiStubServer } from './helpers/openai-stub-server.mjs';
-import { auditContextIsolation } from './helpers/eval-scorers.mjs';
+import { runWorkflowStep } from '../public/modern/actions/writing-workflow.js';
+import { planContent } from '../public/modern/actions/writing-plan.js';
+import { createStack, connection } from './helpers/wave-stack.mjs';
+import { authorOnly, bookMarker, budget, constantBook, isolationRules, manuscript, memoryMarker, strictResearch } from './fixtures/wave1/fixture.mjs';
+import { auditPayload, auditContextIsolation } from './helpers/eval-scorers.mjs';
 import {
     AUTHOR_BRIEF,
     FORBIDDEN_FOR_LINZHOU,
@@ -19,7 +23,6 @@ import {
 
 const AGENT_API = '/api/conversation/v1';
 const SCHEMA_VERSION = 1;
-const EXPECT_WORKER_AB = process.env.EXPECT_WORKER_AB === '1';
 
 const TEST_AGENT_SECRET = 'sk-test-never-leak-agent-999111222';
 const TEST_CUSTOM_SECRET = 'sk-test-never-leak-custom-888333444';
@@ -228,7 +231,9 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
             const finished = await pollTurn(server.client, turnRes.data.turnId);
             assert.equal(finished.status, 'completed', `Turn failed: ${JSON.stringify(finished.error)}`);
             assert.ok(finished.content.includes('沈小姐'), 'Expected streamed content');
-            assert.ok(finished.reasoning.includes('林舟'), 'Expected streamed reasoning_content');
+            assert.equal(finished.reasoning, undefined);
+            const events = await server.client.eventsUntil(`${AGENT_API}/conversations/${workId}/events`, event => event.type === 'turn.completed' && event.turnId === finished.id);
+            assert.ok(events.some(event => event.type === 'turn.stage' && event.payload.stage === 'reasoning' && event.turnId === finished.id));
             assert.equal(finished.writingContext?.version, 1, 'Expected persisted writingContext v1');
 
             // Verify writing-contexts index matches persisted turn.
@@ -296,11 +301,7 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
             const sentTokenLimit = wireBody.max_tokens ?? wireBody.max_completion_tokens;
             assert.equal(sentTokenLimit, 2048, `Expected token limit 2048 in wire body, got ${JSON.stringify(wireBody)}`);
             assert.equal(wireBody.stream, true);
-            if (EXPECT_WORKER_AB) {
-                assert.equal(lenTurn.finishReason, 'length', 'Post-merge: turn must preserve finishReason=length');
-            } else if (lenTurn.finishReason !== undefined) {
-                assert.equal(lenTurn.finishReason, 'length');
-            }
+            assert.equal(lenTurn.finishReason, 'length');
 
             // 2. think-tag-in-content mode passes through cleanly.
             stub.enqueue({
@@ -321,7 +322,7 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
             assert.equal(thinkTurn.status, 'completed');
             assert.ok(thinkTurn.content.includes('煤油灯轻轻一跳'));
 
-            // 3. HTTP 429 followed by success: pre-merge fails cleanly without locking conversation; post-merge retries and completes!
+            // 3. HTTP 429 followed by success within the same turn.
             stub.clearRequests();
             stub.enqueueMany([
                 { mode: 'http-error', status: 429, retryAfter: 0, message: 'Rate limit exceeded' },
@@ -337,28 +338,9 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
             });
             assert.equal(retryRes.status, 202);
             const retryTurn = await pollTurn(server.client, retryRes.data.turnId);
-            if (EXPECT_WORKER_AB) {
-                assert.equal(retryTurn.status, 'completed', 'Post-merge: 429 must auto-retry and succeed');
-                assert.ok(stub.requests.length >= 2, 'Post-merge: expected >=2 wire requests on 429 retry');
-            } else {
-                assert.ok(['completed', 'failed'].includes(retryTurn.status));
-                if (retryTurn.status === 'failed') {
-                    assert.ok(retryTurn.error?.code, 'Failed 429 turn must report structured error code');
-                    // Consume the queued fallback via a fresh turn to prove no conversation lock/deadlock.
-                    const recoveryRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
-                        schemaVersion: SCHEMA_VERSION,
-                        type: 'auxiliary',
-                        clientRequestId: randomUUID(),
-                        expectedContentRevision: rev,
-                        content: '429 后新回合恢复。',
-                        writingTask: { kind: 'direct', sceneId },
-                    });
-                    assert.equal(recoveryRes.status, 202);
-                    const recoveryTurn = await pollTurn(server.client, recoveryRes.data.turnId);
-                    assert.equal(recoveryTurn.status, 'completed');
-                    assert.ok(recoveryTurn.content.includes('重试后成功续写'));
-                }
-            }
+            assert.equal(retryTurn.status, 'completed');
+            assert.equal(stub.requests.length, 2);
+            assert.ok(retryTurn.content.includes('重试后成功续写'));
 
             // 4. Persistent 502 error fails cleanly with structured error code.
             stub.clearQueue();
@@ -539,9 +521,7 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
             // Sanitization guarantees: 0 connectionId, 0 secret keys!
             assert.equal(expRes.text.includes(stubConnectionId), false, 'Exported bundle must strip connectionId');
             assert.equal(expRes.text.includes(TEST_AGENT_SECRET), false, 'Exported bundle must not contain secrets');
-            assert.equal(bundle.writing.review.models.review, '');
-            assert.equal(bundle.writing.review.models.revise, '');
-            assert.equal(bundle.writing.timeline.branches[0].data.review.models.review, '');
+            assert.doesNotMatch(JSON.stringify(bundle.writing), /"(?:connectionId|tiers|models)"\s*:/);
 
             // Preview import & real import as a brand new work.
             const previewImp = await server.client.post(`${AGENT_API}/workspace/writing/import`, {
@@ -573,7 +553,7 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
 
             // Reject unsanitized bundle carrying connectionId on import (422).
             const polluted = structuredClone(bundle);
-            polluted.writing.review.models.review = stubConnectionId;
+            polluted.writing.review.models = { review: stubConnectionId, revise: '', polish: '' };
             const rejectPolluted = await server.client.post(`${AGENT_API}/workspace/writing/import`, {
                 schemaVersion: SCHEMA_VERSION,
                 bundle: polluted,
@@ -1103,5 +1083,236 @@ describe('L1 全应用无 Mock 真实隔离后端集成测试 (Zero API Cost)', 
         const settingsRaw = await fs.readFile(`${server.userDataRoot}/settings.json`, 'utf8');
         assert.equal(settingsRaw.includes(TEST_AGENT_SECRET), false);
         assert.equal(settingsRaw.includes(TEST_CUSTOM_SECRET), false);
+    });
+});
+
+describe('Wave 1 · 真实出站和持久化状态', () => {
+    let server, primary, assistant, opts;
+    before(async () => {
+        server = await startIsolatedServer();
+        primary = await startOpenAiStubServer();
+        assistant = await startOpenAiStubServer();
+        opts = { baseUrl: primary.baseUrl, model: 'stub-primary', apiKey: TEST_AGENT_SECRET };
+    });
+    after(async () => {
+        await Promise.all([server?.close(), primary?.close(), assistant?.close()]);
+    });
+
+    test('12000 汉字 + 20 条固定世界书 + 记忆，线载荷与持久化审计同一组 ID', async () => {
+        const stack = await createStack(server, { ...opts, workingBudget: 108000, book: constantBook(20, 800), texts: ['前场', manuscript] });
+        await stack.save(w => { w.scenes[0].memory = { text: memoryMarker + '稿'.repeat(1000), sourceText: '前场', visibleTo: null }; });
+        const tight = await connection(server.client, { ...opts, workingBudget: 42800 });
+        const all = Array.from({ length: 20 }, (_, i) => 'ID-' + String(i).padStart(3, '0'));
+        for (const [connectionId, expected, memory] of [[stack.primary.id, all, 0], [tight.id, ['ID-000', 'ID-001'], 1]]) {
+            const turn = await stack.run('direct', manuscript, { connectionId });
+            const history = await server.client.apiFetch(stack.url + '/writing-contexts');
+            assert.equal(history.items[0].turnId, turn.id);
+            const ctx = (await stack.read(history.items[0].turnId)).writingContext;
+            for (const payload of [primary.requests.at(-1).body, ctx.messages]) {
+                const raw = JSON.stringify(payload);
+                assert.ok(raw.includes(manuscript));
+                assert.deepEqual(raw.match(/ID-\d{3}/g), expected);
+                assert.equal(raw.includes(memoryMarker), !memory);
+            }
+            const world = all.length - expected.length;
+            assert.deepEqual(ctx.omittedSummary.budget, { world, memory, total: world + memory, other: 0 });
+            assert.equal(ctx.omitted.filter(o => o.source === 'world' && o.reason === 'budget').length, world);
+            assert.equal(ctx.omitted.filter(o => o.source === 'memory' && o.reason === 'budget').length, memory);
+            assert.deepEqual(ctx.memoryStats, { included: 1, stale: 0, permissionFiltered: 0, clipped: 0, capDropped: 0 });
+        }
+    });
+
+    test('超过 256 项的完整统计，过期、权限、封顶、截短及重复来源分列', async () => {
+        const stack = await createStack(server, { ...opts, workingBudget: 4096, book: constantBook(260, 1500),
+            texts: Array.from({ length: 12 }, (_, i) => '场' + i) });
+        await stack.save(w => {
+            w.scenes.slice(0, -1).forEach((scene, i) => {
+                scene.memory = { text: i === 10 ? '长'.repeat(2200) : '条' + i,
+                    sourceText: i === 0 ? '过期' : scene.text, visibleTo: i === 1 ? [stack.ids[1]] : null };
+            });
+        });
+        const { writingContext: ctx } = await stack.run('direct', '推进', { actorId: stack.ids[0] });
+        assert.equal(ctx.omitted.length, 256);
+        assert.equal(ctx.truncated, true);
+        assert.deepEqual(ctx.omittedSummary.budget, { world: 260, memory: 1, other: 0, total: 261 });
+        assert.deepEqual(ctx.memoryStats, { included: 8, stale: 1, permissionFiltered: 1, capDropped: 1, clipped: 1 });
+        assert.doesNotMatch(JSON.stringify(primary.requests.at(-1).body), /ID-\d{3}/);
+        // Writing snapshots have no history. Inject duplicate and stale history at the real projection boundary.
+        const { writingContext } = await import('../src/conversation/runtime/writing-context.js');
+        const omitted = Array.from({ length: 260 }, (_, i) => ({ id: 'world:' + i, reason: 'budget' }));
+        omitted.push(omitted[0], { id: 'writing:memory:1', reason: 'duplicate-source' }, { id: 'world:stale', reason: 'stale-source' });
+        const view = writingContext({ omitted, messages: [], budget: ctx.budget }, 'direct', [], {});
+        assert.deepEqual(view.omittedSummary, { budget: { world: 260, memory: 0, other: 0, total: 260 },
+            nonBudget: { duplicateSource: 1, staleSource: 1, other: 0 }, totalUnique: 262 });
+    });
+
+    test('双端口分流全部十类任务和真实 repair 首审、返修、复检', async () => {
+        const stack = await createStack(server, opts);
+        const aux = await connection(server.client, { ...opts, model: 'stub-assistant', baseUrl: assistant.baseUrl });
+        const { settings } = await stack.save(w => { w.tiers = { assistantConnectionId: aux.id, overrides: {} }; });
+        const main = ['direct', 'compose', 'revise', 'polish', 'rewrite'];
+        async function generate({ kind, content, connectionId }) {
+            primary.clearRequests();
+            assistant.clearRequests();
+            const t = await stack.run(kind, content, { connectionId });
+            const expected = main.includes(kind) ? primary : assistant;
+            const requests = [...primary.requests, ...assistant.requests];
+            assert.equal(requests.length, 1);
+            assert.equal(requests[0].port, expected.port, kind);
+            assert.equal(requests[0].body.model, expected === primary ? 'stub-primary' : 'stub-assistant', kind);
+            return t.content;
+        }
+        for (const kind of [...main, 'plan', 'review', 'extract', 'research', 'summarize']) await generate({ kind, content: '分流核验' });
+        assistant.enqueueMany(['{"status":"fail","issues":[{"quote":"晴","evidence":"正在下雨","suggestion":"改为雨"}]}', '{"status":"pass","issues":[]}']);
+        primary.enqueue('{"replacement":"雨"}');
+        const stages = [];
+        const result = await runWorkflowStep({ draft: { ...settings, title: '分流' }, text: '晴天。',
+            step: { id: 'fix', kind: 'repair', enabled: true, instructions: '', connectionId: '' },
+            generate: spec => { stages.push(spec.kind); return generate(spec); } });
+        assert.equal(result.text, '雨天。');
+        assert.deepEqual(stages, ['review', 'revise', 'review']);
+    });
+
+    test('严格 plan 只发送公开投影，包含作者简述、未公开真名、私密记忆、角色卡和普通世界书的反例', async () => {
+        const book = constantBook();
+        book.entries[0].content = bookMarker;
+        const stack = await createStack(server, { ...opts, book, brief: authorOnly, title: authorOnly, texts: ['前场', '藏在袖中的密函'] });
+        const { settings: { writing: work } } = await stack.save(w => {
+            w.research = strictResearch(stack.ids);
+            w.scenes[0].memory = { sourceText: '前场', text: '私密记忆', visibleTo: [stack.ids[0]] };
+            w.scenes[1].publicProjections = [{ actorId: stack.ids[0], text: '藏在袖中的密函', publicText: '来客抬手' }];
+        });
+        const prompt = planContent({ work: { ...work, title: authorOnly }, scene: work.scenes[1], characters: stack.characters, cast: stack.ids,
+            steps: [{ actorId: stack.ids[0], label: '林舟', text: '私密独白', publicText: '雨声渐响' }], remaining: 2 });
+        const rules = isolationRules();
+        rules.required.push('来客抬手', '雨声渐响');
+        rules.forbidden.push('私密记忆', '藏在袖中的密函', '私密独白');
+        primary.clearRequests();
+        const t = await stack.run('plan', prompt);
+        assert.equal(t.writingContext.memoryStats.permissionFiltered, 1);
+        assert.equal(primary.requests.length, 1);
+        assert.ok(auditPayload(primary.requests[0].body, rules).ok);
+    });
+
+    async function fresh() {
+        primary.clearQueue();
+        primary.clearRequests();
+        return createStack(server, { ...opts, actors: 1 });
+    }
+    async function events(stack, id) {
+        const rows = await server.client.eventsUntil(stack.url + '/events', e => e.turnId === id && /^turn\.(completed|failed|stopped)$/.test(e.type));
+        return rows.filter(e => e.turnId === id);
+    }
+    for (const status of [429, 502]) test(status + ' 退避后成功，只落一次产物', async () => {
+        const stack = await fresh();
+        primary.enqueueMany([{ mode: 'http-error', status, retryAfter: 1 }, '唯一产物']);
+        const { turnId } = await stack.start('direct', '继续');
+        const waiting = await stack.poll(turnId, t => t.progress?.stage === 'waiting_retry', 5000);
+        assert.equal(waiting.progress.retryDelayMs, 1000);
+        assert.equal(waiting.progress.maxAttempts, 3);
+        const t = await stack.poll(turnId);
+        assert.equal(t.content, '唯一产物');
+        assert.equal(t.status, 'completed');
+        assert.equal(primary.requests.length, 2);
+        assert.ok(Date.parse(primary.requests[1].at) - Date.parse(primary.requests[0].at) >= 990);
+        const rows = await events(stack, turnId);
+        const retries = rows.filter(e => e.type === 'turn.stage' && e.payload.stage === 'waiting_retry');
+        assert.equal(retries.length, 1);
+        assert.equal(retries[0].payload.status, status);
+        assert.equal(retries[0].payload.attempt, 1);
+        assert.equal(t.progress.attempt, 2);
+        assert.deepEqual((await server.client.apiFetch(stack.url + '/writing-contexts')).items.map(i => i.turnId), [turnId]);
+    });
+
+    for (const status of [401, 403, 502]) test('鉴权失败 ' + status + ' 不重试', async () => {
+        const stack = await fresh();
+        primary.enqueue({ mode: 'http-error', status, message: 'Unauthorized', errorCode: 'invalid_api_key' });
+        const t = await stack.poll((await stack.start('direct', '核查')).turnId);
+        assert.equal(t.status, 'failed');
+        assert.equal(t.error.code, 'provider-auth-error');
+        assert.equal(primary.requests.length, 1);
+    });
+
+    test('推理增量后断流不重试，无输出连续失败在第三次耗尽', async () => {
+        const stack = await fresh();
+        primary.enqueue({ mode: 'reasoning-drop' });
+        const dropped = await stack.poll((await stack.start('direct', '继续')).turnId);
+        assert.equal(dropped.status, 'failed');
+        assert.equal(primary.requests.length, 1);
+        assert.ok((await events(stack, dropped.id)).some(e => e.type === 'reasoning.delta'));
+        primary.clearRequests();
+        primary.enqueueMany(Array(3).fill({ mode: 'http-error', status: 502, retryAfter: 0 }));
+        const failed = await stack.poll((await stack.start('direct', '继续')).turnId);
+        assert.equal(failed.status, 'failed');
+        assert.equal(primary.requests.length, 3);
+        assert.equal((await events(stack, failed.id)).filter(e => e.payload.stage === 'waiting_retry').length, 2);
+    });
+
+    for (const phase of ['before', 'backoff', 'finish']) test('取消时序 ' + phase + ' 仅一个终态且可立即重开', async () => {
+        const stack = await fresh();
+        const ended = Promise.withResolvers();
+        primary.enqueue(phase === 'before' ? { mode: 'delay', delayMs: 30000 } : phase === 'backoff'
+            ? { mode: 'http-error', status: 429, retryAfter: 120 } : { mode: 'normal-sse', content: '末包', onFinish: ended.resolve });
+        const { turnId } = await stack.start('direct', '继续');
+        if (phase === 'finish') {
+            const deadline = setTimeout(() => ended.reject(new Error('Missing final frame')), 5000);
+            try { await ended.promise; } finally { clearTimeout(deadline); }
+        }
+        else await stack.poll(turnId, t => phase === 'before' ? primary.requests.length > 0 : t.progress?.stage === 'waiting_retry', 5000);
+        await stack.stop(turnId);
+        const terminal = await stack.poll(turnId, t => ['completed', 'stopped'].includes(t.status), 3000);
+        if (phase !== 'finish') assert.equal(terminal.status, 'stopped');
+        if (terminal.status === 'completed') assert.equal(terminal.content, '末包');
+        assert.equal(primary.requests.length, 1);
+        const next = await stack.run('direct', '重开');
+        assert.equal(primary.requests.length, 2);
+        if (phase === 'before') assert.equal(primary.requests[0].aborted, true);
+        assert.equal((await stack.stop(turnId)).status, terminal.status);
+        const rows = await events(stack, next.id);
+        assert.equal(rows.at(-1).type, 'turn.completed');
+        const history = await server.client.eventsUntil(stack.url + '/events', e => e.turnId === next.id && e.type === 'turn.completed');
+        assert.equal(history.filter(e => e.turnId === turnId && /^turn\.(completed|failed|stopped)$/.test(e.type)).length, 1);
+    });
+
+    test('旧修订冲突和有字、空字 length 均不能续步或改动旧稿', async () => {
+        const stack = await fresh();
+        const rev = stack.initial.conversation.contentRevision;
+        await stack.save(w => { w.brief = '改动'; });
+        await assert.rejects(stack.start('direct', '旧稿', {}, rev), e => e.status === 409);
+        for (const content of ['半句', '']) {
+            primary.enqueue({ mode: 'length-truncated', content });
+            const t = await stack.poll((await stack.start('direct', '继续')).turnId);
+            assert.equal(t.finishReason, 'length');
+            assert.equal(t.status, content ? 'completed' : 'failed');
+            if (content) assert.equal(t.content, content);
+            else assert.equal(t.error.code, 'writing-truncated');
+            await assert.rejects(stack.start('direct', '继承', { previousTurnId: t.id }), e => e.status === 409);
+            assert.equal((await stack.snapshot()).conversation.settings.writing.scenes[0].text, '夜雨未歇。');
+        }
+        assert.equal(primary.requests.length, 2);
+    });
+
+    test('受控时钟推进超过退避上限后不再派发', async t => {
+        const { createPiExecutor } = await import('../src/conversation/executors/pi/index.js');
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const controller = new AbortController();
+        let attempts = 0;
+        const executor = createPiExecutor({ fetch: async () => {
+            attempts++;
+            return Response.json({ error: { message: 'slow' } }, { status: 429, headers: { 'retry-after': '600' } });
+        } });
+        let delay;
+        const task = executor.runTurn({ connection: { ...opts, ...budget, executor: 'pi', provider: 'openai-compatible', type: 'chat' },
+            signal: controller.signal, requestPlan: { type: 'auxiliary', messages: [{ role: 'user', content: '继续' }] },
+            onEvent(event) {
+                if (event.stage === 'waiting_retry') {
+                    delay = event.retryDelayMs;
+                    setImmediate(() => controller.abort());
+                }
+            } });
+        await assert.rejects(task);
+        assert.ok(delay > 0 && delay <= 10000);
+        t.mock.timers.tick(601000);
+        assert.equal(attempts, 1);
     });
 });

@@ -151,7 +151,7 @@ function parseSetCookies(headers) {
  * Stateful HTTP client with automatic Cookie jar and X-CSRF-Token refresh on 403.
  * @param {string} baseUrl
  */
-export function createHttpClient(baseUrl) {
+export function createHttpClient(baseUrl, { signal: lifetime } = {}) {
     const cookies = new Map();
     let csrfToken = '';
 
@@ -173,6 +173,7 @@ export function createHttpClient(baseUrl) {
     }
 
     async function refreshCsrfToken(signal) {
+        signal = AbortSignal.any([lifetime, signal, AbortSignal.timeout(15000)].filter(Boolean));
         const headers = {};
         const cookie = cookieHeader();
         if (cookie) headers.cookie = cookie;
@@ -220,8 +221,8 @@ export function createHttpClient(baseUrl) {
             method: upper,
             headers,
             body: ['GET', 'HEAD'].includes(upper) ? undefined : body,
-            signal: options.signal,
-            redirect: options.redirect ?? 'follow',
+            signal: AbortSignal.any([lifetime, options.signal, AbortSignal.timeout(30000)].filter(Boolean)),
+            redirect: options.redirect ?? 'error',
         });
         storeCookies(response.headers);
 
@@ -275,8 +276,30 @@ export function createHttpClient(baseUrl) {
         return res.data !== null ? res.data : res.text;
     }
 
+    async function eventsUntil(urlPath, predicate, timeout = 20000) {
+        const response = await fetch(new URL(urlPath, baseUrl), {
+            headers: { cookie: cookieHeader() }, redirect: 'error',
+            signal: AbortSignal.any([lifetime, AbortSignal.timeout(timeout)].filter(Boolean)),
+        });
+        if (!response.ok) throw new Error('Event stream unavailable');
+        let pending = '';
+        const events = [];
+        for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+            const frames = (pending + chunk).split('\n\n');
+            pending = frames.pop();
+            for (const frame of frames) {
+                const data = frame.split('\n').find(line => line.startsWith('data: '));
+                if (!data) continue;
+                const event = JSON.parse(data.slice(6));
+                events.push(event);
+                if (predicate(event)) return events;
+            }
+        }
+        throw new Error('Event stream ended early');
+    }
+
     return {
-        baseUrl,
+        baseUrl, eventsUntil,
         refreshCsrfToken,
         getCsrfToken: () => csrfToken,
         request: execute,
@@ -293,134 +316,151 @@ export function createHttpClient(baseUrl) {
 /**
  * Boot a completely isolated SillyTavern server.js instance in os.tmpdir().
  * Never touches 127.0.0.1:18001, ./data, or ~/.local/share/novel-continuation.
- * @param {{ startupTimeoutMs?: number, configOverrides?: object, env?: Record<string, string> }} [options]
+ * @param {{ startupTimeoutMs?: number, configOverrides?: object, signal?: AbortSignal, observe?: Function, env?: Record<string, string> }} [options]
  */
 export async function startIsolatedServer(options = {}) {
     const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'st-real-stack-'));
-    const dataRoot = path.join(tmpDir, 'data');
-    const configPath = path.join(tmpDir, 'config.yaml');
-    await fs.mkdir(dataRoot, { recursive: true });
+    let cleanup;
+    try {
+        options.signal?.throwIfAborted();
+        const dataRoot = path.join(tmpDir, 'data');
+        const configPath = path.join(tmpDir, 'config.yaml');
+        await fs.mkdir(dataRoot, { recursive: true });
 
-    const port = await findFreePort();
-    const configYaml = buildIsolatedConfigYaml(dataRoot, port, options.configOverrides);
-    await fs.writeFile(configPath, configYaml, 'utf8');
+        const port = await findFreePort();
+        const configYaml = buildIsolatedConfigYaml(dataRoot, port, options.configOverrides);
+        await fs.writeFile(configPath, configYaml, 'utf8');
 
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const args = [
-        path.join(REPO_ROOT, 'server.js'),
-        '--configPath', configPath,
-        '--dataRoot', dataRoot,
-        '--port', String(port),
-        '--listen=false',
-        '--enableIPv4=true',
-        '--enableIPv6=false',
-        '--browserLaunchEnabled=false',
-    ];
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const args = [
+            path.join(REPO_ROOT, 'server.js'),
+            '--configPath', configPath,
+            '--dataRoot', dataRoot,
+            '--port', String(port),
+            '--listen=false',
+            '--enableIPv4=true',
+            '--enableIPv6=false',
+            '--browserLaunchEnabled=false',
+        ];
 
-    const stdoutLines = [];
-    const stderrLines = [];
-    const pushLog = (list, chunk) => {
-        list.push(chunk.toString('utf8'));
-        if (list.length > 200) list.shift();
-    };
+        if (options.observe) args.unshift('--import', new URL('./live-preload.mjs', import.meta.url).href);
+        const stdoutLines = [];
+        const stderrLines = [];
+        const pushLog = (list, chunk) => {
+            list.push(chunk.toString('utf8'));
+            if (list.length > 200) list.shift();
+        };
 
-    const child = spawn(process.execPath, args, {
-        cwd: REPO_ROOT,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-            ...process.env,
-            NO_COLOR: '1',
-            ...(options.env ?? {}),
-        },
-    });
-    ACTIVE_SERVERS.add(child);
-
-    child.stdout.on('data', chunk => pushLog(stdoutLines, chunk));
-    child.stderr.on('data', chunk => pushLog(stderrLines, chunk));
-
-    let exited = false;
-    let exitCode = null;
-    let exitSignal = null;
-    const exitPromise = new Promise(resolve => {
-        child.once('exit', (code, signal) => {
-            exited = true;
-            exitCode = code;
-            exitSignal = signal;
-            ACTIVE_SERVERS.delete(child);
-            resolve({ code, signal });
+        const child = spawn(process.execPath, args, {
+            cwd: REPO_ROOT,
+            stdio: ['ignore', 'pipe', 'pipe', ...(options.observe ? ['ipc'] : [])],
+            env: {
+                ...process.env,
+                GROK_API_KEY: options.observe ? process.env.GROK_API_KEY : undefined,
+                NO_COLOR: '1',
+                ...(options.env ?? {}),
+            },
         });
-    });
+        ACTIVE_SERVERS.add(child);
+        if (options.observe) child.on('message', options.observe);
 
-    let closingPromise = null;
-    async function close() {
-        if (closingPromise) return closingPromise;
-        closingPromise = (async () => {
-            try {
-                if (!exited && child.pid) {
-                    child.kill('SIGTERM');
-                    const killer = setTimeout(() => {
-                        if (!exited) {
-                            try {
-                                child.kill('SIGKILL');
-                            } catch {
-                                // Ignore.
-                            }
-                        }
-                    }, 5000);
-                    killer.unref?.();
-                    await exitPromise;
-                    clearTimeout(killer);
-                }
-            } finally {
+        child.stdout.on('data', chunk => pushLog(stdoutLines, chunk));
+        child.stderr.on('data', chunk => pushLog(stderrLines, chunk));
+
+        let exited = false;
+        let exitCode = null;
+        let exitSignal = null;
+        const exitPromise = new Promise(resolve => {
+            child.once('error', () => { exited = true; resolve(); });
+            child.once('exit', (code, signal) => {
+                exited = true;
+                exitCode = code;
+                exitSignal = signal;
                 ACTIVE_SERVERS.delete(child);
-                await fs.rm(tmpDir, { recursive: true, force: true });
-            }
-        })();
-        return closingPromise;
-    }
+                resolve({ code, signal });
+            });
+        });
 
-    const deadline = Date.now() + startupTimeoutMs;
-    let healthy = false;
-    let lastError = '';
-    while (Date.now() < deadline) {
-        if (exited) {
-            const diag = `stdout:\n${stdoutLines.join('')}\nstderr:\n${stderrLines.join('')}`;
+        let closingPromise = null;
+        async function close() {
+            if (closingPromise) return closingPromise;
+            closingPromise = (async () => {
+                try {
+                    if (!exited && child.pid) {
+                        child.kill('SIGTERM');
+                        const killer = setTimeout(() => {
+                            if (!exited) {
+                                try {
+                                    child.kill('SIGKILL');
+                                } catch {
+                                // Ignore.
+                                }
+                            }
+                        }, 5000);
+                        killer.unref?.();
+                        await exitPromise;
+                        clearTimeout(killer);
+                    }
+                } finally {
+                    options.signal?.removeEventListener('abort', abort);
+                    ACTIVE_SERVERS.delete(child);
+                    await fs.rm(tmpDir, { recursive: true, force: true });
+                }
+            })();
+            return closingPromise;
+        }
+
+        const abort = () => { void close().catch(() => {}); };
+        cleanup = close;
+        options.signal?.addEventListener('abort', abort, { once: true });
+        const deadline = Date.now() + startupTimeoutMs;
+        let healthy = false;
+        let lastError = '';
+        while (Date.now() < deadline) {
+            options.signal?.throwIfAborted();
+            if (exited) {
+                const diag = `stdout:\n${stdoutLines.join('')}\nstderr:\n${stderrLines.join('')}`;
+                await close();
+                throw new Error(`Isolated server exited prematurely (code=${exitCode}, signal=${exitSignal})\n${diag}`);
+            }
+            try {
+                const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
+                if (res.ok) {
+                    healthy = true;
+                    break;
+                }
+                lastError = `HTTP ${res.status}`;
+            } catch (err) {
+                lastError = err?.message || String(err);
+            }
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
+
+        if (!healthy) {
+            const diag = `lastError=${lastError}\nstdout:\n${stdoutLines.join('')}\nstderr:\n${stderrLines.join('')}`;
             await close();
-            throw new Error(`Isolated server exited prematurely (code=${exitCode}, signal=${exitSignal})\n${diag}`);
+            throw new Error(`Isolated server failed to become healthy within ${startupTimeoutMs}ms\n${diag}`);
         }
-        try {
-            const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
-            if (res.ok) {
-                healthy = true;
-                break;
-            }
-            lastError = `HTTP ${res.status}`;
-        } catch (err) {
-            lastError = err?.message || String(err);
-        }
-        await new Promise(resolve => setTimeout(resolve, 150));
+
+        const client = createHttpClient(baseUrl, options);
+        await client.refreshCsrfToken();
+
+        return {
+            port,
+            baseUrl,
+            tmpDir,
+            dataRoot,
+            userDataRoot: path.join(dataRoot, 'default-user'),
+            configPath,
+            pid: child.pid,
+            client,
+            getLogs: () => ({ stdout: stdoutLines.join(''), stderr: stderrLines.join('') }),
+            close,
+        };
+    } catch (error) {
+        if (cleanup) await cleanup();
+        else await fs.rm(tmpDir, { recursive: true, force: true });
+        throw error;
     }
-
-    if (!healthy) {
-        const diag = `lastError=${lastError}\nstdout:\n${stdoutLines.join('')}\nstderr:\n${stderrLines.join('')}`;
-        await close();
-        throw new Error(`Isolated server failed to become healthy within ${startupTimeoutMs}ms\n${diag}`);
-    }
-
-    const client = createHttpClient(baseUrl);
-    await client.refreshCsrfToken();
-
-    return {
-        port,
-        baseUrl,
-        tmpDir,
-        dataRoot,
-        userDataRoot: path.join(dataRoot, 'default-user'),
-        configPath,
-        pid: child.pid,
-        client,
-        getLogs: () => ({ stdout: stdoutLines.join(''), stderr: stderrLines.join('') }),
-        close,
-    };
 }

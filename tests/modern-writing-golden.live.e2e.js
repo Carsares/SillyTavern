@@ -1,9 +1,14 @@
+/* global document, window */
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { startIsolatedServer } from './helpers/isolated-server.mjs';
+import { parseArgs } from './helpers/eval-gate.mjs';
+import { liveSession } from './helpers/live-session.mjs';
+import { connection, createStack } from './helpers/wave-stack.mjs';
+import { constantBook } from './fixtures/wave1/fixture.mjs';
+import { scanDirectoryForSecrets } from './helpers/eval-scorers.mjs';
 import {
     AUTHOR_BRIEF,
     FORBIDDEN_FOR_LINZHOU,
@@ -17,9 +22,10 @@ import {
 const AGENT_API = '/api/conversation/v1';
 const SCHEMA_VERSION = 1;
 const GROK_LIVE = process.env.GROK_LIVE === '1';
-const GROK_API_BASE = (process.env.GROK_API_BASE || 'http://127.0.0.1:8000/v1').replace(/\/$/, '');
+const options = parseArgs([]);
+const GROK_API_BASE = options.base;
 const GROK_API_KEY = process.env.GROK_API_KEY || '';
-const GROK_MODEL = process.env.GROK_MODEL || 'grok-4.7';
+const GROK_MODEL = options.model;
 
 const SYSTEM_CHROME = '/usr/bin/google-chrome-stable';
 const launchOptions = fs.existsSync(SYSTEM_CHROME) ? { executablePath: SYSTEM_CHROME } : {};
@@ -66,7 +72,7 @@ async function importCharacterPng(client, filename, buffer) {
     form.set('avatar', new File([buffer], filename, { type: 'image/png' }));
     form.set('file_type', 'png');
     const res = await client.postMultipart('/api/characters/import', form);
-    expect(res.status, `importCharacterPng(${filename}) failed: ${res.text}`).toBe(200);
+    expect(res.status, `importCharacterPng(${filename}) failed`).toBe(200);
     return `${res.data.file_name}.png`;
 }
 
@@ -75,14 +81,14 @@ async function importWorldbookJson(client, name, obj) {
     form.set('avatar', new File([JSON.stringify(obj)], `${name}.json`, { type: 'application/json' }));
     form.set('overwrite', 'true');
     const res = await client.postMultipart('/api/worldinfo/import', form);
-    expect(res.status, `importWorldbookJson(${name}) failed: ${res.text}`).toBe(200);
+    expect(res.status, `importWorldbookJson(${name}) failed`).toBe(200);
     return res.data.name;
 }
 
 test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zero Route Mock)', () => {
     test.skip(!GROK_LIVE, 'Set GROK_LIVE=1 and GROK_API_KEY to run L3 live browser golden journey.');
 
-    let server;
+    let server, session;
     let fixtures;
     let connectionId;
     let studioBook;
@@ -92,7 +98,8 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
             throw new Error('GROK_LIVE=1 requires GROK_API_KEY environment variable.');
         }
         fixtures = await buildRainLetterFixtures();
-        server = await startIsolatedServer();
+        session = await liveSession(options, process.env.GROK_FAST_MODEL);
+        server = await session.start();
 
         await importCharacterPng(server.client, 'linzhou.png', fixtures.pngs['linzhou.png']);
         await importCharacterPng(server.client, 'shenyao.png', fixtures.pngs['shenyao.png']);
@@ -108,7 +115,7 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
                 type: 'chat',
                 model: GROK_MODEL,
                 baseUrl: GROK_API_BASE,
-                apiKey: GROK_API_KEY,
+                apiKey: session.credential,
                 contextWindow: 131072,
                 inputLimit: 131072,
                 outputLimit: 8192,
@@ -116,12 +123,12 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
                 workingBudget: 65536,
             },
         });
-        expect(connRes.status, `Create live connection failed: ${connRes.text}`).toBe(201);
+        expect(connRes.status, 'Create live connection failed').toBe(201);
         connectionId = connRes.data.id;
     });
 
     test.afterAll(async () => {
-        await server?.close();
+        await session?.close();
     });
 
     test('Journey A: 建稿 → 严格视角 2 步演绎与中途干预 → 选区重写与撤销 → 核查发送内容零泄密', async ({ page }) => {
@@ -153,7 +160,7 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
         await page.getByLabel('严格角色视角').check();
         await page.getByLabel('公开简述').fill(PUBLIC_BRIEF);
         await page.getByRole('button', { name: '保存作品' }).click();
-        await expect(page.getByRole('button', { name: '保存作品' })).toBeDisabled({ timeout: 15_000 }).catch(() => {});
+        await expect(page.getByRole('button', { name: '保存作品' })).toBeDisabled({ timeout: 15_000 });
 
         // Switch to 导演 tab: run 2-step strict Lin Zhou directing with mid-run intervention.
         await page.getByRole('tab', { name: '导演', exact: true }).click();
@@ -209,19 +216,26 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
         await page.getByRole('tab', { name: '资料', exact: true }).click();
         await page.getByText('模型实际收到的内容', { exact: true }).click();
         await page.getByRole('button', { name: '读取发送记录' }).click();
-        const firstTurnItem = page.locator('[data-context-turn]').first();
+        const firstTurnItem = page.locator('[data-context="list"] [data-context-turn]').first();
         await expect(firstTurnItem).toBeVisible({ timeout: 15_000 });
         await firstTurnItem.click();
 
-        const detailText = await page.getByRole('region', { name: '发送内容' }).innerText();
-        expect(detailText.includes(GROK_API_KEY)).toBe(false);
-        // Check a direct Lin Zhou turn if available (second item if rewrite was latest).
-        const turnCount = await page.locator('[data-context-turn]').count();
-        if (turnCount >= 2) {
-            await page.locator('[data-context-turn]').nth(1).click();
-            const directDetail = await page.getByRole('region', { name: '发送内容' }).innerText();
-            for (const secret of [...FORBIDDEN_FOR_LINZHOU, GROK_API_KEY]) {
-                expect(directDetail.includes(secret), `Direct turn context leaked "${secret}"`).toBe(false);
+        const detail = page.getByRole('region', { name: '发送内容' });
+        expect(session.secrets.some(secret => !secret)).toBe(false);
+        const detailText = await detail.textContent();
+        expect(session.secrets.some(secret => detailText.includes(secret))).toBe(false);
+        const direct = page.locator('[data-context="list"] [data-context-turn]').filter({ hasText: '推进' });
+        await expect(direct).toHaveCount(2);
+        for (const item of await direct.all()) {
+            const id = await item.getAttribute('data-context-turn');
+            const loaded = page.waitForResponse(r => r.url().endsWith(AGENT_API + '/turns/' + id) && r.status() === 200);
+            await item.click();
+            await loaded;
+            await expect(detail).toContainText('推进');
+            const text = await detail.textContent();
+            expect(text.includes('林舟')).toBe(true);
+            for (const secret of [...FORBIDDEN_FOR_LINZHOU, ...session.secrets]) {
+                expect(text.includes(secret), 'Unexpected disclosure in direct context').toBe(false);
             }
         }
 
@@ -321,4 +335,105 @@ test.describe('L3 Playwright 真实隔离栈 + 真实 Grok2API 黄金旅程 (Zer
 
         telemetry.assertClean();
     });
+
+    for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+        test(`Journey D: 分层预设、阶段计时、停止重开、预算审计 ${viewport.width}×${viewport.height}`, async ({ page }) => {
+            test.setTimeout(360000);
+            const telemetry = attachTelemetry(page);
+            await page.setViewportSize(viewport);
+            const credentials = { apiKey: session.credential, model: GROK_MODEL, baseUrl: GROK_API_BASE };
+            const stack = await createStack(server, { ...credentials, workingBudget: 6000, book: constantBook(2, 6000),
+                title: '雨夜分层' + viewport.width, texts: [OPENING_SCENE_TEXT], actors: 1 });
+            const auxiliary = await connection(server.client, { ...credentials, model: process.env.GROK_FAST_MODEL || GROK_MODEL });
+            const workId = stack.initial.conversation.id;
+            const open = page.locator(`[data-writing-open="${workId}"]`);
+            const assistant = page.locator('[data-writing-field="assistant"]');
+            const progress = page.locator('[data-writing-progress]');
+            const warning = page.locator('[data-writing-budget]');
+            const step = page.locator('[data-director-action="step"]');
+            const stop = page.locator('[data-director-action="stop"]');
+            const manuscript = page.locator('[data-writing-field="text"]');
+            const save = page.getByRole('button', { name: '保存作品' });
+            const stage = /正在(?:连接|思考|写作|收尾|执行工具)|等待重试/;
+            async function inspect(label) {
+                expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0);
+                const dom = await page.evaluate(() => [document.body.innerText, ...Array.from(document.querySelectorAll('input,textarea,select'), el => el.value)]);
+                expect(dom.some(text => session.secrets.some(secret => text.includes(secret)))).toBe(false);
+                telemetry.assertClean();
+                const dir = process.env.L3_SHOTS_DIR;
+                if (!dir) return;
+                await fsPromises.mkdir(dir, { recursive: true });
+                const png = await page.screenshot({ animations: 'disabled', mask: [page.locator('input[type=password], [autocomplete*=password], [data-secret]')] });
+                expect(png.includes(Buffer.from(GROK_API_KEY))).toBe(false);
+                const file = path.join(dir, `journey-d-${viewport.width}-${label}.png`);
+                await fsPromises.writeFile(file, png, { mode: 0o600, flag: 'wx' });
+                try {
+                    expect((await scanDirectoryForSecrets(dir, session.secrets)).ok).toBe(true);
+                } catch (error) {
+                    await fsPromises.rm(file, { force: true });
+                    throw error;
+                }
+            }
+            async function begin() {
+                const accepted = page.waitForResponse(r => r.url().endsWith(stack.url + '/turns') && r.request().method() === 'POST' && r.status() === 202);
+                await step.click();
+                const id = (await (await accepted).json()).turnId;
+                expect(id).toBeTruthy();
+                await expect(progress).toHaveText(stage, { timeout: 60000 });
+                await expect(stop).toBeEnabled();
+                return id;
+            }
+            async function stopped() {
+                await expect(progress).toBeEmpty({ timeout: 15000 });
+                await expect(stop).toBeDisabled();
+                await page.evaluate(() => new Promise(resolve => window.setTimeout(resolve, 1250)));
+                await expect(progress).toBeEmpty();
+            }
+
+            await page.goto(server.baseUrl + '/modern/?view=writing');
+            await open.click();
+            await assistant.selectOption(auxiliary.id);
+            await page.getByRole('button', { name: '一键套用分层预设' }).click();
+            await expect(page.locator('[data-tier-changes]')).toContainText('辅助');
+            await save.click();
+            await expect(save).toBeDisabled();
+            await expect.poll(async () => (await stack.snapshot()).conversation.settings.writing.tiers?.assistantConnectionId).toBe(auxiliary.id);
+            await page.reload();
+            await open.click();
+            await expect(assistant).toHaveValue(auxiliary.id);
+            await expect(page.locator('[data-tier-kind="direct"]')).toHaveValue(stack.primary.id);
+            await expect(page.locator('[data-tier-kind="review"]')).toHaveValue(auxiliary.id);
+            await inspect('preset');
+            await page.getByRole('tab', { name: '导演', exact: true }).click();
+            await page.locator('[data-director-field="words"]').fill('1500');
+            const first = await begin();
+            const seconds = async () => Number((await progress.textContent()).match(/(\d+) 秒/)?.[1]);
+            const initial = await seconds();
+            await expect.poll(seconds, { timeout: 10000 }).toBeGreaterThan(initial);
+            await stop.click();
+            await stopped();
+            expect((await stack.poll(first)).status).toBe('stopped');
+            await expect(manuscript).toHaveValue(OPENING_SCENE_TEXT);
+            await expect(warning).toBeHidden();
+            await expect(page.locator('[data-director="live"]')).toBeHidden();
+            await expect(step).toBeEnabled();
+            await page.locator('[data-director-field="words"]').fill('350');
+            const second = await begin();
+            expect(second).not.toBe(first);
+            await expect(warning).toBeVisible({ timeout: 180000 });
+            await stopped();
+            const turn = await stack.read(second);
+            expect(turn.status).toBe('completed');
+            expect(turn.writingContext.omittedSummary.budget.world).toBeGreaterThan(0);
+            const audit = page.locator('[data-writing-audit]');
+            await expect(audit).toHaveAttribute('data-context-turn', second);
+            await audit.scrollIntoViewIfNeeded();
+            await inspect('budget');
+            const detail = page.waitForResponse(r => r.url().endsWith(AGENT_API + '/turns/' + second) && r.status() === 200);
+            await audit.click();
+            expect((await (await detail).json()).id).toBe(second);
+            await expect(page.getByRole('region', { name: '发送内容' })).toContainText('预算裁剪');
+            await inspect('audit');
+        });
+    }
 });

@@ -8,8 +8,12 @@ import { questionContent, parseQuestions } from '../public/modern/actions/writin
 import { newReviewSettings, runReview } from '../public/modern/actions/writing-review.js';
 import { applyRewrite, readRewrite, rewriteContent } from '../public/modern/actions/writing-rewrite.js';
 import { extractPrompt, parseExtraction } from '../public/shared/conversation/writing-extract.js';
-import { startIsolatedServer } from './helpers/isolated-server.mjs';
-import { startOpenAiStubServer } from './helpers/openai-stub-server.mjs';
+import { estimateTokens } from '../public/shared/conversation/tokens/index.js';
+import { parseArgs } from './helpers/eval-gate.mjs';
+import { liveSession } from './helpers/live-session.mjs';
+import { connection } from './helpers/wave-stack.mjs';
+import { holdout, budget, parameters } from './fixtures/wave1/fixture.mjs';
+import { median, scanDirectoryForSecrets } from './helpers/eval-scorers.mjs';
 import { auditExtractionQuotes, auditProseConstraints, auditSelectionRewriteDiff } from './helpers/eval-scorers.mjs';
 import {
     AUTHOR_BRIEF,
@@ -25,19 +29,18 @@ import {
 const AGENT_API = '/api/conversation/v1';
 const SCHEMA_VERSION = 1;
 
-const GROK_VCR_REPLAY = process.env.GROK_VCR_REPLAY || '';
-const GROK_VCR_RECORD = process.env.GROK_VCR_RECORD || '';
-const LIVE_ENABLED = process.env.GROK_LIVE === '1' || Boolean(GROK_VCR_REPLAY);
-
-const GROK_API_BASE = (process.env.GROK_API_BASE || 'http://127.0.0.1:8000/v1').replace(/\/$/, '');
+const LIVE_ENABLED = process.env.GROK_LIVE === '1';
+const options = parseArgs([]);
+const GROK_API_BASE = options.base;
+const GROK_MODEL = options.model;
+const GROK_FAST_MODEL = process.env.GROK_FAST_MODEL || '';
 const GROK_API_KEY = process.env.GROK_API_KEY || '';
-const GROK_MODEL = process.env.GROK_MODEL || 'grok-4.7';
 
 async function pollTurn(client, turnId, timeoutMs = 180_000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
         const res = await client.get(`${AGENT_API}/turns/${encodeURIComponent(turnId)}`);
-        assert.equal(res.status, 200, `GET /turns/${turnId} failed: ${res.text}`);
+        assert.equal(res.status, 200, `GET /turns/${turnId} failed`);
         if (['completed', 'failed', 'stopped', 'interrupted'].includes(res.data?.status)) {
             return res.data;
         }
@@ -51,7 +54,7 @@ async function importCharacterPng(client, filename, buffer) {
     form.set('avatar', new File([buffer], filename, { type: 'image/png' }));
     form.set('file_type', 'png');
     const res = await client.postMultipart('/api/characters/import', form);
-    assert.equal(res.status, 200, `importCharacterPng(${filename}) failed: ${res.text}`);
+    assert.equal(res.status, 200, `importCharacterPng(${filename}) failed`);
     return `${res.data.file_name}.png`;
 }
 
@@ -60,15 +63,15 @@ async function importWorldbookJson(client, name, obj) {
     form.set('avatar', new File([JSON.stringify(obj)], `${name}.json`, { type: 'application/json' }));
     form.set('overwrite', 'true');
     const res = await client.postMultipart('/api/worldinfo/import', form);
-    assert.equal(res.status, 200, `importWorldbookJson(${name}) failed: ${res.text}`);
+    assert.equal(res.status, 200, `importWorldbookJson(${name}) failed`);
     return res.data.name;
 }
 
 function summarizeMetrics(taskName, startedAt, turn) {
     const durationMs = Date.now() - startedAt;
     const contentLen = (turn.content || '').length;
-    const reasoningLen = (turn.reasoning || '').length;
-    const thinkingRatio = contentLen + reasoningLen > 0 ? Number((reasoningLen / (contentLen + reasoningLen)).toFixed(3)) : 0;
+    const reasoningLen = turn.reasoning?.length ?? null;
+    const thinkingRatio = reasoningLen !== null && contentLen + reasoningLen > 0 ? Number((reasoningLen / (contentLen + reasoningLen)).toFixed(3)) : null;
     const usage = turn.usage ?? {};
     return {
         task: taskName,
@@ -85,7 +88,7 @@ function summarizeMetrics(taskName, startedAt, turn) {
 
 describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试', { skip: !LIVE_ENABLED }, () => {
     let server;
-    let vcrProxy;
+    let session;
     let fixtures;
     let connectionId;
     let workId;
@@ -95,11 +98,13 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
     let characters;
     const metrics = [];
 
-    async function runWritingTurn({ kind, content, actorId = undefined, targetWorkId = workId, targetSceneId = sceneId }) {
+    async function runWritingTurn({ kind, content, actorId = undefined, targetWorkId = workId, targetSceneId = sceneId, override, expectedModel = GROK_MODEL }) {
         const snap = await server.client.get(`${AGENT_API}/conversations/${targetWorkId}`);
         assert.equal(snap.status, 200);
         const rev = snap.data.conversation.contentRevision;
         const startedAt = Date.now();
+        const begin = server.wire.length;
+        const statusIndex = server.statuses.length;
 
         const accepted = await server.client.post(`${AGENT_API}/conversations/${targetWorkId}/turns`, {
             schemaVersion: SCHEMA_VERSION,
@@ -109,20 +114,28 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
             content,
             writingTask: {
                 kind,
-                sceneId: targetSceneId,
+                sceneId: targetSceneId, connectionId: override,
                 ...(actorId ? { actorId } : {}),
             },
         });
-        assert.equal(accepted.status, 202, `Start ${kind} turn failed: ${accepted.text}`);
+        assert.equal(accepted.status, 202, `Start ${kind} turn failed`);
 
-        const turn = await pollTurn(server.client, accepted.data.turnId);
+        const id = accepted.data.turnId;
+        const events = await server.client.eventsUntil(AGENT_API + '/conversations/' + targetWorkId + '/events?after=' + accepted.data.eventCursor,
+            e => e.turnId === id && ['text.delta', 'turn.completed', 'turn.failed', 'turn.stopped'].includes(e.type), 180000);
+        const firstTextMs = events.at(-1).type === 'text.delta' ? Date.now() - startedAt : null;
+        const turn = await pollTurn(server.client, id);
         const stat = summarizeMetrics(kind, startedAt, turn);
+        const requests = server.wire.slice(begin);
+        assert.ok(requests.length && requests.every(body => body.model === expectedModel), 'Unexpected model routing');
+        Object.assign(stat, { model: expectedModel, firstTextMs, http429: server.statuses.slice(statusIndex).filter(s => s === 429).length });
         metrics.push(stat);
+        assert.notEqual(turn.finishReason, 'length');
 
-        assert.equal(turn.status, 'completed', `${kind} turn failed: ${JSON.stringify(turn.error)}`);
+        assert.equal(turn.status, 'completed', `${kind} turn failed`);
         assert.ok(typeof turn.content === 'string' && turn.content.trim().length > 0, `${kind} returned empty content`);
         if (GROK_API_KEY) {
-            assert.equal(JSON.stringify(turn).includes(GROK_API_KEY), false, `${kind} turn response leaked GROK_API_KEY`);
+            assert.equal(session.secrets.some(secret => JSON.stringify(turn).includes(secret)), false, `${kind} turn response leaked GROK_API_KEY`);
         }
         return turn;
     }
@@ -140,33 +153,14 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
             title: WORK_TITLE,
             settings: { writing },
         });
-        assert.equal(res.status, 200, `updateSceneText failed: ${res.text}`);
+        assert.equal(res.status, 200, 'updateSceneText failed');
         return res.data.conversation.settings.writing;
     }
 
     before(async () => {
-        if (!GROK_VCR_REPLAY && !GROK_API_KEY) {
-            throw new Error('GROK_LIVE=1 requires GROK_API_KEY environment variable (never hardcode keys in files).');
-        }
-
+        session = await liveSession(options, GROK_FAST_MODEL);
         fixtures = await buildRainLetterFixtures();
-        server = await startIsolatedServer();
-
-        let effectiveBaseUrl = GROK_API_BASE;
-        let effectiveKey = GROK_API_KEY || 'vcr-replay-placeholder';
-
-        if (GROK_VCR_REPLAY) {
-            vcrProxy = await startOpenAiStubServer({ mode: 'replay', vcrPath: GROK_VCR_REPLAY });
-            effectiveBaseUrl = vcrProxy.baseUrl;
-        } else if (GROK_VCR_RECORD) {
-            vcrProxy = await startOpenAiStubServer({
-                mode: 'record',
-                vcrPath: GROK_VCR_RECORD,
-                upstreamBaseUrl: GROK_API_BASE,
-                upstreamApiKey: GROK_API_KEY,
-            });
-            effectiveBaseUrl = vcrProxy.baseUrl;
-        }
+        server = await session.start();
 
         const linzhouAvatar = await importCharacterPng(server.client, 'linzhou.png', fixtures.pngs['linzhou.png']);
         const shenyaoAvatar = await importCharacterPng(server.client, 'shenyao.png', fixtures.pngs['shenyao.png']);
@@ -180,9 +174,9 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
                 provider: 'openai-compatible',
                 executor: 'pi',
                 type: 'chat',
-                model: GROK_MODEL,
-                baseUrl: effectiveBaseUrl,
-                apiKey: effectiveKey,
+                model: GROK_MODEL, parameters,
+                baseUrl: GROK_API_BASE,
+                apiKey: session.credential,
                 contextWindow: 131072,
                 inputLimit: 131072,
                 outputLimit: 8192,
@@ -190,7 +184,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
                 workingBudget: 65536,
             },
         });
-        assert.equal(connRes.status, 201, `Create live connection failed: ${connRes.text}`);
+        assert.equal(connRes.status, 201, 'Create live connection failed');
         connectionId = connRes.data.id;
 
         sceneId = `scene-${randomUUID().slice(0, 8)}`;
@@ -207,7 +201,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
                 activeSceneId: sceneId,
             },
         });
-        assert.equal(createRes.status, 201, `Create live work failed: ${createRes.text}`);
+        assert.equal(createRes.status, 201, 'Create live work failed');
         workId = createRes.data.conversationId;
 
         const snap = await server.client.get(`${AGENT_API}/conversations/${workId}`);
@@ -220,14 +214,19 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
     });
 
     after(async () => {
-        if (metrics.length) {
-            console.log('\n[L2 Live Contract Metrics]', JSON.stringify(metrics, null, 2));
-        }
-        await server?.close();
-        await vcrProxy?.close();
-        if (GROK_VCR_RECORD && GROK_API_KEY) {
-            const raw = await fs.readFile(GROK_VCR_RECORD, 'utf8');
-            assert.equal(raw.includes(GROK_API_KEY), false, 'Recorded VCR cassette leaked GROK_API_KEY!');
+        try {
+            if (!server) return;
+            const dir = await fs.mkdtemp(server.tmpDir + '/artifacts-');
+            await fs.writeFile(dir + '/metrics.json', JSON.stringify(metrics));
+            for (const [file, url] of [['resources', '/resources'], ['traces', '/conversations/' + workId + '/traces']]) {
+                const res = await server.client.get(AGENT_API + url);
+                assert.ok(res.ok && !res.text.includes(GROK_API_KEY));
+                await fs.writeFile(dir + '/' + file + '.json', res.text);
+            }
+            assert.ok((await scanDirectoryForSecrets(dir, session.secrets)).ok);
+            console.log('[L2]', JSON.stringify(metrics));
+        } finally {
+            await session?.close();
         }
     });
 
@@ -252,7 +251,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
             forbidOptions: true,
             forbidOpenLetter: true,
         });
-        assert.equal(proseAudit.ok, true, `direct prose constraint failed: ${JSON.stringify(proseAudit)}`);
+        assert.equal(proseAudit.ok, true, 'direct prose constraint failed');
     });
 
     test('2/8 compose: 短篇一次成篇契约', async () => {
@@ -275,7 +274,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
             minHanChars: 120,
             forbidOptions: true,
         });
-        assert.equal(proseAudit.ok, true, `compose prose constraint failed: ${JSON.stringify(proseAudit)}`);
+        assert.equal(proseAudit.ok, true, 'compose prose constraint failed');
     });
 
     test('3/8 plan: 人物调度 JSON 输出与真实 readPlan 解析契约', async () => {
@@ -294,7 +293,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
         });
         const turn = await runWritingTurn({ kind: 'plan', content: prompt });
         const parsed = readPlan(turn.content, characters, [linzhouId, shenyaoId]);
-        assert.ok(parsed.stop === true || Boolean(parsed.actor?.id), `Unexpected readPlan output: ${JSON.stringify(parsed)}`);
+        assert.ok(parsed.stop === true || Boolean(parsed.actor?.id), 'Unexpected readPlan output: ');
     });
 
     test('4/8 rewrite: 选区局部重写与真实 readRewrite / applyRewrite 契约', async () => {
@@ -311,7 +310,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
         const replacement = readRewrite(turn.content, SELECTION_REWRITE_TARGET);
         const afterText = applyRewrite(SELECTION_REWRITE_DRAFT, range, replacement);
         const diffAudit = auditSelectionRewriteDiff(SELECTION_REWRITE_DRAFT, afterText, range);
-        assert.equal(diffAudit.ok, true, `rewrite diff audit failed: ${JSON.stringify(diffAudit)}`);
+        assert.equal(diffAudit.ok, true, 'rewrite diff audit failed');
     });
 
     test('5/8 review + 6/8 revise: 审稿与局部返修走通真实 runReview 状态机', async () => {
@@ -354,7 +353,7 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
         const exTurn = await runWritingTurn({ kind: 'extract', content: exPrompt });
         const extracted = parseExtraction(exTurn.content, fixtures.excerptText, { partial: true });
         const quoteAudit = auditExtractionQuotes(fixtures.excerptText, extracted);
-        assert.equal(quoteAudit.ok, true, `extract quote audit failed: ${JSON.stringify(quoteAudit)}`);
+        assert.equal(quoteAudit.ok, true, 'extract quote audit failed');
 
         // research
         await updateSceneText(OPENING_SCENE_TEXT);
@@ -370,5 +369,58 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
             assert.equal(traces.text.includes(GROK_API_KEY), false, 'Traces leaked GROK_API_KEY');
             assert.equal(resources.text.includes(GROK_API_KEY), false, 'Resources leaked GROK_API_KEY');
         }
+    });
+    test('两档路由，同材料三对对照，单模型不推断提速', async () => {
+        const paired = GROK_FAST_MODEL && GROK_FAST_MODEL !== GROK_MODEL;
+        if (!paired) {
+            metrics.push({ task: 'tier-latency', status: '未验证', pairs: 0 });
+            return;
+        }
+        const fast = await connection(server.client, { baseUrl: GROK_API_BASE, apiKey: session.credential, model: GROK_FAST_MODEL });
+        const { conversation } = await server.client.apiFetch(AGENT_API + '/conversations/' + workId);
+        const writing = conversation.settings.writing;
+        writing.tiers = { assistantConnectionId: fast.id, overrides: {} };
+        await server.client.apiFetch(AGENT_API + '/conversations/' + workId + '/commands', { body: {
+            schemaVersion: 1, type: 'conversation.configure', title: WORK_TITLE, settings: { writing },
+            expectedContentRevision: conversation.contentRevision,
+        } });
+        await runWritingTurn({ kind: 'direct', content: '续写一句。' });
+        const content = '将下文概括成一句中文。\n' + OPENING_SCENE_TEXT;
+        for (let pair = 1; pair <= 3; pair++) {
+            const order = pair % 2 ? [false, true] : [true, false];
+            for (const auxiliary of order) {
+                await runWritingTurn({ kind: 'summarize', content, override: auxiliary ? undefined : connectionId,
+                    expectedModel: auxiliary ? GROK_FAST_MODEL : GROK_MODEL });
+                metrics.at(-1).pair = pair;
+            }
+        }
+        const pairs = metrics.filter(m => m.pair);
+        assert.equal(pairs.length, 6);
+        const times = model => metrics.filter(m => m.pair && m.model === model).map(m => m.durationMs);
+        metrics.push({ task: 'tier-latency', pairs: 3, primaryMedianMs: median(times(GROK_MODEL)), auxiliaryMedianMs: median(times(GROK_FAST_MODEL)) });
+    });
+
+    test('固定中文留出集，真实 usage 与原 UTF-8 误差中位数', async () => {
+        const samples = [];
+        for (const text of holdout) {
+            await updateSceneText(text);
+            const turn = await runWritingTurn({ kind: 'direct', content: '承接下文写一句。\n' + text });
+            const ctx = turn.writingContext;
+            const usage = turn.usage.inputTokens;
+            assert.equal(ctx.calibration.calibrated, true);
+            assert.ok(Number.isSafeInteger(usage) && usage > 0 && !turn.usage.estimated);
+            assert.ok(!ctx.truncated && ctx.budget.safetyTokens > 0 && metrics.at(-1).firstTextMs !== null);
+            const legacy = estimateTokens({ messages: ctx.messages.map(({ role, content }) => ({ role, content })), tools: [] });
+            assert.ok(usage <= ctx.budget.hardInputBudget && usage + budget.maxOutputTokens + ctx.budget.safetyTokens <= budget.contextWindow);
+            assert.ok(ctx.estimatedTokens <= ctx.budget.workingBudget);
+            const stat = metrics.at(-1);
+            Object.assign(stat, { chars: text.length, estimated: ctx.estimatedTokens, legacy, safety: ctx.budget.safetyTokens,
+                error: Math.abs(ctx.estimatedTokens - usage), legacyError: Math.abs(legacy - usage) });
+            samples.push(stat);
+        }
+        const calibrated = median(samples.map(s => s.error));
+        const legacy = median(samples.map(s => s.legacyError));
+        metrics.push({ task: 'median-absolute-error', calibrated, legacy });
+        assert.ok(calibrated < legacy);
     });
 });
