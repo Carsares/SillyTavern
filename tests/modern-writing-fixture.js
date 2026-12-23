@@ -83,17 +83,70 @@ async function prepareSources(root, fixture) {
     const directories = { root, characters: join(root, 'characters'), worlds: join(root, 'worlds') };
     await mkdir(directories.characters);
     await mkdir(directories.worlds);
-    for (const { avatar, data } of fixture.characters) {
+    async function updateCharacter(avatar, patch) {
+        const character = fixture.characters.find(item => item.avatar === avatar);
+        assert.ok(character && !/[\\/]/.test(avatar), 'Expected a fixture avatar');
+        const data = { ...character.data, ...patch };
         const card = writeCard(pixel, JSON.stringify({ spec: 'chara_card_v2', data }));
         await writeFile(join(directories.characters, avatar), card);
+        Object.assign(character, { name: data.name, description: data.description, data });
+        fixture.characterDetails[avatar] = character;
     }
+    async function updateWorldbook(name, entries) {
+        assert.ok(books.includes(name), 'Expected a fixture worldbook');
+        await writeFile(join(directories.worlds, `${name}.json`), JSON.stringify({ entries }));
+    }
+    for (const { avatar } of fixture.characters) await updateCharacter(avatar, {});
     for (const name of books) {
         const entry = { key: ['灯塔'], content: `${name}的灯塔`, position: 1, use_regex: name === '正则词条' };
         if (name === '潮汐表') Object.assign(entry, { sticky: 2, cooldown: 3 });
-        await writeFile(join(directories.worlds, `${name}.json`), JSON.stringify({ entries: { 0: entry } }));
+        await updateWorldbook(name, { 0: entry });
     }
     await writeFile(join(root, 'settings.json'), JSON.stringify(fixture.settings));
-    return directories;
+    return { directories, updateCharacter, updateWorldbook };
+}
+
+// Opt in only for workshop tests. Accept simple synthetic JSON filenames and never
+// overwrite a source. The real workspace projection reads the resulting PNG/JSON.
+async function allowMaterialImports(page, origin, fixture, directories) {
+    // Worldbook import reloads the account. Keep the same synthetic identity across responses.
+    fixture.me.handle = 'writing-lab';
+    const filename = /^([\p{L}\p{N}_-]{1,64})\.json$/u;
+    const post = (path, handler) => page.route(origin + '/api/' + path, route =>
+        route.request().method() === 'POST' ? handler(route, route.request()) : route.fallback());
+    await post('characters/chats', route => route.fulfill({ json: [] }));
+    await post('files/sanitize-filename', (route, request) => {
+        const { fileName } = request.postDataJSON();
+        return route.fulfill({ json: { fileName: filename.test(fileName) ? fileName : '' } });
+    });
+    await post('worldinfo/get', async (route, request) => {
+        const { name } = request.postDataJSON();
+        if (!fixture.worldbooks.some(item => item.file_id === name)) return route.fulfill({ status: 404 });
+        return route.fulfill({ json: JSON.parse(await readFile(join(directories.worlds, name + '.json'), 'utf8')) });
+    });
+    for (const kind of ['characters', 'worldinfo']) {
+        await post(kind + '/import', async (route, request) => {
+            const form = await new Response(request.postDataBuffer(), { headers: request.headers() }).formData();
+            const file = form.get('avatar');
+            const name = filename.exec(file?.name)?.[1];
+            if (!name || file.size > 1024 * 1024) return route.fulfill({ status: 400 });
+            const raw = await file.text();
+            const { data, entries } = JSON.parse(raw);
+            if (kind === 'characters') {
+                if (data?.name !== name) return route.fulfill({ status: 400 });
+                const avatar = name + '.png';
+                if (fixture.characters.some(item => item.avatar === avatar)) return route.fulfill({ status: 409 });
+                await writeFile(join(directories.characters, avatar), writeCard(pixel, raw), { flag: 'wx' });
+                fixture.characters.push({ avatar, name, description: data.description, data });
+                return route.fulfill({ json: { file_name: name } });
+            }
+            if (!entries) return route.fulfill({ status: 400 });
+            if (fixture.worldbooks.some(item => item.file_id === name)) return route.fulfill({ status: 409 });
+            await writeFile(join(directories.worlds, file.name), raw, { flag: 'wx' });
+            fixture.worldbooks.push({ file_id: name, name });
+            return route.fulfill({ json: { name } });
+        });
+    }
 }
 
 function createWritingServer(directories, services) {
@@ -127,7 +180,7 @@ export const test = base.extend({
                 worldbooks: books.map(name => ({ file_id: name, name: name === '航线图' ? '北海航线' : name })),
                 settingsBundle: { world_names: books },
             });
-            const directories = await prepareSources(root, fixture);
+            const { directories, updateCharacter, updateWorldbook } = await prepareSources(root, fixture);
             const errors = [];
             const model = createWritingModel(errors);
             services = createConversationServices({
@@ -141,7 +194,7 @@ export const test = base.extend({
             await once(server, 'listening');
             const origin = `http://127.0.0.1:${server.address().port}`;
             const appOrigin = new URL(baseURL).origin;
-            const requests = { previews: [], creates: [], imports: [], exports: [], commands: [], opens: [], turns: [], reads: [], completed: [], stops: [] };
+            const requests = { previews: [], rebinds: [], contexts: [], creates: [], imports: [], exports: [], commands: [], opens: [], turns: [], reads: [], completed: [], stops: [] };
             let loseCreateResponse = false;
             page.on('pageerror', error => errors.push(error.message));
             page.on('response', response => {
@@ -167,6 +220,8 @@ export const test = base.extend({
                 const path = pathname.slice(api.length);
                 const readTurn = request.method() === 'GET' && /^\/turns\/[^/]+$/.test(path);
                 if (request.method() === 'GET' && /^\/conversations\/[^/]+$/.test(path)) requests.opens.push(path.split('/').pop());
+                else if (request.method() === 'GET' && /^\/conversations\/[^/]+\/writing-contexts$/.test(path)) requests.contexts.push(path + search);
+                else if (request.method() === 'POST' && path === '/workspace/writing/rebind') requests.rebinds.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/preview') requests.previews.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/create') requests.creates.push(request.postDataJSON());
                 else if (request.method() === 'POST' && path === '/workspace/writing/import') requests.imports.push(request.postDataJSON());
@@ -188,7 +243,8 @@ export const test = base.extend({
                 await route.fulfill({ response });
             });
             await use({
-                store: services.store, requests, model,
+                store: services.store, requests, model, updateCharacter, updateWorldbook,
+                allowMaterialImports: () => allowMaterialImports(page, appOrigin, fixture, directories),
                 addAgentConnection: (name, modelId) => addAgentConnection(services.resources, name, modelId),
                 configureWorkspaceModel: () => configureWorkspaceModel(root, fixture.settings),
                 loseNextCreateResponse: () => { loseCreateResponse = true; },

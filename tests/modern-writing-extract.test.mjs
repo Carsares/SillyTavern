@@ -386,20 +386,28 @@ test('加载纯文本支持 UTF-8、UTF-16 与 GBK，拒绝二进制、超限与
 
 test('真实酒馆导入接口接受导出格式，回读可认领，且从不覆盖', { timeout: 60000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'st-writing-extract-'));
+    const originalFetch = globalThis.fetch;
+    const dataRoot = Object.getOwnPropertyDescriptor(globalThis, 'DATA_ROOT');
     let server;
     let cache;
     t.after(async () => {
-        cache?.dispose();
-        delete globalThis.DATA_ROOT;
-        server?.closeAllConnections();
-        if (server?.listening) await new Promise(resolve => server.close(resolve));
-        await rm(root, { recursive: true, force: true });
+        try {
+            server?.closeAllConnections();
+            if (server?.listening) await new Promise(resolve => server.close(resolve));
+            cache?.dispose();
+        } finally {
+            globalThis.fetch = originalFetch;
+            if (dataRoot) Object.defineProperty(globalThis, 'DATA_ROOT', dataRoot);
+            else delete globalThis.DATA_ROOT;
+            await rm(root, { recursive: true, force: true });
+        }
     });
     const directories = Object.fromEntries(['characters', 'worlds', 'chats', 'uploads', 'thumbnailsAvatar'].map(name => [name, join(root, name)]));
     for (const path of Object.values(directories)) await mkdir(path);
     const { setConfigFilePath } = await import('../src/util.js');
     setConfigFilePath(new URL('../default/config.yaml', import.meta.url).pathname);
     globalThis.DATA_ROOT = root;
+    await import('../src/fetch-patch.js');
     const characters = await import('../src/endpoints/characters.js');
     cache = characters.diskCache;
     const worlds = await import('../src/endpoints/worldinfo.js');
@@ -436,6 +444,13 @@ test('真实酒馆导入接口接受导出格式，回读可认领，且从不�
         assert.equal(await actions.importBook(library, '雾港-设定', book, importFile), '雾港-设定');
     }
     assert.deepEqual(await readdir(directories.characters), ['林舟.png']);
+    // 只比较 PNG 像素压缩流，避免把原图兜底时写入的卡片元数据误当成重新编码。
+    const { default: chunks } = await import('png-chunks-extract');
+    const { DEFAULT_AVATAR_PATH } = await import('../src/constants.js');
+    const pixels = async path => Buffer.concat(chunks(await readFile(path)).filter(chunk => chunk.name === 'IDAT').map(chunk => chunk.data));
+    const encoded = await pixels(join(directories.characters, '林舟.png'));
+    assert.ok(encoded.length > 0);
+    assert.ok(!encoded.equals(await pixels(DEFAULT_AVATAR_PATH)), '导入应通过本地 WASM 重新编码头像');
     assert.deepEqual(await readdir(directories.worlds), ['雾港-设定.json']);
     const library = await actions.extractLibrary();
     await assert.rejects(actions.importCard(library, cardFile(lin)), /同名/);
@@ -455,9 +470,13 @@ test('真实酒馆导入接口接受导出格式，回读可认领，且从不�
     assert.equal(await flaky.importCard(await flaky.extractLibrary(), other), '沈遥.png');
     // 在酒馆里收藏并原样保存只会补默认字段，仍是同一张卡。
     const merge = async extensions => assert.ok((await fetch(base + '/api/characters/merge-attributes', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ avatar: '沈遥.png', data: { extensions } }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ avatar: '沈遥.png', fav: extensions.fav, data: { extensions } }),
     })).ok);
     await merge({ fav: true, talkativeness: 0.5, world: '', depth_prompt: { prompt: '', depth: 4, role: 'system' } });
+    const { read } = await import('../src/character-card-parser.js');
+    const favorite = JSON.parse(read(await readFile(join(directories.characters, '沈遥.png'))));
+    assert.equal(favorite.fav, true);
+    assert.equal(favorite.data.extensions.fav, true);
     assert.equal(await actions.importCard(await actions.extractLibrary(), other), '沈遥.png');
     await merge({ world: '雾港-设定' });
     await assert.rejects(actions.importCard(await actions.extractLibrary(), other), /同名/);
