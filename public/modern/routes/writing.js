@@ -25,6 +25,46 @@ const progress = {
 };
 const tabs = ['sources', 'director', 'review', 'workflow', 'research', 'timeline'];
 
+// execCommand 不会像键盘输入那样滚动到光标。文中插入时按相同的软换行宽度量到光标为止。
+function revealInsertion(editor) {
+    const end = editor.selectionEnd;
+    if (end === editor.textLength) {
+        editor.scrollTop = editor.scrollHeight;
+        return;
+    }
+    const measure = editor.cloneNode(false);
+    measure.removeAttribute('data-writing-field');
+    measure.style.cssText = 'position:absolute; visibility:hidden; height:0';
+    measure.style.width = getComputedStyle(editor).width;
+    measure.value = editor.value.slice(0, end);
+    editor.after(measure);
+    const height = measure.scrollHeight;
+    measure.remove();
+    editor.scrollTop = height - editor.clientHeight;
+}
+
+// Chromium 的 insertText 会逐段排版、派发 input。剪贴板的 insertFromPaste 已经整批处理。
+function insertManuscript(event) {
+    const { currentTarget: editor, data, inputType } = event;
+    if (inputType !== 'insertText' || !event.isTrusted || event.isComposing || !event.cancelable || event.defaultPrevented) return;
+    const minBreaks = 64;
+    if (!data || data.length < minBreaks || data.split('\n', minBreaks + 1).length <= minBreaks || data.includes('\0')) return;
+    const doc = editor.ownerDocument;
+    if (doc.activeElement !== editor || editor.readOnly || editor.matches(':disabled') || !navigator.userAgent.includes('Chrome/')) return;
+
+    // 用一次原生编辑保留撤销栈和选区。正文只传转义后的纯文本，末尾空行需占位才能在重做后继续输入。
+    const text = data.replace(/\r\n?/g, '\n');
+    const fragment = escapeHtml(text) + (text.endsWith('\n') ? '<br>' : '');
+    try {
+        if (!doc.execCommand?.('insertHTML', false, fragment)) return;
+    } catch {
+        // 浏览器禁用该命令时保留默认输入。
+        return;
+    }
+    event.preventDefault();
+    revealInsertion(editor);
+}
+
 export function createWritingRoute(ctx) {
     let session;
     let account;
@@ -136,11 +176,28 @@ function createWorkspace(ctx, ownerDocument) {
     let listRequest;
     let connectionLoading = false;
     let connectionError = '';
-    const headerSize = typeof ResizeObserver === 'function' ? new ResizeObserver(([entry]) => {
-        if (entry.target === find('.writing-editor-head')) {
-            page.style.setProperty('--writing-head-height', `${Math.ceil(entry.target.getBoundingClientRect().height)}px`);
+    let manuscriptHeight = 0;
+    const editorSize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+        for (const { target } of entries) {
+            if (target === find('.writing-editor-head')) {
+                const head = target.getBoundingClientRect();
+                const actions = target.querySelector('.row-actions').getBoundingClientRect();
+                // 矮屏单栏在两行间隙的中点吸顶，标题和连接换行时也能完整滚出。
+                const gap = parseFloat(getComputedStyle(target).rowGap);
+                page.style.setProperty('--writing-head-height', `${Math.ceil(head.height)}px`);
+                page.style.setProperty('--writing-actions-offset', `${Math.ceil(head.top - actions.top + gap / 2)}px`);
+            } else if (target === field('text')) {
+                const previous = manuscriptHeight;
+                manuscriptHeight = target.clientHeight;
+                if (previous > manuscriptHeight && window.matchMedia(shortScreen).matches) {
+                    keepCaretVisible(target, previous);
+                }
+            }
         }
     }) : null;
+    // 与 writing.css 的矮屏布局使用同一条件。
+    const shortScreen = '(max-height: 500px)';
+    if (editorSize) window.addEventListener('resize', revealManuscript);
     let previousBanner;
     let characters;
     let books;
@@ -182,11 +239,50 @@ function createWorkspace(ctx, ownerDocument) {
     // 未保存的修改、未处理的生成和审修结果共用一个离开提示。
     function guardUnload() {
         rebind.status();
+        showCandidate();
         const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
         else window.removeEventListener('beforeunload', beforeUnload);
+    }
+
+    // 保存状态只针对正文。候选尚未采纳时在旁边单独标明，内容不变时不写入。
+    function showCandidate() {
+        const badge = find('[data-writing-candidate]');
+        if (!badge) return;
+        const places = [director.candidate && '导演', review.candidate && '审稿', workflow.candidate && '流程'].filter(Boolean);
+        const text = places.length ? `候选未入稿 · ${places.join('、')}` : '';
+        if (badge.textContent === text) return;
+        badge.textContent = text;
+        badge.hidden = !text;
+    }
+
+    // 仅跟随缩小前可见的光标，保留手动滚动到别处的阅读位置和选区。
+    function keepCaretVisible(text, previousHeight) {
+        const end = text.selectionEnd;
+        if (text !== ownerDocument.activeElement || text.selectionStart !== end) return;
+        if (end === text.textLength) {
+            // 末尾是换行时，折叠的 Range 可能返回上一行的位置。
+            const style = getComputedStyle(text);
+            const inset = parseFloat(style.paddingBottom) + (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2;
+            const bottom = text.scrollHeight - text.scrollTop - inset;
+            if (bottom > text.clientHeight && bottom <= previousHeight) text.scrollTop = text.scrollHeight;
+            return;
+        }
+        const caret = text.createValueRange?.(end, end);
+        if (!caret) return;
+        const bottom = caret.getBoundingClientRect().bottom - text.getBoundingClientRect().top;
+        if (bottom > text.clientHeight && bottom <= previousHeight + 1) {
+            text.scrollTop += Math.ceil(bottom - text.clientHeight);
+        }
+    }
+
+    // 矮屏上正文可能只露出一条边。已经完整可见时页面不动。
+    function revealManuscript() {
+        if (state.route !== 'writing' || !view.draft?.id || !window.matchMedia(shortScreen).matches) return;
+        const text = field('text');
+        if (text === ownerDocument.activeElement) text.closest('.writing-manuscript').scrollIntoView({ block: 'nearest', behavior: 'instant' });
     }
 
     function setDirty(value) {
@@ -353,7 +449,7 @@ function createWorkspace(ctx, ownerDocument) {
         director.setWork(null);
         picker.update(null);
         Object.assign(view, { draft: null, error: '', conflict: false, remote: null, preview: null });
-        headerSize?.disconnect();
+        editorSize?.disconnect();
         page.innerHTML = renderWritingList(ctx);
         if (view.works.length) showWorks();
         void loadWorks();
@@ -467,15 +563,18 @@ function createWorkspace(ctx, ownerDocument) {
         listRequest = null;
         Object.assign(view, { draft: work, error: '', conflict: false, remote: null, preview: null });
         page.innerHTML = work.id ? renderEditor(work, notices) : renderNewWork(work, ctx);
-        headerSize?.disconnect();
+        editorSize?.disconnect();
         if (work.id) {
-            headerSize?.observe(find('.writing-editor-head'), { box: 'border-box' });
-            // 浏览器可能只露出多行输入框的一小部分，焦点中心仍被作品栏遮住。
-            find('#writing-panel-director').addEventListener?.('focusin', ({ target }) => {
-                if (target.matches(':focus-visible')) target.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-            });
+            editorSize?.observe(find('.writing-editor-head'), { box: 'border-box' });
+            manuscriptHeight = 0;
+            editorSize?.observe(field('text'));
         }
         field('brief').value = work.writing.brief;
+        field('text').addEventListener?.('beforeinput', insertManuscript);
+        if (work.id) {
+            field('text').addEventListener?.('click', revealManuscript);
+            field('text').addEventListener?.('keyup', ({ key }) => key === 'Tab' && revealManuscript());
+        }
         showScene();
         review.setWork(work);
         director.setWork(work);
@@ -628,6 +727,9 @@ function createWorkspace(ctx, ownerDocument) {
             activePicker().showOptions(writingMore, true);
         } else if (writingRemove) {
             activePicker().remove(writingRemove, target.dataset.writingSourceId);
+        } else if (action === 'tools') {
+            find('[data-writing-tab][aria-selected="true"]').focus({ preventScroll: true });
+            find('.writing-tabs').scrollIntoView({ block: 'start', behavior: 'instant' });
         } else if (action === 'add-scene') {
             chooseScene();
         } else if (action === 'connections') {
@@ -744,7 +846,8 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function dispose() {
-        headerSize?.disconnect();
+        editorSize?.disconnect();
+        if (editorSize) window.removeEventListener('resize', revealManuscript);
         transfer.reset();
         workflow.dispose();
         timeline.reset();

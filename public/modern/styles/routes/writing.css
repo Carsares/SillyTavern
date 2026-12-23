@@ -349,14 +349,24 @@
 }
 
 /* 键盘切换焦点时，页面滚动避开吸顶的顶栏和作品栏。 */
+[data-writing-page] {
+    --writing-head-visible: calc(var(--writing-head-height, 72px) + var(--writing-head-offset, 0px));
+}
+
 html:has(.writing-editor) {
     scroll-padding-top: var(--modern-topbar-height, 66px);
 }
 
 .writing-editor-head + [data-writing-feedback],
 .writing-editor-head + [data-writing-feedback] :focus,
-.writing-editor :focus {
-    scroll-margin-top: calc(var(--writing-head-height, 72px) + 8px);
+.writing-editor :focus,
+:is(.writing-manuscript, .writing-tabs),
+#writing-panel-director :is(.field-label, .field-label > span, [data-director="status"], [data-director-action="resume"]) {
+    scroll-margin-top: calc(var(--writing-head-visible) + 8px);
+}
+
+#writing-panel-director :is(.field-label, [data-director-action="resume"]) {
+    scroll-margin-bottom: 8px;
 }
 
 /* 写作时把正文留在同一个控件，目录与作品信息独立滚动。 */
@@ -375,6 +385,23 @@ html:has(.writing-editor) {
 
 .writing-editor-head .row-actions {
     align-items: center;
+}
+
+.writing-save-state {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+}
+
+/* 与保存状态同高，出现和消失时不推动下方内容。 */
+.writing-save-state .writing-kind {
+    padding-block: 0;
+}
+
+/* 桌面上页签就在正文旁边，只有单栏布局需要快捷入口。 */
+.writing-editor-head .writing-tools-link {
+    display: none;
 }
 
 .writing-editor-head h1 {
@@ -419,7 +446,7 @@ html:has(.writing-editor) {
     grid-column: 2;
     grid-row: 1 / 3;
     flex-direction: column;
-    max-height: max(190px, calc(100dvh - var(--modern-topbar-height, 66px) - var(--writing-head-height, 72px) - 16px));
+    max-height: max(190px, calc(100dvh - var(--modern-topbar-height, 66px) - var(--writing-head-visible) - 16px));
     height: clamp(420px, calc(100dvh - var(--modern-topbar-height, 66px) - 110px), 1050px);
     padding: 0;
     overflow: hidden;
@@ -748,7 +775,7 @@ html:has(.writing-editor) {
     @container writing (min-width: 700.02px) {
         .writing-manuscript {
             position: sticky;
-            top: calc(var(--modern-topbar-height, 66px) + var(--writing-head-height, 72px) + 8px);
+            top: calc(var(--modern-topbar-height, 66px) + var(--writing-head-visible) + 8px);
         }
     }
 }
@@ -783,8 +810,12 @@ html:has(.writing-editor) {
         grid-column: 1 / -1;
     }
 
-    .writing-editor-head [data-writing-status] {
+    .writing-editor-head .writing-save-state {
         margin-right: auto;
+    }
+
+    .writing-editor-head .writing-tools-link {
+        display: inline-flex;
     }
 
     .writing-editor-head :is(a, button) {
@@ -843,7 +874,7 @@ html:has(.writing-editor) {
         max-width: none;
     }
 
-    .writing-editor-head [data-writing-status] {
+    .writing-editor-head .writing-save-state {
         width: 100%;
     }
 
@@ -852,7 +883,32 @@ html:has(.writing-editor) {
     }
 
     .writing-editor-head .row-actions > :is(a, button) {
-        flex: 1;
+        flex: 1 1 auto;
+    }
+}
+
+/* 矮屏上顶栏随页面滚走，搜索仍在页首。单栏时作品栏只留状态和操作，把高度让给正文。 */
+@media (max-height: 500px) {
+    html:has(.writing-editor) {
+        scroll-padding-top: 0;
+    }
+
+    html:has(.writing-editor) .topbar {
+        position: relative;
+    }
+
+    .writing-workspace:has(.writing-editor) {
+        --modern-topbar-height: 0px;
+    }
+
+    @container writing (max-width: 700px) {
+        [data-writing-page] {
+            --writing-head-offset: var(--writing-actions-offset, 0px);
+        }
+
+        .writing-editor-head {
+            top: var(--writing-head-offset);
+        }
     }
 }
 

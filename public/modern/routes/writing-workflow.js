@@ -335,5 +335,10 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         }
     }
 
-    return { handle, edit, replace, render, status, plan, showConnections, dispose, get active() { return Boolean(run); } };
+    return {
+        handle, edit, replace, render, status, plan, showConnections, dispose,
+        get active() { return Boolean(run); },
+        /** 已有步骤改动了候选文字，但还没有采纳。 */
+        get candidate() { return Boolean(run && run.text !== run.original); },
+    };
 }

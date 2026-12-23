@@ -73,7 +73,9 @@ export function createRebind({ state, find, api, view, run, blocked, pendingChan
         const hint = part('hint');
         if (hint.textContent !== reason) hint.textContent = reason;
         button('preview').disabled = Boolean(working || blockReason());
-        button('close').disabled = view.busy === 'rebind';
+        // 有预览时，取消按钮改到确认旁边，始终只显示一个。
+        button('close').hidden = Boolean(preview);
+        (preview ? part('cancel') : button('close')).disabled = view.busy === 'rebind';
         if (preview) button('confirm').disabled = Boolean(reason);
     }
 

@@ -36,9 +36,14 @@ export function createTopbar({ state, elements, getProviderInfo }) {
         // main_api alone ("openai") hides which provider and model generation actually uses
         const connection = getEffectiveConnection(state.settings || {}, getProviderInfo());
         const isError = state.errors.length > 0;
-        const label = state.loading ? '读取中' : (isError ? '部分失败' : connection.label);
+        // 作品有自己的模型连接。创作页在这里标明显示的是聊天连接，避免与作品默认混淆。
+        const chatOnly = state.route === 'writing' && !state.loading && !isError;
+        const chatLabel = connection.mainApi ? `聊天 · ${connection.label}` : '聊天未选';
+        const label = chatOnly ? chatLabel : state.loading ? '读取中' : isError ? '部分失败' : connection.label;
         const dotClass = state.loading ? 'muted' : (isError ? 'warning' : (connection.mainApi ? '' : 'muted'));
-        elements.connectionStatus.title = getStatusTitle(connection.title);
+        elements.connectionStatus.title = chatOnly
+            ? `酒馆聊天使用的连接。作品使用「资料」中的模型连接，导演可在「本次使用」另选。${connection.mainApi ? '' : connection.label}\n${connection.title}`
+            : getStatusTitle(connection.title);
         elements.connectionStatus.innerHTML = `
             <span class="dot ${dotClass}"></span>
             <span>${escapeHtml(label)}</span>

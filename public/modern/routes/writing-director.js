@@ -117,6 +117,24 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         button('discard').disabled = !discardable();
     }
 
+    // 整个字段放不下时从标签开始显示，按钮直接滚到控件本身。
+    function revealFocus({ target }) {
+        if (!target.matches(':focus-visible') || !target.getClientRects().length) return;
+        const field = target.closest('.field-label') || target;
+        const available = window.innerHeight - find('.writing-editor-head').getBoundingClientRect().bottom;
+        const block = field.getBoundingClientRect().height > available - 16 ? 'start' : 'nearest';
+        field.scrollIntoView({ block, behavior: 'instant' });
+    }
+
+    // 每次进入暂停只调用一次。作者仍停在操作区且没有在填写时，才露出状态和继续按钮，不移动焦点。
+    function revealPause() {
+        const actions = part('actions');
+        if (!actions.isConnected || document.activeElement?.matches('textarea, select, input:not([type="checkbox"])')) return;
+        const { top, bottom, height } = actions.getBoundingClientRect();
+        if (!height || top >= window.innerHeight || bottom <= find('.writing-editor-head').getBoundingClientRect().bottom) return;
+        for (const element of [part('status'), button('resume')]) element.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    }
+
     function showError(message) {
         error = message;
         part('error').innerHTML = error ? `<div class="writing-error" role="alert">${escapeHtml(error)}</div>` : '';
@@ -193,6 +211,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         loadError = notice = '';
         if (!work) return;
         for (const type of ['select', 'selectionchange', 'keyup', 'click']) manuscript().addEventListener?.(type, refreshRewrite);
+        find('#writing-panel-director').addEventListener?.('focusin', revealFocus);
         showError('');
         showActors();
         showConnections();
@@ -358,6 +377,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
                 if (current.phase === 'ready') current.stopping = false;
                 if (current.phase === 'ready' && !current.steps.length) run = null;
                 refresh();
+                if (current.phase === 'paused') revealPause();
             }
         }
     }
@@ -499,5 +519,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         /** 还有未完成的步骤或未处理的结果。 */
         get active() { return active(); },
         get pending() { return Boolean(run); },
+        /** 已有可查看但未采纳的文字。 */
+        get candidate() { return Boolean(run?.steps.length); },
     };
 }

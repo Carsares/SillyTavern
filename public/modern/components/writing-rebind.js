@@ -6,7 +6,7 @@ const statuses = new Map([['added', '新增'], ['removed', '移除'], ['changed'
 export function renderRebind({ timing, advanced }) {
     return `
         <div class="writing-details writing-rebind" role="group" aria-label="调整素材" tabindex="-1" data-rebind="panel">
-            <p class="writing-muted">增删、换绑和排序会作用于整部作品及全部分支。先预览差异，确认后才会更改。</p>
+            <p class="writing-muted">增删、换绑和排序会作用于整部作品，包括全部分支和检查点。先预览差异，确认后才会更改。</p>
             ${renderPickers()}
             <label class="field-label">
                 <span>已绑定素材的版本</span>
@@ -93,8 +93,11 @@ export function renderRebindPreview(preview) {
             ${renderPreview(preview, '调整后的素材')}
             ${changed.length ? list(changed) : '<p class="writing-muted">素材内容没有变化，确认后只应用顺序和世界书设置。</p>'}
             ${same.length ? `<details><summary>${same.length} 项不变</summary>${list(same)}</details>` : ''}
-            <p class="writing-muted">确认后不能撤销。需要保留原绑定时，请先导出作品 JSON。</p>
-            <button type="button" class="primary-button" data-rebind-action="confirm">确认调整素材</button>
+            <p class="writing-director-hint is-warning" id="writing-rebind-warning">确认后会更改整部作品，包括全部分支和检查点，不能撤销。需要保留原绑定时，请先在「导出作品与正文」中点「导出作品 JSON」。</p>
+            <div class="row-actions">
+                <button type="button" class="primary-button" data-rebind-action="confirm" aria-describedby="writing-rebind-warning">确认调整素材</button>
+                <button type="button" class="secondary-button" data-rebind-action="close" data-rebind="cancel">取消调整</button>
+            </div>
         </div>`;
 }
 

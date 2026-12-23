@@ -44,7 +44,7 @@ export function renderDirector() {
             </label>
             ${renderRewrite()}
             <p class="writing-director-hint" data-director="hint"></p>
-            <div class="writing-director-actions">
+            <div class="writing-director-actions" data-director="actions">
                 <button type="button" class="primary-button" data-director-action="step">
                     <i class="fa-solid fa-forward-step" aria-hidden="true"></i> 推进一步
                 </button>

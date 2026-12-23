@@ -511,6 +511,8 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         /** 正在等待模型。此时服务器不接受保存，也不能切换场景。 */
         get generating() { return run?.phase === 'running'; },
         get active() { return active(); },
+        /** 有未采纳的修订。只有报告或仍在审修时不算。 */
+        get candidate() { return !active() && revised(); },
         /** 有未结束的调用、未处理的修订或待处理的问题。 */
         get pending() { return Boolean(run && (active() || revised() || run.report && run.report.status !== 'pass')); },
     };

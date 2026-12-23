@@ -165,10 +165,14 @@ export function renderEditor(work, notices) {
             <div><h1 data-writing-heading class="page-title">${escapeHtml(work.title)}</h1>
             <div class="writing-muted writing-work-meta">
                 <span data-writing-branch></span>
-                <span data-writing-default></span>
+                <span data-writing-default title="保存在作品中，可在「资料」里更改。导演可用「本次使用」另选"></span>
             </div></div>
             <div class="row-actions">
-                <span data-writing-status role="status"></span>
+                <span class="writing-save-state">
+                    <span data-writing-status role="status"></span>
+                    <span class="writing-kind" data-writing-candidate role="status" title="候选还没有写入正文，采纳后仍需手动保存" hidden></span>
+                </span>
+                <button type="button" class="secondary-button writing-tools-link" data-writing-action="tools">创作工具</button>
                 <a class="secondary-button" href="${agent}" target="_blank" rel="noopener noreferrer" title="在新标签页打开已保存的 Agent 会话">
                     Agent 会话 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
                 </a>
