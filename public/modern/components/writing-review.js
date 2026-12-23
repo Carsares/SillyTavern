@@ -22,6 +22,15 @@ export function renderReview() {
                 <span>审稿要求</span>
                 <textarea class="text-input" rows="3" data-review-field="instructions" aria-label="审稿要求" placeholder="补充约定，例如：林舟看过名片，知道沈遥的全名。"></textarea>
             </label>
+            <details class="writing-audit-more" data-review="panel">
+                <summary>多位审稿人 <span class="writing-muted" data-review="panel-summary"></span></summary>
+                <div class="writing-details" data-review="panel-box">
+                    <p class="writing-muted">首审使用上方的维度和要求，其他人依次独立审稿，每人多一次调用。意见有分歧时不自动修改，由作者处理。</p>
+                    <div class="writing-details" data-review="reviewers"></div>
+                    <button type="button" class="secondary-button" data-review-action="add-reviewer">添加审稿人</button>
+                    <p class="writing-muted">流程步骤指定的模型不会覆盖审稿人自己选择的模型。</p>
+                </div>
+            </details>
             <details class="writing-audit-more">
                 <summary>返修、润色与模型 <span class="writing-muted" data-review="summary"></span></summary>
                 <div class="writing-details">
@@ -71,6 +80,9 @@ export function renderReview() {
                     <button type="button" class="primary-button" data-review-action="adopt">
                         <i class="fa-solid fa-check" aria-hidden="true"></i> 采纳修订
                     </button>
+                    <button type="button" class="secondary-button" data-review-action="recheck" hidden>重审当前稿</button>
+                    <button type="button" class="secondary-button" data-review-action="configure" hidden>调整审稿人</button>
+                    <button type="button" class="secondary-button" data-review-action="decide" hidden>由我裁定采纳</button>
                     <button type="button" class="secondary-button" data-review-action="discard"></button>
                 </div>
             </section>
@@ -103,25 +115,35 @@ export function renderReviewConnections(connections, savedId, selected) {
 export function renderReviewSteps(steps) {
     if (!steps.length) return '';
     let reviewed = false;
-    return `<ol class="writing-audit-steps" aria-label="调用步骤">${steps.map(({ kind, state, report }) => {
-        const label = kind === 'review' ? reviewed ? '复检' : '审稿' : kind === 'revise' ? '局部返修' : '润色';
-        // 润色或返修之后的审稿都是复检。
+    let label;
+    return `<ol class="writing-audit-steps" aria-label="调用步骤">${steps.map(({ kind, state, report, turn, name }) => {
+        // 润色或返修之后的审稿都是复检。同一轮的其他审稿人沿用首审的叫法。
+        if (!turn) label = kind === 'review' ? reviewed ? '复检' : '审稿' : kind === 'revise' ? '局部返修' : '润色';
+        const reviewer = name || (turn ? `第 ${turn + 1} 位` : '');
         reviewed = true;
         const result = state === 'done' && report ? statuses[report.status] : stepStates[state];
-        return `<li><span>${label}</span><span class="writing-muted">${escapeHtml(result)}</span></li>`;
+        return `<li><span>${label}${reviewer ? ` · ${escapeHtml(reviewer)}` : ''}</span><span class="writing-muted">${escapeHtml(result)}</span></li>`;
     }).join('')}</ol>`;
 }
 
-export function renderReport({ status, issues }, fixable = []) {
-    return `
-        <h3 class="writing-audit-title">审稿报告 <span class="writing-audit-status is-${escapeHtml(status)}">${escapeHtml(statuses[status])}</span></h3>
-        ${issues.length ? `<ol class="writing-audit-issues">${issues.map((issue, index) => `
+export function renderReportTitle(title, status, tag = 'h3') {
+    return `<${tag} class="writing-audit-title">${escapeHtml(title)} <span class="writing-audit-status is-${escapeHtml(status)}">${escapeHtml(statuses[status])}</span></${tag}>`;
+}
+
+export function renderIssues(issues, renderAction) {
+    return issues.length ? `<ol class="writing-audit-issues">${issues.map((issue, index) => `
             <li>
                 <blockquote>${escapeHtml(issue.quote)}</blockquote>
                 <p><strong>依据</strong>　${escapeHtml(issue.evidence)}</p>
                 <p><strong>建议</strong>　${escapeHtml(issue.suggestion)}</p>
-                ${status === 'fail' && fixable[index] ? `<button type="button" class="secondary-button compact-button" data-review-action="fix" data-review-issue="${index}" aria-label="返修第 ${index + 1} 条">返修此条</button>` : ''}
-            </li>`).join('')}</ol>` : '<p class="writing-muted">没有列出问题。</p>'}`;
+                ${renderAction(index)}
+            </li>`).join('')}</ol>` : '<p class="writing-muted">没有列出问题。</p>';
+}
+
+export function renderReport({ status, issues }, fixable = []) {
+    return `
+        ${renderReportTitle('审稿报告', status)}
+        ${renderIssues(issues, index => status === 'fail' && fixable[index] ? `<button type="button" class="secondary-button compact-button" data-review-action="fix" data-review-issue="${index}" aria-label="返修第 ${index + 1} 条">返修此条</button>` : '')}`;
 }
 
 const contextLength = 60;

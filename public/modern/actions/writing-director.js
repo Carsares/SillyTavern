@@ -9,16 +9,19 @@ const rules = [
     '只输出可直接接在稿件后面的小说正文，不要标题、解释、字数统计或代码块。',
 ];
 
-const section = (name, text) => `<${name}>\n${text}\n</${name}>`;
+export const section = (name, text) => `<${name}>\n${text}\n</${name}>`;
 
-/** 生成一次写作请求。正文原样放入，角色视角不附带该角色未必经历的其他场景。 */
-export function directorContent({ mode, work, scene, previous, steps, actor, directive, words, ending, step, total }) {
+/**
+ * 生成一次写作请求。正文原样放入，角色视角不附带该角色未必经历的其他场景。
+ * action 仅用于人物自主，是调度选出的公开行动类型。此时作者资料一律不给演员。
+ */
+export function directorContent({ mode, work, scene, previous, steps, actor, action = '', directive, words, ending, step, total }) {
     const parts = [rules.join('\n')];
-    const strict = actor && work.research?.strict;
+    const strict = actor && (action || work.research?.strict);
     parts.push(section('作品', [
         ...strict ? [] : [`标题：${work.title}`],
         `类型：${writingKinds.get(work.kind)}`,
-        ...strict ? [`公开简述：${work.research.publicBrief || '（未填写）'}`] : [
+        ...strict ? [`公开简述：${work.research?.publicBrief || '（未填写）'}`] : [
             `当前场景：${scene.title || '未命名场景'}`,
             `创作简述：${work.brief || '（未填写）'}`,
         ],
@@ -41,6 +44,7 @@ export function directorContent({ mode, work, scene, previous, steps, actor, dir
                 strict ? '仅依据该角色已知的设定和亲历或听闻的事行动，勿把正文或导演指令中的其他信息视作角色已知。'
                     : '该角色只知道自己的设定，以及正文中亲历或听闻的事。创作简述是作者资料，不得让角色说出或依据其中尚未得知的信息行动。',
             );
+            if (action) task.push(`本步行动：${action}。具体言行由该角色按自己的动机决定，把后续反应留给其他人物。`);
         } else {
             task.push('本步由叙述者自由推进：可调度环境和所有在场角色。');
         }

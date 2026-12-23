@@ -2,6 +2,9 @@ import { formatCharacterCreator } from '../actions/character-data.js';
 import { escapeHtml, formatDate, formatNumber, getGroupChatCount } from '../core/utils.js';
 import { routeLabels } from '../core/constants.js';
 
+/**
+ * @param {{ state: any, getCharacterAvatarUrl: Function, getGroupAvatarUrl: Function, getEntityUnreadCount?: (entity: any) => number }} context
+ */
 export function createCommonComponents({ state, getCharacterAvatarUrl, getGroupAvatarUrl, getEntityUnreadCount = () => 0 }) {
     function pageHead(title, description, actions = '') {
         return `

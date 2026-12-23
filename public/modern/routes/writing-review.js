@@ -1,11 +1,15 @@
+import { reviewersError } from '../../shared/conversation/writing-panel.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { reviewQuestions } from '../actions/writing-review-panel.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
     renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderVersions, reviewModels,
 } from '../components/writing-review.js';
+import { renderPanel, renderQuestions } from '../components/writing-review-panel.js';
 import { escapeHtml } from '../core/utils.js';
+import { bindQuestions, carryQuestion, createReviewers, openReviewers, readReviewers } from './writing-review-panel.js';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stepLabels = { review: '审稿', revise: '局部返修', polish: '润色' };
@@ -24,6 +28,7 @@ function readSettings({ review }) {
         maxRounds: [0, 1, 2].includes(maxRounds) ? maxRounds : defaults.maxRounds,
         polish: typeof polish === 'boolean' ? polish : defaults.polish,
         models: defaults.models,
+        ...(readReviewers(review).length ? { reviewers: readReviewers(review) } : {}),
     };
 }
 
@@ -41,9 +46,17 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     let comparing = false;
     let compared = null;
 
+    const reviewers = createReviewers({
+        find, view,
+        read: () => readReviewers(work.writing.review),
+        write: items => saveSettings({ ...readSettings(work.writing), reviewers: items }),
+    });
+
     const active = () => Boolean(run && run.phase !== 'ready');
     const revised = () => Boolean(run && run.text !== run.original);
     const adoptable = () => Boolean(run?.complete && revised() && run.report?.status === 'pass');
+    // 多位审稿人意见不一或待确认，只能由作者决定下一步。
+    const disputed = () => Boolean(run?.panel && run.report?.status === 'uncertain');
     const currentScene = () => work.writing.scenes.find(scene => scene.id === work.writing.activeSceneId);
 
     function reviewContext() {
@@ -60,12 +73,13 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     }
 
     // 单独比对审稿依据，不把控制项拼进正文或作品资料。更换模型不影响已有结果。
-    function reviewBasis({ instructions, checks }) {
+    function reviewBasis({ instructions, checks, reviewers = undefined }) {
         const { research, timeline, scenes, activeSceneId } = work.writing;
         const index = scenes.findIndex(scene => scene.id === activeSceneId);
         const history = scenes.slice(0, index + 1).map(({ id, text, progress, memory }) =>
             [id, progress, memory?.text, memory?.visibleTo, memory?.sourceText === text]);
-        return JSON.stringify({ instructions, checks, research, branch: timeline?.id, history });
+        const others = reviewers?.map(({ connectionId, ...item }) => item);
+        return JSON.stringify({ instructions, checks, reviewers: others, research, branch: timeline?.id, history });
     }
 
     function staleReason(settings = readSettings(work.writing)) {
@@ -87,14 +101,23 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (view.dirty) return '有未保存的修改。审稿使用已保存的当前场景，请先保存作品。';
         if (!currentScene().text.trim()) return '当前场景还没有正文。';
         if (!settings.checks.length) return '请至少勾选一个审稿维度。';
-        return '';
+        return reviewersError(settings.reviewers);
     }
 
-    function missingModel(mode, { models, polish }) {
+    function missingModel(mode, { models, polish, reviewers = [] }) {
         if (work.connectionId) return '';
         const needed = mode === 'review' ? ['review'] : mode === 'polish' ? ['polish', 'review'] : ['review', 'revise', ...(polish ? ['polish'] : [])];
         const missing = reviewModels.find(([key]) => needed.includes(key) && !models[key]);
-        return missing ? `请选择作品的模型连接，或指定${missing[1]}模型。` : '';
+        if (missing) return `请选择作品的模型连接，或指定${missing[1]}模型。`;
+        const reviewer = reviewers.find(item => !item.connectionId);
+        return reviewer ? `请选择作品的模型连接，或为审稿人「${reviewer.name}」指定模型。` : '';
+    }
+
+    function repairProblem(settings) {
+        const problem = missingModel('repair', settings);
+        // 返修后会自动润色，不需要时关闭即可。
+        return problem && settings.polish && !missingModel('repair', { ...settings, polish: false })
+            ? `${problem}也可以关闭「返修通过后润色」。` : problem;
     }
 
     function setText(node, text) {
@@ -110,27 +133,45 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const stale = staleReason(settings);
         const blocked = blockReason(settings);
         const undecided = revised();
-        const hint = busy ? '' : undecided ? '请先采纳或放弃当前修订，再开始新的审稿。'
-            : blocked || missingModel('review', settings) || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。`;
+        const dispute = !busy && disputed();
+        // 重审不要求依据未变，但必须仍是同一场景、同一原文。
+        const moved = Boolean(run && (currentScene().id !== run.sceneId || currentScene().text !== run.original));
+        const unrepairable = repairProblem(settings);
+        const hint = busy ? '' : dispute ? blocked || missingModel('review', settings) || '审稿意见待处理：可采用某条意见，或调整设置并保存后重审当前稿，也可以保留原稿。'
+            : undecided ? '请先采纳或放弃当前修订，再开始新的审稿。'
+                : blocked || missingModel('review', settings) || (unrepairable ? `审稿并返修不可用：${unrepairable}`
+                    : `将使用已保存的场景「${currentScene().title || '未命名场景'}」。`);
         setText(part('hint'), hint);
-        part('hint').classList.toggle('is-warning', Boolean(undecided || blocked || missingModel('review', settings)));
+        part('hint').classList.toggle('is-warning', Boolean(undecided || blocked || (dispute ? missingModel('review', settings) : unrepairable)));
         for (const mode of ['review', 'repair', 'polish']) {
             button(mode).disabled = Boolean(busy || undecided || blocked || missingModel(mode, settings));
         }
+        part('panel-box').inert = busy;
         button('stop').disabled = !busy || run.stopping;
         button('resume').hidden = run?.phase !== 'unknown';
         const running = run?.phase === 'running';
         setText(part('status'), running ? run.stopping ? '正在停止…' : `正在${run.label}…` : busy ? '' : notice);
         part('result').hidden = busy || !(run?.report || undecided);
-        part('stale').hidden = !stale;
-        setText(part('stale'), stale);
+        // 报告里有可返修的单条意见时，在结果旁说明按钮为何不可用。
+        const issueHint = stale || (!busy && !blocked && unrepairable && (run?.fixable.some(Boolean) || run?.usable.size)
+            ? `暂不能返修单条意见：${unrepairable}` : '');
+        part('stale').hidden = !issueHint;
+        setText(part('stale'), issueHint);
         button('adopt').hidden = !undecided;
         button('adopt').disabled = Boolean(busy || stale || !adoptable());
-        setText(button('discard'), undecided ? '放弃修订' : '清除报告');
+        for (const action of ['recheck', 'configure']) button(action).hidden = !dispute;
+        button('recheck').disabled = Boolean(moved || blocked || missingModel('review', settings));
+        button('decide').hidden = !dispute || !undecided || !run.complete;
+        button('decide').disabled = Boolean(stale || blocked);
+        setText(button('discard'), dispute ? '保留原稿' : undecided ? '放弃修订' : '清除报告');
         // 调用期间不显示报告，也就没有逐条按钮。
         for (const [index, fixable] of (!busy && run?.fixable || []).entries()) {
             if (!fixable) continue;
             const item = find(`[data-review-issue="${index}"]`);
+            if (item) item.disabled = Boolean(stale || blocked || missingModel('repair', settings));
+        }
+        for (const key of !busy && run?.usable || []) {
+            const item = find(`[data-panel-issue="${key}"]`);
             if (item) item.disabled = Boolean(stale || blocked || missingModel('repair', settings));
         }
         refreshVersions(busy);
@@ -161,12 +202,17 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
 
     function showRun() {
         const report = !active() && run?.report;
+        // 只允许替换唯一定位的原句。
+        const unique = ({ quote }) => Boolean(quote) && run.text.includes(quote) && run.text.indexOf(quote) === run.text.lastIndexOf(quote);
         if (run) {
-            // 只允许替换唯一定位的原句。
-            run.fixable = (report?.status === 'fail' ? report.issues : []).map(({ quote }) => Boolean(quote)
-                && run.text.includes(quote) && run.text.indexOf(quote) === run.text.lastIndexOf(quote));
+            run.fixable = (report?.status === 'fail' ? report.issues : []).map(unique);
+            // 有分歧时，作者只能采用明确判为需修改的意见。待确认的意见先去核实。
+            run.usable = new Set(report && disputed() ? run.panel.reports.flatMap(({ status, issues }, reviewer) =>
+                status === 'fail' ? issues.flatMap((issue, index) => unique(issue) ? [`${reviewer}:${index}`] : []) : []) : []);
+            run.questions = report ? reviewQuestions(report, run.panel?.reports) : [];
         }
-        part('report').innerHTML = report ? renderReport(report, run.fixable)
+        part('report').innerHTML = report ? (run.panel ? renderPanel(report, run.panel, run.fixable, run.usable) : renderReport(report, run.fixable))
+            + renderQuestions(run.questions, 'data-review-action')
             : !active() && revised() ? '<p class="writing-director-hint is-warning">这份修订没有完成复检，仅供查看，不能采纳。</p>' : '';
         part('candidate').innerHTML = !active() && revised() ? renderCandidate(run.original, run.text) : '';
         showSteps();
@@ -193,6 +239,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         for (const [key] of reviewModels) {
             find(`[data-review-model="${key}"]`).innerHTML = renderReviewConnections(view.connections, work.connectionId, models[key]);
         }
+        reviewers.showConnections(work.connectionId);
         refresh();
     }
 
@@ -204,6 +251,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         field('maxRounds').value = String(settings.maxRounds);
         field('polish').checked = settings.polish;
         showSummary(settings);
+        reviewers.show(work.connectionId);
         showConnections();
     }
 
@@ -224,6 +272,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         selected = compared = null;
         comparing = false;
         if (!work) return;
+        bindQuestions(part('report'), () => run?.questions || []);
         showSettings();
         showVersions();
     }
@@ -237,9 +286,12 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (run !== current || current.stopping) throw stoppedError();
         const stale = staleReason();
         if (stale) throw Object.assign(new Error('审稿依据已变动，后续步骤没有继续。'), { outdated: true });
-        const step = { kind, state: 'running' };
+        // 连着的审稿属于同一轮，由不同的人依次完成。
+        const previous = current.steps.at(-1);
+        const turn = kind === 'review' && previous?.kind === 'review' ? previous.turn + 1 : 0;
+        const step = { kind, state: 'running', turn };
         current.steps.push(step);
-        current.label = kind === 'review' && current.steps.length > 1 ? '复检' : stepLabels[kind];
+        if (!turn) current.label = kind === 'review' && previous ? '复检' : stepLabels[kind];
         const task = api.createTask(work, { kind, content, connectionId, sceneId: current.sceneId });
         current.task = task;
         try {
@@ -270,23 +322,27 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
 
     function finishNotice({ mode, report }, rounds) {
         if (report.status === 'pass') return revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。';
+        if (disputed()) return '审稿人有分歧或待确认，已停止自动修改，原稿没有改动。请在下方处理。';
         if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。';
         const count = `${report.issues.length} 处问题`;
         return mode === 'review' ? `发现 ${count}，可逐条返修。`
             : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`;
     }
 
-    async function start(mode, issue = undefined) {
+    // recheck 沿用当前稿件，按最新设置重审，不要求旧依据仍然有效。
+    async function start(mode, issue = undefined, recheck = false) {
         const settings = readSettings(work.writing);
         if (active() || blockReason(settings) || missingModel(mode, settings)) return;
         // 逐条返修接着已有的稿件和报告做，其余都从当前正文开始。
-        if (issue ? run?.report?.status !== 'fail' || staleReason(settings) : revised()) return;
+        if (issue ? run?.report?.status !== 'fail' && !disputed() || staleReason(settings) : recheck ? !disputed() : revised()) return;
         const scene = currentScene();
-        const text = issue ? run.text : scene.text;
+        if (recheck && (scene.id !== run.sceneId || scene.text !== run.original)) return;
+        const kept = issue || recheck ? run : null;
+        const text = kept ? kept.text : scene.text;
         const current = {
             phase: 'running', mode, label: '准备', sceneId: scene.id, sceneTitle: scene.title,
-            original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: issue ? run.report : null,
-            fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
+            original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: kept?.report || null,
+            panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
         };
         run = current;
         notice = '';
@@ -296,23 +352,30 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (issue) settings.maxRounds = Math.max(1, settings.maxRounds);
         try {
             const result = await runReview({
-                mode, text, context: current.context, settings, issue: issue && { ...issue },
+                mode, text, context: current.context, settings, issue: issue && { ...issue }, repaired: current.repaired,
                 generate: spec => generate(current, spec),
-                onStep: ({ kind, text: value, report }) => {
+                onReviewer({ report }) {
+                    if (run !== current || current.stopping) return;
+                    current.steps.at(-1).report = report;
+                    showSteps();
+                },
+                onStep: ({ kind, text: value, report, reports, reasons }) => {
                     if (run !== current || current.stopping) return;
                     // 中途失败时仍能查看已有的稿件，报告只对应它审过的那一版。
-                    if (typeof value === 'string' && value !== current.text) Object.assign(current, { text: value, report: null });
+                    if (typeof value === 'string' && value !== current.text) Object.assign(current, { text: value, report: null, panel: null });
                     if (report) {
                         current.report = report;
+                        current.panel = reports ? { reports, reasons } : null;
                         const step = current.steps.at(-1);
-                        if (step?.kind === kind) step.report = report;
+                        if (reports) current.steps.slice(-reports.length).forEach((item, index) => { item.name = reports[index].name; });
+                        else if (step?.kind === kind) step.report = report;
                     }
                     showSteps();
                 },
             });
             if (run !== current) return;
             if (current.stopping) throw stoppedError();
-            Object.assign(current, { text: result.text, report: result.report, complete: true });
+            Object.assign(current, { text: result.text, report: result.report, repaired: result.repaired || [], complete: true });
             notice = finishNotice(current, result.rounds);
         } catch (problem) {
             if (run !== current) return;
@@ -353,8 +416,9 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         showRun();
     }
 
-    function adopt() {
-        if (active() || !adoptable() || staleReason()) return;
+    function adopt(decided = false) {
+        if (active() || staleReason() || !(decided ? run?.complete && revised() && disputed() : adoptable())) return;
+        if (decided && !window.confirm('审稿意见尚未统一。确定由你裁定采纳这份修订吗？原文会先留版。')) return;
         const { text } = run;
         replaceText(text, '审修采纳前');
         clear('已采纳到草稿，原文已留版，请检查后保存作品。');
@@ -385,12 +449,21 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         else if (action === 'fix') {
             const index = target.dataset.reviewIssue;
             if (run?.fixable[index] === true) await start('repair', run.report.issues[index]);
-        } else if (action === 'stop') stop();
+        } else if (action === 'use') {
+            const key = target.dataset.panelIssue;
+            const [reviewer, index] = key.split(':');
+            if (run?.usable.has(key)) await start('repair', run.panel.reports[reviewer].issues[index]);
+        } else if (action === 'recheck') await start('review', undefined, true);
+        else if (action === 'configure') openReviewers(find);
+        else if (action === 'add-reviewer' && !active()) reviewers.add();
+        else if (action === 'remove-reviewer' && !active()) reviewers.remove(Number(target.dataset.reviewerIndex));
+        else if (action === 'research') showError(carryQuestion(find, run?.questions[target.dataset.questionIndex]?.text));
+        else if (action === 'stop') stop();
         else if (action === 'resume') resume();
-        else if (action === 'discard' && !active()) clear(revised() ? '已放弃修订，正文没有改动。' : '');
-        else if (['adopt', 'keep', 'restore'].includes(action)) {
+        else if (action === 'discard' && !active()) clear(disputed() ? '已保留原稿，正文没有改动。' : revised() ? '已放弃修订，正文没有改动。' : '');
+        else if (['adopt', 'decide', 'keep', 'restore'].includes(action)) {
             try {
-                if (action === 'adopt') adopt();
+                if (action === 'adopt' || action === 'decide') adopt(action === 'decide');
                 else if (action === 'keep') keep();
                 else restore();
             } catch (problem) {
@@ -420,8 +493,15 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         } else if (name === 'maxRounds') settings.maxRounds = Number(target.value);
         else if (name === 'polish') settings.polish = target.checked;
         else if (name === 'model') settings.models[target.dataset.reviewModel] = target.value;
-        const { review } = work.writing;
-        work.writing.review = { ...(isObject(review) ? review : {}), ...settings };
+        saveSettings(settings);
+    }
+
+    function saveSettings(settings) {
+        const review = isObject(work.writing.review) ? { ...work.writing.review } : {};
+        delete review.reviewers;
+        const { reviewers: items, ...rest } = settings;
+        // 没有其他审稿人时不写这个字段，与旧作品保持一致。
+        work.writing.review = { ...review, ...rest, ...(items?.length ? { reviewers: items } : {}) };
         showSummary(settings);
         changed();
     }

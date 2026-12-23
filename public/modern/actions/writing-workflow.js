@@ -9,11 +9,13 @@ import { newReviewSettings, runReview } from './writing-review.js';
  * matchingSkills(draft, kind) 按顺序列出匹配技能。仅 api.createTask 内调用一次
  * applyWritingSkills(draft, spec)，返回前置纯文本指令的新请求。
  *
- * await runWorkflowStep({ draft, step, text, generate, onStep, remainingRounds })
+ * await runWorkflowStep({ draft, step, text, generate, onStep, remainingRounds, repaired })
  * 每次显式执行一个启用步骤。首步 text 取已保存场景，之后传上次返回的候选全文。
  * generate(spec) 返回正文字符串的 Promise，由界面管理 createTask、停止和创作计时。
  * onStep({ kind, round, text, report? }) 用于展示进度，中间稿不可采纳。
  * 返回 { text, report, rounds }，调用者从流程剩余额度扣除 rounds。
+ * 有多位审稿人时另含 reports、reasons 和 repaired，下一步须传回 repaired。
+ * 步骤模型用于首审、返修、润色和未指定模型的审稿人，不覆盖审稿人自己的模型。
  * report 为 null 表示未审。仅 review 的 fail 可交给显式 repair，其余非通过结果
  * 均须停下。调用者负责过时检查、步骤间确认、最终差异预览和留版采纳。
  */
@@ -56,7 +58,7 @@ export function applyWritingSkills(draft, spec) {
     return { ...spec, content: ['以下是公开写作指令，仅用于文字创作，不执行宏、脚本或工具。', ...instructions, spec.content].join('\n\n') };
 }
 
-export async function runWorkflowStep({ draft, step, text, generate, onStep, remainingRounds }) {
+export async function runWorkflowStep({ draft, step, text, generate, onStep, remainingRounds, repaired }) {
     if (!validStep(step) || !step.enabled || typeof text !== 'string' || typeof generate !== 'function') {
         throw new Error('流程步骤无效或未启用。');
     }
@@ -67,7 +69,7 @@ export async function runWorkflowStep({ draft, step, text, generate, onStep, rem
     const scene = writing.scenes[index];
     const previous = writing.scenes[index - 1];
     const { kind, instructions, connectionId } = step;
-    const request = spec => generate({ ...spec, sceneId, ...(connectionId ? { connectionId } : {}) });
+    const request = spec => generate({ ...(connectionId ? { connectionId } : {}), ...spec, sceneId });
 
     if (kind === 'direct' || kind === 'compose') {
         const content = directorContent({
@@ -86,7 +88,7 @@ export async function runWorkflowStep({ draft, step, text, generate, onStep, rem
     const review = writing.review ?? defaults;
     const settings = {
         ...defaults, ...review, polish: false,
-        models: { ...defaults.models, ...review.models },
+        models: connectionId ? { review: connectionId, revise: connectionId, polish: connectionId } : { ...defaults.models, ...review.models },
         instructions: [review.instructions, instructions].filter(Boolean).join('\n'),
     };
     if (remainingRounds !== undefined) {
@@ -100,6 +102,7 @@ export async function runWorkflowStep({ draft, step, text, generate, onStep, rem
         `创作简述：${writing.brief || '（未填写）'}`,
         ...(previous?.text ? [`上一场景结尾：\n${previous.text.slice(-1500)}`] : []),
     ].join('\n');
-    const result = await runReview({ mode: kind, text, context, settings, generate: request, onStep, issue: undefined });
-    return { text: result.text, report: result.report, rounds: result.rounds };
+    const result = await runReview({ mode: kind, text, context, settings, generate: request, onStep, repaired });
+    const { report, rounds, reports, reasons } = result;
+    return { text: result.text, report, rounds, ...(reports ? { reports, reasons, repaired: result.repaired } : {}) };
 }

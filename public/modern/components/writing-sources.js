@@ -34,6 +34,18 @@ export function writingSources(state, selected = null) {
     return { characterIds, worldbookIds };
 }
 
+export function renderPickers() {
+    return Object.entries(types).map(([key, type]) => `
+        <div class="writing-picker">
+            <label class="field-label">
+                <span><i class="fa-solid ${type.icon}" aria-hidden="true"></i> ${type.label} <span data-writing-count="${key}"></span></span>
+                <input type="search" class="text-input" data-writing-search="${key}" aria-label="搜索${type.label}" placeholder="搜索${type.search}" autocomplete="off">
+            </label>
+            <div class="writing-chips" data-writing-chips="${key}"></div>
+            <div class="writing-options" role="group" aria-label="可选${type.label}" data-writing-options="${key}"></div>
+        </div>`).join('');
+}
+
 export function renderSourcePickers() {
     return `
         <section class="panel writing-pickers">
@@ -41,15 +53,7 @@ export function renderSourcePickers() {
                 <h2 class="panel-title">选择素材 <span class="writing-muted">可选</span></h2>
                 <p class="panel-subtitle">多张角色卡按勾选顺序组队，第一张为主角。预检会列出关联的世界书。</p>
             </div>
-            ${Object.entries(types).map(([key, type]) => `
-                <div class="writing-picker">
-                    <label class="field-label">
-                        <span><i class="fa-solid ${type.icon}" aria-hidden="true"></i> ${type.label} <span data-writing-count="${key}"></span></span>
-                        <input type="search" class="text-input" data-writing-search="${key}" aria-label="搜索${type.label}" placeholder="搜索${type.search}" autocomplete="off">
-                    </label>
-                    <div class="writing-chips" data-writing-chips="${key}"></div>
-                    <div class="writing-options" role="group" aria-label="可选${type.label}" data-writing-options="${key}"></div>
-                </div>`).join('')}
+            ${renderPickers()}
         </section>`;
 }
 
@@ -102,12 +106,12 @@ export function renderSourceLinks(choices, sources) {
     return links || '<p class="panel-subtitle">没有手动选择素材。</p>';
 }
 
-export function renderPreview({ characters, worldbooks, notices }) {
+export function renderPreview({ characters, worldbooks, notices }, title = '预检通过') {
     const names = characters.map(item => escapeHtml(item.name)).join('、');
     const books = worldbooks.map(item => `${escapeHtml(item.name)}（${formatNumber(item.entryCount)} 条）`).join('、');
     return `
         <div class="writing-summary">
-            <strong><i class="fa-solid fa-circle-check" aria-hidden="true"></i> 预检通过</strong>
+            <strong><i class="fa-solid fa-circle-check" aria-hidden="true"></i> ${title}</strong>
             <div>角色卡　${names || '未选择'}</div>
             <div>世界书　${books || '未选择'}</div>
             ${renderNotices(notices)}

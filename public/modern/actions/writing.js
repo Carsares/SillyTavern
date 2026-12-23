@@ -4,6 +4,8 @@ import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
 import { applyWritingSkills, validateWorkflow } from './writing-workflow.js';
 import { createWritingTask } from './writing-task.js';
+import { rebindBody } from './writing-rebind.js';
+import { createExtractActions } from './writing-extract.js';
 
 export const writingKinds = new Map([
     ['original', '原创'],
@@ -75,6 +77,8 @@ function readWork(conversation, id) {
         id, title: conversation.title, contentRevision: conversation.contentRevision,
         writing: item, connectionId, savedConnectionId: connectionId,
         baseline: workBaseline(conversation),
+        // 素材换绑或同步都会换用新的资源标识，旧稿里的角色引用随之失效。
+        binding: canonicalJson([item.sources, conversation.settings.characterId ?? '', conversation.settings.groupId ?? '', conversation.settings.worldbookIds ?? []]),
         // 留本地稿会更新冲突基线，旧扩展仍须与本地打开的作品一致。
         ...(isLegacyWorkflow(item.workflow) ? { originalWorkflow: canonicalJson([id, item.workflow]) } : {}),
     };
@@ -95,6 +99,8 @@ function creationBody(draft) {
     return {
         schemaVersion: SCHEMA_VERSION,
         ...(draft.useWritingTiming ? { useWritingTiming: true } : {}),
+        ...(draft.useWritingWorldInfo ? { useWritingWorldInfo: true } : {}),
+        ...(draft.basicCharactersOnly ? { basicCharactersOnly: true } : {}),
         title: draft.title,
         characterIds: sources.characterIds,
         worldbookIds: sources.worldbookIds,
@@ -136,7 +142,12 @@ export function createWritingActions({ apiFetch }) {
 
     async function open(id) {
         const snapshot = await request(path(id));
-        return { ...readWork(snapshot?.conversation, id), characters: readCharacters(snapshot) };
+        const work = readWork(snapshot?.conversation, id);
+        const books = snapshot.conversation.settings.worldbookIds || [];
+        return {
+            ...work, characters: readCharacters(snapshot),
+            useWritingWorldInfo: (snapshot.resources || []).some(item => item.data?.tavern === true && books.includes(item.id)),
+        };
     }
 
     // 新建接口不返回素材资源，首次选人时再读取。
@@ -164,7 +175,57 @@ export function createWritingActions({ apiFetch }) {
 
     async function create(draft) {
         const result = await request('/workspace/writing/create', creationBody(draft));
-        return { work: readWork(result?.conversation, result?.conversationId), notices: result.notices || [] };
+        const work = readWork(result?.conversation, result?.conversationId);
+        return { work: { ...work, useWritingWorldInfo: Boolean(draft.useWritingWorldInfo) }, notices: result.notices || [] };
+    }
+
+    // 聊天消息也会推进版本。作品与基线一致时按刚核对的版本重试一次，否则交给作者处理。
+    async function sendCurrent(draft, send) {
+        try {
+            return await send(draft.contentRevision);
+        } catch (error) {
+            if (!writingProblem(error).conflict) throw error;
+            const latest = await open(draft.id).catch(() => null);
+            if (!latest || latest.baseline !== draft.baseline) throw error;
+            return send(latest.contentRevision);
+        }
+    }
+
+    function previewRebind(draft, choice) {
+        return sendCurrent(draft, async contentRevision => {
+            const body = rebindBody(draft, contentRevision, choice);
+            const result = await request('/workspace/writing/rebind', { ...body, preview: true });
+            if (typeof result?.token !== 'string' || !['characters', 'worldbooks', 'notices', 'changes'].every(key => Array.isArray(result[key]))) {
+                throw new Error('未收到完整的换绑预览，请检查服务状态。');
+            }
+            return { ...result, body };
+        });
+    }
+
+    async function confirmRebind({ body, token }) {
+        const result = await request('/workspace/writing/rebind', { ...body, preview: false, token });
+        const work = readWork(result?.conversation, body.conversationId);
+        if (work.contentRevision <= body.contentRevision) throw new Error('没有收到新的作品版本。');
+        // 换绑已经生效。补读人物组失败时，各面板会在打开时重试。
+        const latest = await open(work.id).catch(() => null);
+        return { work: latest || { ...work, useWritingWorldInfo: Boolean(body.useWritingWorldInfo) }, notices: result.notices || [] };
+    }
+
+    async function contexts(id, before = undefined) {
+        const query = before === undefined ? '' : `&before=${encodeURIComponent(before)}`;
+        const result = await request(`${path(id)}/writing-contexts?limit=30${query}`);
+        const list = items(result, 'items').filter(item => typeof item?.turnId === 'string' && item.turnId);
+        return { items: list, nextBefore: Number.isSafeInteger(result.nextBefore) ? result.nextBefore : null };
+    }
+
+    async function context(id, turnId) {
+        const turn = await request(`/turns/${encodeURIComponent(turnId)}`);
+        const value = turn?.writingContext;
+        if (turn?.conversationId !== id || value?.version !== 1 || !['messages', 'skills', 'omitted'].every(key => Array.isArray(value[key]))
+            || !value.messages.every(item => typeof item?.content === 'string')) {
+            throw new Error('这条记录不完整或不属于当前作品，请刷新后重试。');
+        }
+        return value;
     }
 
     async function save(draft) {
@@ -183,15 +244,7 @@ export function createWritingActions({ apiFetch }) {
             if (saved.contentRevision <= expectedContentRevision) throw new Error('没有收到新的作品版本。');
             return saved;
         };
-        try {
-            return await write(draft.contentRevision);
-        } catch (error) {
-            if (!writingProblem(error).conflict) throw error;
-            // 聊天消息也会推进版本。作品与基线一致时按刚核对的版本重试一次，否则交给作者处理。
-            const latest = await open(draft.id).catch(() => null);
-            if (!latest || latest.baseline !== draft.baseline) throw error;
-            return write(latest.contentRevision);
-        }
+        return sendCurrent(draft, write);
     }
 
     // 搜索独立于作品和模型请求，始终只发送作者手填的问题。
@@ -236,10 +289,79 @@ export function createWritingActions({ apiFetch }) {
             schemaVersion: SCHEMA_VERSION, bundle, ...(preview ? { preview: true } : {}),
         });
         if (preview) return result;
-        return { work: readWork(result?.conversation, result?.conversationId), notices: result.notices || [] };
+        const work = readWork(result?.conversation, result?.conversationId);
+        const advanced = Array.isArray(bundle.worldbooks) && bundle.worldbooks.some(book => book?.data?.tavern === true);
+        return { work: { ...work, useWritingWorldInfo: advanced }, notices: result.notices || [] };
     }
 
-    return { exportWork, importWork, works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey };
+    return {
+        ...createExtractActions({ apiFetch }),
+        previewRebind, confirmRebind, contexts, context, exportWork, importWork, works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey,
+    };
+}
+
+// 创作页可以开启高级世界书和步数计时，提示要指向这里能做的操作。
+// 服务端不区分「开关未开」和「开了但数值无效」，两种处理都要写明。规则对应 workspace/projection.js 和 world-info。
+const needsAdvanced = '请先勾选「启用酒馆高级世界书」。已勾选时，';
+const timingHint = '世界书条目含持续或冷却设置。请勾选「按采纳步数计时」。已勾选时，请检查数值是否为非负整数、是否过大或重复设置不一致，也可在素材副本中关闭';
+const cardMatchHint = `世界书条目会额外扫描角色描述、性格或场景。${needsAdvanced}请检查该选项是否为开或关`;
+const noCardMatchHint = '创作不扫描用户人设、创作者备注和角色深度提示。请在素材副本中关闭该选项，改用角色描述、性格或场景匹配，或在原聊天中使用';
+const recursionHint = `世界书条目设置了递归限制。${needsAdvanced}请检查该选项是否为开或关`;
+const worldbookHints = {
+    sticky: timingHint, duration: timingHint, cooldown: timingHint,
+    delay: '世界书条目含延迟设置。请同时勾选「按采纳步数计时」和「启用酒馆高级世界书」。均已勾选时，请检查数值是否为非负整数或重复设置不一致，也可在素材副本中关闭',
+    'keys.regex': '世界书的正则关键词无效或过于复杂。请简化正则，或改用普通关键词。最多 256 个不同的正则，每个不超过 256 个字符，不支持环视、反向引用和重复分组',
+    keys: `世界书关键词含正则、空白项或数量过多。使用正则时，${needsAdvanced}请删除空关键词和关键词中的宏，每条最多 256 个关键词、每个不超过 1024 个字符，仍失败时减少关键词、扫描深度或递归层数`,
+    use_regex: `世界书使用了正则关键词。${needsAdvanced}请检查正则开关是否为开或关。也可在素材副本中关闭正则，改用普通关键词`,
+    group: `世界书条目使用了分组。${needsAdvanced}一个条目可属于多个分组，请用英文逗号分隔，删除空组名和重复组名，最多 32 个，总长不超过 256 个字符`,
+    groupWeight: '世界书条目的分组权重无效。请改为 1 到 10000 的整数',
+    groupOverride: '世界书条目的分组优先设置无效。请在素材副本中重新选择开或关',
+    useGroupScoring: `世界书条目使用了分组评分。${needsAdvanced}请检查该选项是否为开或关`,
+    characterFilter: `世界书条目设置了角色过滤。${needsAdvanced}请填写角色卡文件名，不带路径和 .png，最多 256 个，并删除空项和互相冲突的过滤设置`,
+    'characterFilter.tags': '世界书条目按角色标签过滤，作品无法读取酒馆的角色标签。请在素材副本中清空标签，改填角色卡文件名（不带 .png），或在原聊天中使用',
+    triggers: `世界书条目限定了生成类型。${needsAdvanced}请只保留不重复的 normal、continue、regenerate 或 quiet。swipe（换回复）和 impersonate（代用户发言）请在原聊天中使用`,
+    matchCharacterDescription: cardMatchHint, matchCharacterPersonality: cardMatchHint, matchScenario: cardMatchHint,
+    matchPersonaDescription: noCardMatchHint, matchCreatorNotes: noCardMatchHint, matchCharacterDepthPrompt: noCardMatchHint,
+    vectorized: '创作不支持向量激活。请在素材副本中关闭，改用关键词或常驻，或在原聊天中使用',
+    automationId: '创作不执行世界书自动化脚本。请在素材副本中清空自动化 ID，或在原聊天中使用',
+    outletName: '创作不支持自定义出口。请在素材副本中清空出口名称，改用角色前、角色后或指定深度，或在原聊天中使用',
+    ignoreBudget: '创作不支持免预算插入。请在素材副本中关闭「忽略预算」，或在原聊天中使用',
+    excludeRecursion: recursionHint, preventRecursion: recursionHint,
+    delayUntilRecursion: `世界书条目设置了递归延迟。${needsAdvanced}请开启递归扫描、关闭该条目的「排除递归」，并检查延迟层级是否为非负整数，也可取消递归延迟`,
+    scanDepth: `世界书条目单独设置了扫描深度。${needsAdvanced}请改为非负整数，也可清空后沿用全局深度`,
+    depth: '世界书条目的插入深度无效。请改为非负整数，或改用角色前、角色后',
+    position: '世界书条目的插入位置不受支持。请在素材副本中改为角色前、角色后或指定深度，其他位置请在原聊天中使用',
+    secondaryLogic: `世界书次要关键词使用了「非全部」等逻辑。${needsAdvanced}请重新选择次要关键词逻辑`,
+    decorators: '世界书条目开头的 @@ 指令不受支持。请只保留单行 @@activate 或 @@dont_activate，或改用常驻、停用开关',
+    extensions: '世界书条目有重复命名的设置。请在素材副本中只保留一套字段',
+    'content.macros': '世界书内容含不支持的宏，或单条超过 10 万字符。宏仅支持 {{char}}、{{user}}、{{scenario}} 和 {{type}}，请将其他宏改成普通文本或精简内容',
+    probability: '世界书条目的触发概率无效。请改为 0 到 100 的数字',
+    order: '世界书条目的顺序无效。请改为数字',
+    role: '世界书条目的消息角色无效。请改为系统、用户或助手',
+    id: '世界书条目编号无效。请在素材副本中为条目改用不超过 256 个字符的普通编号',
+};
+const worldSettingHints = {
+    world_info_min_activations: '创作不为凑足激活数扩大扫描。请在世界书全局设置中将最少激活数改为 0，或在原聊天中使用',
+    world_info_use_group_scoring: '世界书全局设置开启了分组评分。请勾选「启用酒馆高级世界书」，或关闭全局分组评分',
+    world_info_depth: '世界书扫描深度无效。请在全局设置或该世界书中改为非负整数',
+    world_info_recursive: '世界书递归扫描设置无效。请在全局设置或该世界书中重新选择开或关',
+    world_info_max_recursion_steps: '世界书最大递归步数无效。请在全局设置中改为 0 到 33 的整数',
+};
+const basicOption = '勾选「只取角色基础资料」';
+const cardHints = {
+    extensions: `角色卡扩展设置的格式无效。请${basicOption}跳过，或修正角色卡`,
+    'extensions.regex_scripts': `创作不执行角色卡正则脚本。请${basicOption}跳过，或在角色卡副本中停用全部脚本并改选该副本，也可在原聊天中使用原卡`,
+    depth_prompt: `创作不插入角色深度提示。请${basicOption}跳过，或在角色卡副本中清空、转写到角色描述后改选该副本，也可在原聊天中使用原卡`,
+    character_book: `角色卡内嵌世界书的格式无效。请${basicOption}跳过，或修正角色卡，也可关闭「启用酒馆高级世界书」`,
+    'character_book.name': `角色卡内嵌世界书的名称无效。请${basicOption}跳过，或改为不含斜杠、不超过 256 个字符的名称，也可关闭「启用酒馆高级世界书」`,
+};
+
+function worldbookHint(field) {
+    const [, scope, name] = /^(worldbook(?:\.entry)?|world_info_settings|character)\.(.+)$/.exec(field) || [];
+    const hints = { world_info_settings: worldSettingHints, character: cardHints }[scope] || worldbookHints;
+    if (name && Object.hasOwn(hints, name)) return hints[name];
+    if (/^worldbook\.entry(\.\w+)?$/.test(field)) return '世界书条目设置无效。请在素材副本中检查条目格式、编号和各项开关，修正后重试，或在原聊天中使用';
+    return '';
 }
 
 export function writingProblem(error) {
@@ -253,8 +375,17 @@ export function writingProblem(error) {
     if (error.status === 401 || error.status === 403) return { message: '登录状态已失效，请确认当前账号。' };
     if (error.status === 413) return { message: '请求内容过大（HTTP 413）。请先在本地保留完整内容，再精简后重试。' };
     if (error.name === 'TimeoutError') return { message: '等待服务器响应超时。' };
+    const fields = Array.isArray(problem?.details?.fields) ? problem.details.fields.filter(field => typeof field === 'string') : [];
+    const hints = fields.map(worldbookHint);
+    // 服务端不说明出错的书由谁带入，关联书和内嵌书可以跳过，手选的书不行。
+    const linked = `若该书由角色卡关联或内嵌，也可${basicOption}跳过，手选的书仍需可用。`;
+    if (hints.length && hints.every(Boolean)) {
+        const message = hints.map((hint, index) => `${hint}（${fields[index]}）`).join('；') + '。';
+        return { message: message + (fields.some(field => field.startsWith('worldbook.')) ? linked : '') };
+    }
     const detail = problem && describeAgentError({ code: problem.code, details: problem.details });
-    if (detail) return { message: detail };
+    if (detail) return { message: problem.code === 'workspace-resource-unavailable' && fields.includes('worldbookIds') ? `${detail}。${linked}` : detail };
+    if (/[\u4e00-\u9fff]/.test(problem?.message)) return { message: problem.message };
     if (error.status) return { message: `请求失败（HTTP ${error.status}），请检查当前账号和服务状态。` };
     return { message: error instanceof TypeError ? '无法连接服务器，请检查网络后重试。' : error.message };
 }

@@ -1,17 +1,23 @@
 import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
 import { appendDraft, directorContent } from '../actions/writing-director.js';
+import { planActions, planContent, readPlan } from '../actions/writing-plan.js';
+import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../actions/writing-rewrite.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
-import { escapeHtml } from '../core/utils.js';
+import { renderRewriteDiff, renderRewritePreview } from '../components/writing-rewrite.js';
+import { escapeHtml, formatNumber } from '../core/utils.js';
 
 // 一个作品同时只有一轮演绎。run 保存起稿时的正文和各步结果，采纳前不接触草稿。
 // phase：running 生成中，paused 等作者继续，unknown 结果未确认，ready 可采纳。
-export function createDirector({ find, api, view, adopt, locked, pendingChanged }) {
+// 人物自主的每一步先选人再演绎，选人结果记在 run.plan，不算步数，也不进入正文和计时。
+// replaceText 可选，提供时重写和撤销使用各自的版本名称。
+export function createDirector({ find, api, view, adopt, replaceText, locked, pendingChanged }) {
     const part = name => find(`[data-director="${name}"]`);
     const field = name => find(`[data-director-field="${name}"]`);
     const button = action => find(`[data-director-action="${action}"]`);
     let work = null;
     let run = null;
+    let undo = null;
     let characters = null;
     let cast = [];
     let loading = false;
@@ -22,6 +28,14 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
 
     const active = () => Boolean(run && run.phase !== 'ready');
     const currentScene = () => work.writing.scenes.find(scene => scene.id === work.writing.activeSceneId);
+    const manuscript = () => find('[data-writing-field="text"]');
+    const actorIds = () => cast.filter(Boolean);
+    const pausable = () => Boolean(run?.phase === 'running' && !run.stopping && !run.pausing && (run.remaining > 1 || run.planning));
+    const undoable = () => {
+        if (!undo || run || locked()) return false;
+        const scene = currentScene();
+        return scene.id === undo.sceneId && scene.text === undo.after;
+    };
 
     function staleReason() {
         if (!run) return '';
@@ -47,6 +61,26 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         return '';
     }
 
+    // 划选正文时单独更新。偏移到提交时才精确换算。
+    function refreshRewrite() {
+        if (!work) return;
+        const { selectionStart, selectionEnd } = manuscript();
+        const rewriting = run?.mode === 'rewrite';
+        const length = rewriting ? run.range.end - run.range.start : selectionEnd - selectionStart || 0;
+        part('selection').textContent = length ? `${rewriting ? '已锁定' : '已选'} ${formatNumber(length)} 字符` : '未选择文字';
+        button('rewrite').textContent = rewriting && run.steps.length ? '换一版' : '重写选区';
+        button('rewrite').disabled = Boolean(active() || blockReason() || staleReason() || (run ? !rewriting : !length));
+    }
+
+    function actorHint() {
+        const actor = field('actor').value;
+        const strict = work.writing.research?.strict;
+        if (actor === 'auto') {
+            return `每步先选人再演绎，共调用两次模型。演员会收到自己的卡片、所知的记忆与考据、正文和续稿、导演指令及公开简述${strict ? '' : '，以及命中的世界书（开启严格视角可排除）'}，不会收到创作简述、调度要求和停笔要求。`;
+        }
+        return strict && actor ? '严格视角下，角色自己的卡片、当前正文和续稿、导演指令、停笔要求及公开简述仍会传给模型。' : '';
+    }
+
     // 正文每次输入都会调用，只改状态文字和按钮，不重建表单或预览。
     function refresh() {
         pendingChanged();
@@ -56,19 +90,21 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         const blocked = blockReason();
         const stale = staleReason();
         const hint = part('hint');
-        const reminder = work.writing.research?.strict && field('actor').value
-            ? '严格视角下，角色自己的卡片、当前正文和续稿、导演指令、停笔要求及公开简述仍会传给模型。' : '';
-        hint.textContent = busy ? '' : blocked || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。${reminder}`;
+        hint.textContent = busy ? '' : blocked || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。${actorHint()}`;
         hint.classList.toggle('is-warning', Boolean(blocked));
         for (const action of ['step', 'continuous']) {
-            button(action).disabled = Boolean(busy || blocked || stale || run?.mode === 'compose');
+            button(action).disabled = Boolean(busy || blocked || stale || ['compose', 'rewrite'].includes(run?.mode));
         }
         button('compose').disabled = Boolean(busy || blocked || run);
+        button('pause').disabled = !pausable();
         button('stop').disabled = !busy || run.stopping;
+        button('undo').hidden = !undoable();
+        refreshRewrite();
         button('resume').hidden = !['paused', 'unknown'].includes(phase);
         button('resume').disabled = Boolean(phase === 'paused' && stale);
         button('resume').textContent = phase === 'unknown' ? '检查状态' : '继续下一步';
-        const status = phase === 'running' ? run.stopping ? '正在停止…' : `正在生成：${run.label}…`
+        const status = phase === 'running' ? run.stopping ? '正在停止…'
+            : `${run.planning ? '正在选择下一位人物' : `正在生成：${run.label}`}…${run.pausing ? '完成后暂停。' : ''}`
             : phase === 'paused' ? stale ? '已暂停，后续步骤不能继续。' : `已暂停，还有 ${run.remaining} 步。可修改导演指令后继续。` : notice;
         // 流式更新时不重复播报相同状态。
         if (part('status').textContent !== status) part('status').textContent = status;
@@ -77,7 +113,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         part('live').textContent = run?.live || '';
         part('stale').hidden = !stale;
         if (part('stale').textContent !== stale) part('stale').textContent = stale;
-        button('adopt').disabled = Boolean(busy || stale || !run?.steps.length);
+        button('adopt').disabled = Boolean(busy || stale || locked() || !run?.steps.length);
         button('discard').disabled = !discardable();
     }
 
@@ -87,14 +123,19 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
     }
 
     function showSteps() {
-        part('steps').innerHTML = renderSteps(run?.steps || []);
+        const rewritten = run?.mode === 'rewrite' && run.steps[0]?.text;
+        part('steps').innerHTML = rewritten ? renderRewritePreview(run.scene.text, run.range, rewritten) : renderSteps(run?.steps || []);
+        part('diff').hidden = !rewritten;
+        part('diff').innerHTML = rewritten ? renderRewriteDiff(run.original, rewritten) : '';
         refresh();
     }
 
     function showCast() {
-        const rotating = field('actor').value === 'rotate';
-        part('cast').hidden = !rotating;
-        if (rotating) part('cast').innerHTML = renderCast(characters, cast);
+        const actor = field('actor').value;
+        const auto = actor === 'auto';
+        part('schedule').hidden = !auto;
+        part('cast').hidden = !auto && actor !== 'rotate';
+        if (!part('cast').hidden) part('cast').innerHTML = renderCast(characters, cast, auto);
     }
 
     function showActors() {
@@ -140,7 +181,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
     function dispose() {
         // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
         run?.task?.stop();
-        run = null;
+        run = undo = null;
         pendingChanged();
     }
 
@@ -151,6 +192,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         opened = false;
         loadError = notice = '';
         if (!work) return;
+        for (const type of ['select', 'selectionchange', 'keyup', 'click']) manuscript().addEventListener?.(type, refreshRewrite);
         showError('');
         showActors();
         showConnections();
@@ -180,56 +222,123 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         if (staleReason()) {
             throw new Error(`${currentScene().text === current.scene.text ? '作品资料已变动' : '当前场景正文已修改'}，后续步骤没有继续生成。`);
         }
-        const compose = current.mode === 'compose';
-        const actor = compose ? null : nextActor(current.firstTurn + current.steps.length);
         const { title, writing } = work;
-        const index = writing.scenes.findIndex(scene => scene.id === current.scene.id);
+        const { scene } = current;
+        const details = { title, kind: writing.kind, brief: writing.brief, research: writing.research };
+        const createTask = spec => {
+            current.task = api.createTask(work, { ...spec, sceneId: scene.id, connectionId: field('connection').value });
+        };
+        current.planning = false;
+        if (current.mode === 'rewrite') {
+            current.label = '选区重写';
+            createTask({
+                kind: 'rewrite',
+                content: rewriteContent({ work: details, scene, range: current.range, instructions: field('rewrite').value.trim() }),
+            });
+            return;
+        }
+        const compose = current.mode === 'compose';
+        const index = writing.scenes.findIndex(item => item.id === scene.id);
+        const previous = writing.scenes[index - 1];
+        const directive = field('directive').value.trim();
+        const ending = field('ending').value.trim();
+        const words = readNumber('words', '目标字数');
+        const auto = !compose && field('actor').value === 'auto';
+        if (auto) {
+            const ids = actorIds();
+            if (!characters || !ids.length) throw new Error('请至少勾选一位可自主行动的人物。');
+            const content = planContent({
+                work: details, scene, previous, steps: current.steps, characters, cast: ids,
+                directive, schedule: field('schedule').value.trim(), ending, remaining: current.remaining,
+            });
+            const { plan } = current;
+            // 暂停期间改过依据才重新选人，否则沿用已完成的选择。
+            if (!plan || !ids.includes(plan.actor.id) || current.resumed && plan.content !== content) {
+                Object.assign(current, { plan: null, planning: true, planInput: { content, cast: ids } });
+                createTask({ kind: 'plan', content });
+                return;
+            }
+        } else {
+            current.plan = null;
+        }
+        const { plan } = current;
+        const actor = plan ? plan.actor : compose ? null : nextActor(current.firstTurn + current.steps.length);
         const content = directorContent({
-            mode: current.mode, work: { title, kind: writing.kind, brief: writing.brief, research: writing.research },
-            scene: current.scene, previous: writing.scenes[index - 1], steps: current.steps, actor,
-            directive: field('directive').value.trim(), ending: field('ending').value.trim(),
-            words: readNumber('words', '目标字数'),
-            step: current.total - current.remaining + 1, total: current.total,
+            mode: current.mode, work: details, scene, previous, steps: current.steps, actor,
+            action: plan && planActions.get(plan.action), directive, words,
+            // 步数和停笔安排属于调度，不告诉自主行动的演员。
+            ending: plan ? '' : ending,
+            step: plan ? 1 : current.total - current.remaining + 1, total: plan ? 1 : current.total,
         });
         current.label = compose ? '短篇' : `第 ${current.steps.length + 1} 步 · ${actor?.name || '叙述者'}`;
-        current.task = api.createTask(work, {
-            kind: compose ? 'compose' : 'direct', sceneId: current.scene.id, actorId: actor?.id,
-            previousTurnId: current.previousTurnId,
-            connectionId: field('connection').value, content,
+        createTask({
+            kind: compose ? 'compose' : 'direct', actorId: actor?.id,
+            previousTurnId: current.previousTurnId, content,
         });
+    }
+
+    // 只有演绎结果计入步数和世界书计时。
+    function receive(current, text) {
+        const { turn } = current.task;
+        current.live = '';
+        if (current.planning) {
+            const { content, cast: ids } = current.planInput;
+            const plan = readPlan(text, characters, ids);
+            if (plan.stop) {
+                current.remaining = 0;
+                current.ended = `人物自主停笔${plan.reason ? `：${plan.reason}` : ''}。`;
+            } else {
+                current.plan = { ...plan, content };
+            }
+        } else if (current.mode === 'rewrite') {
+            current.steps = [{ label: current.label, text: readRewrite(text, current.original) }];
+            current.remaining = 0;
+        } else {
+            current.previousTurnId = turn?.id;
+            current.worldInfo = turn?.writingWorldInfo;
+            current.steps.push({ label: current.label, text });
+            current.plan = null;
+            current.remaining--;
+        }
+        current.task = null;
+    }
+
+    function finishNotice({ stopping, ended, steps }) {
+        const kept = steps.length ? '已完成的部分可以采纳或放弃。' : '正文没有改动。';
+        if (ended) return ended + kept;
+        if (stopping) return `已停止，${kept}`;
+        return run.mode === 'rewrite' ? '重写完成，采纳后才会替换选区。' : '生成完成，采纳后才会加入草稿。';
     }
 
     async function advance() {
         const current = run;
         current.phase = 'running';
+        current.pausing = false;
         notice = '';
         showError('');
         try {
             // 停止时仍要等未确认的调用收尾，但不再开始新的一步。
             while (current.remaining && (current.task || !current.stopping)) {
                 if (!current.task) prepare(current);
+                current.resumed = false;
                 refresh();
                 const text = await current.task.run(turn => {
-                    if (run !== current) return;
+                    if (run !== current || current.planning) return;
                     current.live = turn.content || '';
                     refresh();
                 });
                 if (run !== current) return;
-                current.previousTurnId = current.task.turn?.id;
-                current.worldInfo = current.task.turn?.writingWorldInfo;
-                current.steps.push({ label: current.label, text });
-                current.task = null;
-                current.live = '';
-                current.remaining--;
+                const planned = current.planning;
+                receive(current, text);
                 showSteps();
                 // 依据已变时不停在暂停，由 prepare 拒绝下一步并收尾。
-                if (current.remaining && !current.stopping && field('pause').checked && !staleReason()) {
+                if (current.remaining && !current.stopping && (current.pausing || !planned && field('pause').checked) && !staleReason()) {
                     current.phase = 'paused';
                     return;
                 }
             }
             current.phase = 'ready';
-            notice = current.stopping ? '已停止，已完成的部分可以采纳或放弃。' : '生成完成，采纳后才会加入草稿。';
+            notice = finishNotice(current);
         } catch (problem) {
             if (run !== current) return;
             const { message } = writingProblem(problem);
@@ -242,7 +351,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
             current.live = '';
             current.phase = 'ready';
             if (!problem.stopped) showError(message);
-            else notice = current.steps.length ? '已停止，已完成的部分可以采纳或放弃。' : '已停止，正文没有改动。';
+            else notice = finishNotice({ ...current, stopping: true });
         } finally {
             if (run === current) {
                 // 结果未确认时保留停止意图，核对到已完成的结果后也不再开始下一步。
@@ -254,10 +363,19 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
     }
 
     async function start(mode) {
-        if (active() || blockReason() || staleReason() || run && [mode, run.mode].includes('compose')) return;
+        if (active() || blockReason() || staleReason() || run && (mode !== run.mode || mode === 'compose')
+            && [mode, run.mode].some(value => ['compose', 'rewrite'].includes(value))) return;
         let total = 1;
+        let range = run?.range;
         try {
             if (mode === 'continuous') total = readNumber('steps', '连续步数');
+            if (mode === 'rewrite') {
+                range ||= readSelection(currentScene().text, manuscript());
+                if (!field('rewrite').value.trim()) {
+                    field('rewrite').focus();
+                    throw new Error('请填写重写指令。');
+                }
+            }
         } catch (problem) {
             showError(problem.message);
             return;
@@ -268,8 +386,9 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         run ||= {
             scene: { id, title, text }, revision: work.contentRevision,
             firstTurn: sceneProgress(currentScene()).rotation, steps: [], live: '', task: null,
+            ...range ? { range, original: text.slice(range.start, range.end) } : {},
         };
-        Object.assign(run, { mode, total, remaining: total, stopping: false });
+        Object.assign(run, { mode, total, remaining: total, stopping: false, plan: null, ended: '' });
         await advance();
     }
 
@@ -289,6 +408,7 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
             run.stopping = true;
             run.task.stop();
         }
+        run.resumed = run.phase === 'paused';
         await advance();
     }
 
@@ -299,21 +419,60 @@ export function createDirector({ find, api, view, adopt, locked, pendingChanged 
         showSteps();
     }
 
+    // 替换后选中新文字并保持滚动位置，方便核对。
+    function replaceSelection(value, label, start, length) {
+        const text = manuscript();
+        const { scrollTop } = text;
+        if (replaceText) replaceText(value, label);
+        else adopt(value, {});
+        text.setSelectionRange(toControl(value, start), toControl(value, start + length));
+        text.scrollTop = scrollTop;
+    }
+
+    function adoptRun() {
+        if (!run?.steps.length || active() || staleReason() || locked()) return;
+        if (run.mode === 'rewrite') {
+            adoptRewrite();
+            return;
+        }
+        const text = appendDraft(run.scene.text, run.steps);
+        const updates = {};
+        if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
+        if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
+        adopt(text, updates);
+        clear('已加入草稿，请检查后保存作品。');
+    }
+
+    function adoptRewrite() {
+        const { scene, range, original, steps: [{ text }] } = run;
+        const after = applyRewrite(scene.text, range, text);
+        replaceSelection(after, '选区重写前', range.start, text.length);
+        undo = { sceneId: scene.id, before: scene.text, after, start: range.start, length: original.length };
+        clear('已替换选区，原文已留版，请检查后保存作品。');
+    }
+
+    function undoRewrite() {
+        if (!undoable()) return;
+        const { before, start, length } = undo;
+        replaceSelection(before, '撤销重写前', start, length);
+        undo = null;
+        clear('已撤销重写，撤销前的正文已留版，请检查后保存作品。');
+    }
+
     async function handleAction(action) {
         if (!work) return;
-        if (['step', 'continuous', 'compose'].includes(action)) await start(action);
+        if (['step', 'continuous', 'compose', 'rewrite'].includes(action)) await start(action);
         else if (action === 'stop') await stop();
         else if (action === 'characters') await loadCharacters();
         else if (action === 'resume') await resume();
         else if (action === 'discard' && discardable()) clear('已放弃，正文没有改动。');
-        else if (action === 'adopt' && run?.steps.length && !active() && !staleReason()) {
-            const text = appendDraft(run.scene.text, run.steps);
-            const updates = {};
-            if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
-            if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
+        else if (action === 'pause' && pausable()) {
+            run.pausing = true;
+            refresh();
+        } else if (['adopt', 'undo'].includes(action)) {
             try {
-                adopt(text, updates);
-                clear('已加入草稿，请检查后保存作品。');
+                if (action === 'undo') undoRewrite();
+                else adoptRun();
             } catch (problem) {
                 showError(problem.message);
             }

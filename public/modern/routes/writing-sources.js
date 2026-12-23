@@ -1,7 +1,7 @@
 import { renderSourceChips, renderSourceLinks, renderSourceOptions, sourcePageSize, writingSources } from '../components/writing-sources.js';
 
 // 搜索和勾选只触及对应素材列表。选择顺序由 sources 持有，与搜索结果或当前页无关。
-export function createSourcePicker({ state, find, changed }) {
+export function createSourcePicker({ state, find, changed, renderSelected = renderSourceChips }) {
     let choices;
     let work;
     const limits = {};
@@ -18,7 +18,7 @@ export function createSourcePicker({ state, find, changed }) {
     function showSelection(key) {
         const ids = work.writing.sources[key];
         find(`[data-writing-count="${key}"]`).textContent = `已选 ${ids.length}${key === 'characterIds' ? ' 张' : ' 本'}`;
-        find(`[data-writing-chips="${key}"]`).innerHTML = renderSourceChips(key, choices[key], ids);
+        find(`[data-writing-chips="${key}"]`).innerHTML = renderSelected(key, choices[key], ids);
     }
 
     function select(key, id, checked) {
@@ -55,5 +55,5 @@ export function createSourcePicker({ state, find, changed }) {
         }
     }
 
-    return { update, select, remove, showOptions };
+    return { update, select, remove, showOptions, showSelection };
 }

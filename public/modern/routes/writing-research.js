@@ -1,10 +1,16 @@
 import { searchProviders, sourceUrl } from '../actions/writing.js';
+import { disclosureWarning, factLimit, groupFacts, progressEntries, sceneLabel, sceneSource } from '../actions/writing-ledger.js';
+import { privateHints } from '../actions/writing-questions.js';
 import {
-    renderAliases, renderAudience, renderFacts, renderOriginals, renderResults, renderStartScenes, sceneLabel,
+    renderAccessFilter, renderAliases, renderAudience, renderFacts, renderOriginals, renderProgress, renderResults, renderStartScenes,
 } from '../components/writing-research.js';
+import { createHints } from './writing-hints.js';
+import { createQuestions } from './writing-questions.js';
+
+const fullMessage = `条目已达 ${factLimit} 条，请整理后再添加。`;
 
 // 编辑中的单条资料先留在表单里。加入作品后才和正文共用保存、冲突保护和审修过期检查。
-export function createResearch({ find, api, view, changed, pendingChanged }) {
+export function createResearch({ find, api, view, changed, pendingChanged, locked = () => '' }) {
     const part = name => find(`[data-research="${name}"]`);
     const field = name => find(`[data-research-field="${name}"]`);
     const button = action => find(`[data-research-action="${action}"]`);
@@ -14,6 +20,9 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
     let pending = false;
     let results = [];
     let loading = false;
+    let undo = null;
+    const hints = createHints({ find, view, listed: id => questions.listed(id) });
+    const questions = createQuestions({ find, api, view, locked, pendingChanged, fillQuery, record: recordQuestion, ignore: hints.ignore });
     const facts = () => work.writing.research?.facts || [];
     const newId = () => globalThis.crypto?.randomUUID?.() || `fact-${Date.now().toString(36)}-${facts().length}`;
 
@@ -34,6 +43,9 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         results = [];
         editing = '';
         loading = false;
+        undo = null;
+        hints.reset();
+        questions.setWork(null);
         setPending(false);
     }
 
@@ -46,8 +58,47 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
     }
 
     function showFacts() {
-        part('count').textContent = `考据条目 · ${facts().length}`;
-        part('facts').innerHTML = renderFacts(work.writing, work.characters || []);
+        const actors = work.characters || [];
+        const filter = readFilter();
+        const shown = groupFacts(work.writing, filter, actors).reduce((sum, item) => sum + item.facts.length, 0);
+        const total = facts().length;
+        part('count').textContent = `考据条目 · ${shown === total ? total : `${shown} / ${total}`}`;
+        part('facts').innerHTML = renderFacts(work.writing, actors, false, filter);
+        const entries = progressEntries(work.writing, filter);
+        part('progress-count').textContent = `场景进展汇总 · ${entries.length}`;
+        part('progress').innerHTML = renderProgress(entries, actors);
+        button('undo').hidden = !undoable();
+    }
+
+    function readFilter() {
+        return Object.fromEntries(['query', 'category', 'state', 'access', 'group'].map(name => [name, field(`filter-${name}`).value]));
+    }
+
+    function showAccessFilter() {
+        const select = field('filter-access');
+        const { value } = select;
+        select.innerHTML = renderAccessFilter(work.characters || []);
+        select.value = value;
+    }
+
+    // 只撤销最近一次条目改动。之后条目另有变化时不再提供，避免覆盖新内容。
+    function undoable() {
+        return Boolean(undo?.after) && undo.after === JSON.stringify(facts());
+    }
+
+    function remember() {
+        undo = { before: structuredClone(work.writing.research), after: '' };
+    }
+
+    function restore() {
+        const { research } = work.writing;
+        const { before } = undo;
+        // 首条记录会自动开启严格视角，撤销它时一并还原。
+        if (!before && research.strict && !research.aliases.length && !research.publicBrief) delete work.writing.research;
+        else research.facts = before?.facts || [];
+        undo = null;
+        edit();
+        updated('已撤销上次条目改动，请保存作品。');
     }
 
     function showScene() {
@@ -60,6 +111,7 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         start.innerHTML = renderStartScenes(work.writing);
         start.value = previous;
         showFacts();
+        questions.status();
     }
 
     function showChoices() {
@@ -93,6 +145,7 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
             target.characters = actors;
             part('aliases').innerHTML = renderAliases(actors, work.writing.research?.aliases || []);
             showActors(selectedActors());
+            showAccessFilter();
             if (!cached) showFacts();
         } catch {
             if (target !== work) return;
@@ -117,10 +170,13 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
             work = view.draft;
             const secret = field('secret');
             dialog().addEventListener('close', () => { secret.value = ''; });
+            showAccessFilter();
+            questions.setWork(work);
             refresh();
             showChoices();
         } else {
             showScene();
+            questions.showConnections();
         }
     }
 
@@ -137,7 +193,7 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         part('error').textContent = '';
         field('kind').value = adapt ? 'adaptation' : item.kind || 'pending';
         showOriginals(adapt ? item.id : item.overrides || '');
-        for (const name of ['text', 'source', 'quote', 'url', 'fromSceneId']) field(name).value = item[name] || '';
+        for (const name of ['category', 'text', 'source', 'quote', 'url', 'fromSceneId']) field(name).value = item[name] || '';
         const date = item.at && !adapt ? new Date(item.at) : null;
         field('at').value = date ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, -1) : '';
         field('visibility').value = item.visibleTo === null ? 'public' : item.visibleTo?.length ? 'selected' : 'author';
@@ -151,6 +207,7 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
     }
 
     function updated(message) {
+        if (undo) undo.after = JSON.stringify(facts());
         changed();
         showMode();
         showFacts();
@@ -161,6 +218,7 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         const linked = facts().filter(fact => fact.overrides === item.id);
         const hint = linked.length ? `将解除 ${linked.length} 条改编的关联，改编内容仍保留。` : '';
         if ((remove || hint) && !window.confirm(`${hint}确定${remove ? '删除' : '变更'}这条记录吗？`)) return false;
+        remember();
         for (const fact of linked) fact.overrides = '';
         return true;
     }
@@ -173,7 +231,8 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         const at = value('at') ? new Date(value('at')) : new Date();
         const visibleTo = value('visibility') === 'public' ? null : value('visibility') === 'selected' ? selectedActors() : [];
         const error = part('error');
-        if (!editing && facts().length >= 512) error.textContent = '条目已达 512 条，请整理后再添加。';
+        if (!editing && facts().length >= factLimit) error.textContent = fullMessage;
+        else if (text.length > 8000) error.textContent = '事实或疑点最多 8000 字，请精简。';
         else if (!text) error.textContent = '请填写事实或疑点。';
         else if (url && !sourceUrl(url)) error.textContent = '请使用不含账号密码的 HTTP 或 HTTPS 链接。';
         else if (!Number.isFinite(at.getTime()) || field('at').validity.badInput || at.getUTCFullYear() > 9999) error.textContent = '请填写有效的录入时间。';
@@ -181,20 +240,78 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         else error.textContent = '';
         if (error.textContent) return;
         const original = facts().find(item => item.id === editing);
-        if (original?.kind === 'canon' && kind !== 'canon' && !unlink(original, false)) return;
+        const category = value('category');
+        const warning = disclosureWarning({ kind, category, visibleTo }, original);
+        if (warning && !window.confirm(warning)) return;
+        if (original?.kind === 'canon' && kind !== 'canon') {
+            if (!unlink(original, false)) return;
+        } else remember();
         const fact = {
             id: editing || newId(), kind, text, source: value('source'), quote: value('quote'), url,
             at: at.toISOString(), fromSceneId: field('fromSceneId').value, visibleTo,
             overrides: kind === 'adaptation' ? field('overrides').value : '',
+            ...(category ? { category } : {}),
         };
-        if (original) Object.assign(original, fact);
-        else ensureResearch().facts.push(fact);
+        if (original) {
+            Object.assign(original, fact);
+            if (!category) delete original.category;
+        } else ensureResearch().facts.push(fact);
         edit();
-        updated(original ? '条目已更新。' : '条目已加入作品。');
+        const hidden = !groupFacts(work.writing, readFilter(), work.characters || []).some(item => item.facts.some(({ id }) => id === fact.id));
+        updated((original ? '条目已更新。' : '条目已加入作品。') + (hidden ? '当前筛选未显示它。' : ''));
+    }
+
+    function recordQuestion(value) {
+        if (facts().length >= factLimit) return fullMessage;
+        const { category, ...rest } = value;
+        remember();
+        ensureResearch().facts.push({
+            id: newId(), kind: 'pending', url: '', at: new Date().toISOString(), visibleTo: [], overrides: '', ...rest,
+            ...(category ? { category } : {}),
+        });
+        updated('已记录为待确认，核实后可编辑知情范围。');
+        return '';
+    }
+
+    // 只填入，不搜索。是否发送始终由作者点「搜索」决定。
+    function fillQuery(question) {
+        const input = field('query');
+        if (input.disabled) return false;
+        input.value = question;
+        clearResults();
+        input.closest('details').open = true;
+        input.focus();
+        return true;
+    }
+
+    function clearResults() {
+        results = [];
+        part('results').replaceChildren();
+        part('search-status').textContent = '';
+    }
+
+    function locate(id) {
+        if (id === work.writing.activeSceneId) return find('[data-writing-field="text"]').focus();
+        // 复用目录按钮，切换时的占用检查和提示保持一致。
+        Array.from(find('[data-writing-scenes]').children).find(item => item.dataset.writingScene === id)?.click();
+    }
+
+    function collect(key) {
+        const entry = progressEntries(work.writing).find(item => item.key === key);
+        if (!entry || entry.stale) return showFacts();
+        edit({
+            text: entry.text, category: entry.category, visibleTo: entry.visibleTo, fromSceneId: entry.sceneId,
+            source: `${sceneSource(entry.scene)} · ${entry.label}`,
+        });
+        setPending(true);
+        part('editor').open = true;
+        field('text').focus();
     }
 
     function handleInput(target) {
         const { researchField: name, researchAlias: actorId } = target.dataset;
+        if (name?.startsWith('ask-')) return questions.handleInput(name.slice(4), target);
+        if (name?.startsWith('filter-')) return showFacts();
         if (actorId) {
             const aliases = ensureResearch().aliases;
             const item = aliases.find(alias => alias.actorId === actorId);
@@ -207,11 +324,11 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
             if (name === 'brief') data.publicBrief = target.value;
             else data.strict = target.checked;
         } else if (name === 'provider' || name === 'query') {
-            results = [];
-            part('results').replaceChildren();
-            part('search-status').textContent = '';
+            clearResults();
             return;
         } else if (name !== 'secret') {
+            // 改成秘密时先收回公开范围，需要公开时由作者重新选择并确认。
+            if (name === 'category' && target.value === 'secret' && field('visibility').value === 'public') field('visibility').value = 'author';
             showChoices();
             setPending(true);
             return;
@@ -237,8 +354,12 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
             input.value = '';
             dialog().close();
         } else {
-            results = [];
-            part('results').replaceChildren();
+            const hints = privateHints(value, target);
+            if (hints.length && !window.confirm(`问题含有${hints.join('、')}，将发送给 ${searchProviders.get(provider)}。确定公开搜索吗？`)) {
+                status.textContent = '尚未搜索，可先改写问题。';
+                return;
+            }
+            clearResults();
         }
         const controls = [button('key'), button('search'), field('provider'), field('query')];
         for (const control of controls) control.disabled = true;
@@ -264,11 +385,41 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         }
     }
 
+    function canDiscard() {
+        return !pending || window.confirm('当前条目尚未加入或更新，确定放弃表单中的修改吗？');
+    }
+
+    // 未打开过考据页时也能显示提示和切换。
+    function status() {
+        questions.status();
+        hints.status();
+    }
+
+    function showHints() {
+        const found = hints.questions();
+        if (!found.items.length) return hints.status();
+        find('[data-writing-tab="research"]').click();
+        open();
+        questions.showHints(found);
+    }
+
     function handleAction(action, target) {
+        if (action === 'hint-view') return showHints();
+        if (action === 'hint-ignore') return hints.ignoreAll();
         const id = target.dataset.researchId;
+        if (action.startsWith('ask-')) return questions.handleAction(action.slice(4), id);
         const item = facts().find(fact => fact.id === id);
         if (action === 'retry') return loadCharacters();
-        if (action === 'key') {
+        if (action === 'locate') return locate(id);
+        if (action === 'filter-reset') {
+            for (const name of ['query', 'category', 'state', 'access']) field(`filter-${name}`).value = '';
+            showFacts();
+        } else if (action === 'undo' || action === 'collect') {
+            if (action === 'undo' && !undoable()) return showFacts();
+            if (!canDiscard()) return;
+            if (action === 'undo') restore();
+            else collect(id);
+        } else if (action === 'key') {
             field('secret').value = '';
             part('key-title').textContent = `${searchProviders.get(field('provider').value)} 搜索密钥`;
             dialog().showModal();
@@ -278,11 +429,12 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         } else if (action === 'search' || action === 'write') {
             return request(action);
         } else if (action === 'record' && results[id]) {
-            if (facts().length >= 512) {
-                part('search-status').textContent = '条目已达 512 条，请整理后再添加。';
+            if (facts().length >= factLimit) {
+                part('search-status').textContent = fullMessage;
                 return;
             }
             const result = results[id];
+            remember();
             ensureResearch().facts.push({
                 ...result, id: newId(),
                 kind: 'pending', text: result.quote || result.source, visibleTo: [], fromSceneId: '', overrides: '',
@@ -295,13 +447,16 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         } else if (action === 'apply') {
             apply();
         } else if (item) {
-            if (pending && !window.confirm('当前条目尚未加入或更新，确定放弃表单中的修改吗？')) return;
+            if (!canDiscard()) return;
             if (action === 'delete') {
                 if (!unlink(item, true)) return;
                 facts().splice(facts().indexOf(item), 1);
                 edit();
                 updated('条目已删除。');
             } else if (action === 'confirm' && item.kind === 'pending') {
+                const warning = disclosureWarning({ ...item, kind: 'canon' }, item);
+                if (warning && !window.confirm(warning)) return;
+                remember();
                 item.kind = 'canon';
                 edit();
                 updated('已确认为原作，知情范围不变。');
@@ -309,5 +464,18 @@ export function createResearch({ find, api, view, changed, pendingChanged }) {
         }
     }
 
-    return { open, reset, refresh, showScene, handleInput, handleAction, get pending() { return pending; } };
+    return {
+        open, reset, refresh, showScene, handleInput, handleAction,
+        status, showConnections: questions.showConnections,
+        /** 供审稿等面板带入问题。只填入搜索框，正在搜索时返回 false。 */
+        ask(question) {
+            open();
+            return fillQuery(question);
+        },
+        /** 模型任务未结束，含结果未确认。 */
+        get active() { return questions.active; },
+        /** 正在等待模型，此时服务器不接受保存。 */
+        get generating() { return questions.generating; },
+        get pending() { return pending || questions.pending; },
+    };
 }

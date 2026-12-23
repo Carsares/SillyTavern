@@ -1,9 +1,12 @@
 import { newReviewSettings } from '../actions/writing-review.js';
+import { reviewQuestions } from '../actions/writing-review-panel.js';
 import { matchingSkills, newWorkflow, runWorkflowStep, validateWorkflow } from '../actions/writing-workflow.js';
 import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
 import { renderCandidate, renderReport } from '../components/writing-review.js';
+import { renderPanel, renderQuestions } from '../components/writing-review-panel.js';
 import { modelOptions, renderItems, skillLabels, stepLabels } from '../components/writing-workflow.js';
+import { bindQuestions, carryQuestion, openReviewers } from './writing-review-panel.js';
 
 function makeItem(group, kind = 'direct') {
     const id = globalThis.crypto.randomUUID?.() || Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4))).join('-');
@@ -34,11 +37,22 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
             || current.revision !== view.draft.contentRevision || current.scene !== scene() || current.original !== scene().text;
     }
 
+    // 占用时服务器不接受保存，先提示占用者。回调只返回布尔值时用通用提示。
+    function blockReason() {
+        const reason = locked();
+        if (reason) return typeof reason === 'string' ? reason : '请先处理导演、审稿或摘要结果。';
+        if (invalid) return invalid;
+        if (view.dirty || view.conflict) return '请先保存作品。';
+        if (view.busy) return '请等待操作完成。';
+        return config().steps.some(step => step.enabled) ? '' : '请添加并启用步骤。';
+    }
+
     function status() {
         if (!view.draft?.id) return;
-        const reason = run ? stale(run) ? '作品已修改，候选已过时，请停止流程。' : ''
-            : invalid || (view.dirty || view.conflict ? '请先保存作品。' : view.busy ? '请等待操作完成。'
-                : locked() ? '请先处理导演、审稿或摘要结果。' : !config().steps.some(step => step.enabled) ? '请添加并启用步骤。' : '');
+        showReason(run ? stale(run) ? '作品已修改，候选已过时，请停止流程。' : '' : blockReason());
+    }
+
+    function showReason(reason) {
         const hint = part('hint');
         if (hint) hint.textContent = reason;
         for (const action of ['start', 'next', 'skip', 'adopt']) {
@@ -61,7 +75,7 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         let controls = '<button type="button" class="primary-button" data-flow="start">运行流程</button>';
         let prompt = '';
         if (run) {
-            const { steps, index, busy, resume, failed, text, original, report, remaining } = run;
+            const { steps, index, busy, resume, failed, text, original, report, panel, questions, remaining } = run;
             const step = steps[index];
             controls = '';
             if (resume) controls = '<button type="button" class="secondary-button" data-flow="check">检查状态</button>';
@@ -71,9 +85,10 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
                     if (report?.status !== 'fail') controls += '<button type="button" class="secondary-button" data-flow="skip">跳过</button>';
                 } else if (text !== original) controls = '<button type="button" class="primary-button" data-flow="adopt">采纳候选</button>';
             }
+            if (failed && panel && report?.status === 'uncertain') controls = '<button type="button" class="secondary-button" data-flow="configure">放弃候选并调整审稿人</button>';
             controls += `<button type="button" class="secondary-button" data-flow="stop" ${run.stopping && !resume ? 'disabled' : ''}>停止流程</button>`;
             prompt = `<strong>${failed ? '流程已中止，仅供查看' : step ? `第 ${index + 1}/${steps.length} 步 · ${stepLabels.get(step.kind)}` : '流程完成'} · 剩余返修 ${remaining} 轮</strong>`;
-            part('preview').innerHTML = (report ? renderReport(report) : '') + (text !== original ? renderCandidate(original, text) : '');
+            part('preview').innerHTML = (report ? (panel ? renderPanel(report, panel) : renderReport(report)) + (busy ? '' : renderQuestions(questions, 'data-flow')) : '') + (text !== original ? renderCandidate(original, text) : '');
         } else part('preview').innerHTML = '';
         const step = run ? run.steps[run.index] : config().steps.find(item => item.enabled);
         part('run').innerHTML = `<div class="writing-details">
@@ -106,6 +121,7 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
 
     function render() {
         if (!view.draft?.id) return;
+        bindQuestions(part('preview'), () => run?.questions || []);
         for (const group of ['steps', 'skills']) {
             part(group).innerHTML = renderItems(group, config()[group], view.connections);
             button(group).disabled = config()[group].length >= (group === 'steps' ? 8 : 16);
@@ -209,11 +225,15 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         try {
             if (!skip) {
                 const result = await runWorkflowStep({
-                    draft: current.draft, step, text: current.text, remainingRounds: current.remaining,
+                    draft: current.draft, step, text: current.text, remainingRounds: current.remaining, repaired: current.repaired,
                     generate: spec => generate(current, spec),
-                    onStep: ({ report }) => { if (report) current.report = report; },
+                    onStep: ({ report, reports, reasons }) => {
+                        if (report) Object.assign(current, { report, panel: reports ? { reports, reasons } : null });
+                    },
                 });
                 if (stale(current) || current.stopping) return;
+                // 续写只在末尾追加，已修位置不变。
+                current.repaired = result.repaired || (result.text.startsWith(current.text) ? current.repaired : []);
                 current.text = result.text;
                 current.report = result.report;
                 current.remaining -= result.rounds;
@@ -227,12 +247,14 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
                     return;
                 }
             }
+            if (status === 'uncertain' && current.panel) throw new Error('审稿人有分歧或待确认，不能采纳。停止流程即保留原稿，也可调整审稿人后重新运行。');
             if (status && status !== 'pass') throw new Error('审稿未通过或待确认，不能采纳。');
         } catch (error) {
             current.failed = writingProblem(error).message;
         } finally {
             if (run === current) {
                 current.busy = false;
+                current.questions = reviewQuestions(current.report, current.panel?.reports);
                 if (current.stopping) dispose();
                 draw();
                 part('message').textContent = current.stopping ? '已停止，正文未改动。' : current.failed || '';
@@ -245,13 +267,14 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         if (view.busy) return;
         if (!run) {
             if (action !== 'start') return configure(action, target);
-            if (view.dirty || view.conflict || locked() || invalid) return;
+            const reason = blockReason();
+            if (reason) return showReason(reason);
             const steps = validateWorkflow(config()).steps.filter(item => item.enabled);
-            if (!steps.length) return;
             const draft = view.draft;
             run = {
                 draft, scene: scene(), revision: draft.contentRevision, original: scene().text, text: scene().text,
                 index: 0, steps, remaining: draft.writing.review?.maxRounds ?? newReviewSettings().maxRounds, rotation: 0,
+                panel: null, repaired: [], questions: [],
             };
             return advance(false);
         }
@@ -266,6 +289,17 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
                 run.resume = null;
             }
             return draw();
+        }
+        if (action === 'research') {
+            const hint = carryQuestion(find, run.questions[target.dataset.questionIndex]?.text);
+            if (hint) part('message').textContent = hint;
+            return;
+        }
+        if (action === 'configure' && !run.busy && run.failed) {
+            if (run.text !== run.original && !window.confirm('当前候选将被放弃，原稿不变。确定调整审稿人吗？')) return;
+            dispose();
+            draw();
+            return openReviewers(find);
         }
         if (run.busy || run.failed || stale(run)) return;
         if (run.steps[run.index]) {

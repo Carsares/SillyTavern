@@ -15,6 +15,13 @@
     font-size: 14px;
 }
 
+/* 触屏输入框小于 16px 时，部分手机会在聚焦时放大整页。 */
+@media (pointer: coarse) {
+    .writing-workspace :is(.text-input, .select-input) {
+        font-size: 16px;
+    }
+}
+
 .writing-workspace textarea {
     padding: 10px 12px;
     resize: vertical;
@@ -341,6 +348,11 @@
     white-space: pre-wrap;
 }
 
+/* 键盘切换焦点时，页面滚动避开吸顶的顶栏和作品栏。 */
+html:has(.writing-editor) {
+    scroll-padding-top: calc(var(--modern-topbar-height, 66px) + 72px);
+}
+
 /* 写作时把正文留在同一个控件，目录与作品信息独立滚动。 */
 .writing-editor-head {
     position: sticky;
@@ -369,7 +381,7 @@
 }
 
 .writing-editor {
-    grid-template-columns: minmax(254px, 26%) minmax(0, 1fr);
+    grid-template-columns: minmax(280px, 32%) minmax(0, 1fr);
     grid-template-rows: auto 1fr;
 }
 
@@ -469,7 +481,7 @@
     margin-bottom: 14px;
 }
 
-@container writing-tools (min-width: 306px) {
+@container writing-tools (min-width: 360px) {
     .writing-tabs {
         grid-template-columns: repeat(6, minmax(0, 1fr));
     }
@@ -647,12 +659,12 @@
     white-space: pre-wrap;
 }
 
-:is(#writing-panel-review, [data-flow-preview]) del {
+.writing-settings del {
     background: color-mix(in srgb, var(--danger) 16%, transparent);
     text-decoration-color: var(--danger);
 }
 
-:is(#writing-panel-review, [data-flow-preview]) ins {
+.writing-settings ins {
     background: color-mix(in srgb, var(--success) 20%, transparent);
     text-decoration-color: var(--success);
 }
@@ -724,7 +736,24 @@
     overflow: auto;
 }
 
-@container writing (max-width: 760px) {
+/* 工具内容较长时正文吸顶，始终与当前操作并排。视口过矮时不吸顶，避免正文底部够不到。 */
+@media (min-height: 560px) {
+    @container writing (min-width: 700.02px) {
+        .writing-manuscript {
+            position: sticky;
+            top: calc(var(--modern-topbar-height, 66px) + 72px);
+        }
+    }
+}
+
+/* 素材工坊和调整素材需要核对长文本，展开时与正文各占一半。 */
+@container writing (min-width: 700.02px) {
+    .writing-editor:has(#writing-panel-sources:not([hidden]) :is([data-extract="panel"][open], [data-rebind="panel"])) {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@container writing (max-width: 700px) {
     .writing-setup,
     .writing-editor {
         grid-template-columns: minmax(0, 1fr);
@@ -792,8 +821,8 @@
 }
 
 /* 窄屏使用创作工具时压低正文区，让操作留在稿件旁边。 */
-@container writing (max-width: 760px) {
-    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review, #writing-panel-research, #writing-panel-timeline):not([hidden])) .writing-manuscript {
+@container writing (max-width: 700px) {
+    .writing-editor:has(:is(#writing-panel-director, #writing-panel-review, #writing-panel-workflow, #writing-panel-research, #writing-panel-timeline):not([hidden])) .writing-manuscript {
         height: max(260px, 42dvh);
     }
 }
@@ -887,4 +916,158 @@
 
 .writing-flow div:empty {
     display: none;
+}
+
+.writing-flow :is([data-extract], [data-extract-item]) p {
+    margin: 0;
+}
+
+/* 候选较多时在列表内滚动，导入按钮留在附近。 */
+[data-extract="items"] {
+    max-height: 60dvh;
+    overflow: auto;
+}
+
+[data-extract="items"] .writing-review {
+    max-height: 20vh;
+}
+
+[data-extract="items"] ul + .writing-audit-title {
+    margin-top: 14px;
+}
+
+.writing-rebind,
+.writing-context {
+    margin-top: 10px;
+    gap: 10px;
+}
+
+:is(.writing-rebind, .writing-context) :is(p, .writing-error, .writing-summary) {
+    margin: 0;
+}
+
+.writing-rebind .panel-subtitle {
+    margin-block: 4px 8px;
+}
+
+:is(.writing-rebind, .writing-context) :is([data-context], [data-rebind]):not([role="status"]):empty {
+    display: none;
+}
+
+.writing-rebind .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-bindings {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.writing-bindings li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) repeat(3, 32px);
+    align-items: center;
+    gap: 2px;
+    padding: 6px 4px 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font-size: 13px;
+}
+
+.writing-bindings .writing-check {
+    grid-column: 1 / -1;
+    padding-block: 4px;
+}
+
+.writing-binding-button {
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.writing-binding-button:hover:not(:disabled) {
+    background: var(--surface-muted);
+    color: var(--text);
+}
+
+:is(.writing-binding-button, .writing-context-text, [data-context-turn]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.writing-context-list {
+    max-height: 280px;
+    overflow: auto;
+}
+
+.writing-context-list .resource-row {
+    width: 100%;
+    text-align: left;
+}
+
+.writing-context-list .resource-row[aria-pressed="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+}
+
+.writing-context-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    font-size: 13px;
+}
+
+.writing-context-detail details + details {
+    margin-top: 0;
+    padding-top: 8px;
+}
+
+.writing-context-detail summary small {
+    display: inline;
+}
+
+.writing-context-text {
+    max-height: 45vh;
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    font: 12px/1.7 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* 触屏上放大排序和移除按钮。 */
+@media (pointer: coarse) {
+    .writing-bindings li {
+        grid-template-columns: minmax(0, 1fr) repeat(3, 40px);
+    }
+
+    .writing-binding-button {
+        height: 40px;
+    }
+
+    .writing-check {
+        min-height: 40px;
+    }
+}
+
+.writing-launch :is(.panel-subtitle + .writing-check, .row-actions) {
+    margin-top: 12px;
+}
+
+/* 预览和详情取得焦点时，在页面的滚动留白外再避开窄屏较高的作品栏。 */
+:is(.writing-rebind, [data-rebind="preview"], [data-context="content"]) {
+    scroll-margin-top: 58px;
 }

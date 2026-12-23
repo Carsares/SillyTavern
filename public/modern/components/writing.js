@@ -5,6 +5,9 @@ import { renderWorkflow } from './writing-workflow.js';
 import { renderDirector } from './writing-director.js';
 import { renderFacts, renderResearch } from './writing-research.js';
 import { renderReview } from './writing-review.js';
+import { renderContextPanel } from './writing-context.js';
+import { renderExtract } from './writing-extract.js';
+import { renderBasicOption, renderWorldInfoOptions } from './writing-rebind.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
 
 const backButton = `
@@ -130,8 +133,8 @@ export function renderNewWork(work, { pageHead }) {
             </section>
             ${renderSourcePickers()}
             <section class="panel writing-launch">
-                <label class="writing-check"><input type="checkbox" data-writing-field="useWritingTiming">按采纳步数计时</label>
-                <p class="panel-subtitle">将世界书的持续与冷却按采纳的演绎步数计算，与聊天消息数不等价。延迟、正则等不兼容设置仍无法导入。</p>
+                ${renderBasicOption('data-writing-field')}
+                ${renderWorldInfoOptions('data-writing-field')}
                 <div class="row-actions">
                     <button class="secondary-button" type="button" data-writing-action="preview">
                         <i class="fa-solid fa-list-check" aria-hidden="true"></i> 预检素材
@@ -219,8 +222,15 @@ export function renderEditor(work, notices) {
                         <summary>素材来源</summary>
                         <p class="writing-muted">原格式导出取自当前酒馆库中匹配的文件，可能与作品快照不同。</p>
                         <div class="writing-links" data-writing-links></div>
-                        ${notices.length ? `<p class="panel-subtitle">创建时的提示</p>${renderNotices(notices)}` : ''}
+                        <button type="button" class="secondary-button" data-rebind-action="open">调整素材</button>
+                        <div data-writing-rebind></div>
+                        ${notices.length ? `<p class="panel-subtitle">素材提示</p>${renderNotices(notices)}` : ''}
                     </details>
+                    <details>
+                        <summary>模型实际收到的内容</summary>
+                        <div class="writing-details writing-context">${renderContextPanel()}</div>
+                    </details>
+                    ${renderExtract()}
                 </div>
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
                 <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden>${renderReview()}</div>
@@ -231,7 +241,7 @@ export function renderEditor(work, notices) {
         </div>`;
 }
 
-export function renderConflict(remote) {
+export function renderConflict(remote, rebound = false) {
     if (!remote) return '<button type="button" class="secondary-button" data-writing-action="compare">查看最新版本</button>';
     const data = remote.writing.research;
     const actors = remote.characters || [];
@@ -247,9 +257,10 @@ export function renderConflict(remote) {
                 ${remote.writing.scenes.map(scene => `<h3>${escapeHtml(scene.title)}</h3><p>${escapeHtml(scene.text)}</p>`).join('')}
             </div>
         </details>
-        <p>本地稿仍可编辑。选择保留本地稿后，需再次保存才会替换服务器上的整套故事线、检查点、记忆、考据和稿件。仅远端存在的内容也会被覆盖。</p>
+        <p>${rebound ? '服务器上的素材已调整，本地稿的角色和知情范围不再对应，不能直接覆盖。请先导出正文 TXT 保留本地文字，再载入服务器版本。'
+        : '本地稿仍可编辑。选择保留本地稿后，需再次保存才会替换服务器上的整套故事线、检查点、记忆、考据和稿件。仅远端存在的内容也会被覆盖。'}</p>
         <div class="row-actions">
-            <button type="button" class="secondary-button" data-writing-action="keep-local">保留本地稿继续编辑</button>
+            ${rebound ? '' : '<button type="button" class="secondary-button" data-writing-action="keep-local">保留本地稿继续编辑</button>'}
             <button type="button" class="secondary-button" data-writing-action="use-remote">载入服务器版本</button>
         </div>`;
 }

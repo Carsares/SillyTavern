@@ -4,7 +4,10 @@ import { recordVersion } from '../actions/writing-versions.js';
 import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList } from '../components/writing.js';
 import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
+import { createContextHistory } from './writing-context.js';
 import { createDirector } from './writing-director.js';
+import { createExtract } from './writing-extract.js';
+import { createRebind } from './writing-rebind.js';
 import { createResearch } from './writing-research.js';
 import { createReview } from './writing-review.js';
 import { createSourcePicker } from './writing-sources.js';
@@ -27,12 +30,13 @@ export function createWritingRoute(ctx) {
     let account;
 
     function workspace(ownerDocument) {
-        const handle = ctx.state.me?.handle ?? ctx.state.me;
-        if (!session || account !== handle) {
+        // 账号信息可能首次读取失败、刷新后才取到。只有确认换了账号才丢弃未保存的内容。
+        const handle = ctx.state.me?.handle;
+        if (!session || account && handle && account !== handle) {
             session?.dispose();
-            account = handle;
             session = createWorkspace(ctx, ownerDocument);
         }
+        account = handle || account;
         return session;
     }
 
@@ -66,14 +70,17 @@ function createWorkspace(ctx, ownerDocument) {
         draft: null, works: [], connections: [], busy: '', dirty: false,
         error: '', preview: null, conflict: false, remote: null,
     };
-    const research = createResearch({ find, api, view, changed, pendingChanged: guardUnload });
+    // 考据、提取和导演状态变化都从 director.refresh() 出发，各工具的按钮和离开提示一起更新。
+    const research = createResearch({
+        find, api, view, changed, pendingChanged: () => director.refresh(), locked: () => taskReason('research'),
+    });
     const timeline = createTimeline({
         find, api, view, changed, refresh: () => director.refresh(),
-        locked: () => workflow.active || director.active || review.active,
+        locked: () => Boolean(taskReason('timeline')),
         canSwitch() {
             if (taskBlocks('切换分支', 'active')) return false;
-            return !(timeline.pending || director.pending || review.pending || research.pending)
-                || window.confirm('切换将清除未确认的记忆、考据表单和临时生成结果，确定继续吗？');
+            return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending)
+                || window.confirm('切换将清除未确认的记忆、考据表单与建议、素材调整和临时生成结果，确定继续吗？');
         },
         switchWork(work) {
             showWork(work);
@@ -81,26 +88,47 @@ function createWorkspace(ctx, ownerDocument) {
             changed();
         },
     });
-    // 导演、审稿、摘要共用一个调用名额。director.refresh() 带动审稿一起更新。
     const director = createDirector({
-        find, api, view, adopt: adoptText,
-        locked: () => workflow.active ? '请先处理当前流程。' : timeline.active ? '摘要还在生成，请先停止或等待完成。' : review.active ? '审稿还在进行，请等待完成或先停止。' : '',
-        pendingChanged: () => { guardUnload(); review.refresh(); workflow.status(); },
+        find, api, view, adopt: adoptText, replaceText, locked: () => taskReason('director'),
+        pendingChanged() {
+            guardUnload();
+            review.refresh();
+            workflow.status();
+            research.status();
+            extract.refresh();
+        },
     });
     const review = createReview({
-        find, api, view, replaceText, changed,
-        locked: () => workflow.active ? '请先处理当前流程。' : timeline.active ? '摘要还在生成，请先停止或等待完成。' : director.active ? '导演还在推进场景，请等待完成或先停止。' : '',
+        find, api, view, replaceText, changed, locked: () => taskReason('review'),
         stateChanged: () => director.refresh(),
     });
     const workflow = createWorkflow({
         api, view, find, changed,
         refresh: () => director.refresh(),
-        locked: () => timeline.pending || director.pending || review.pending,
+        locked: () => taskReason('workflow') || (timeline.pending || director.pending || review.pending ? '请先处理导演、审稿或摘要结果。' : ''),
         adopt(value, updates) {
             replaceText(value, '流程采纳前', updates);
             timeline.showClock();
         },
     });
+    const extract = createExtract({
+        ctx, view, find, pendingChanged: () => director.refresh(), locked: () => taskReason('extract'),
+        addSources(ids) {
+            const added = rebind.add(ids);
+            ctx.showToast(added ? `已带入 ${added} 项素材` : '素材已在清单中', '作品尚未改动，请预览差异后再确认。');
+        },
+    });
+    const contexts = createContextHistory({ find, api, view });
+    const rebind = createRebind({
+        state, find, api, view, run, pendingChanged: guardUnload,
+        blocked: () => view.conflict ? '请先处理版本冲突。'
+            : view.busy ? '请等待当前操作完成。'
+                : taskReason('') || (extract.importing ? '素材正在导入，请稍候。'
+                    : timeline.pending || director.pending || review.pending || research.pending ? '请先确认或放弃未处理的结果和表单。'
+                        : view.dirty ? '有未保存的修改，请先保存作品。' : ''),
+        showWork: adoptBinding,
+    });
+    const activePicker = () => view.draft?.id ? rebind.picker : picker;
     const transfer = createTransfer({ ctx, view, find, showWork, workflow });
     let unloadGuarded = false;
     let activeScene;
@@ -129,6 +157,7 @@ function createWorkspace(ctx, ownerDocument) {
             if (view.draft) {
                 if (refreshed) {
                     picker.update(view.draft);
+                    rebind.refreshSources();
                     if (!view.draft.id) edits++;
                     view.preview = null;
                     updateFeedback();
@@ -147,7 +176,8 @@ function createWorkspace(ctx, ownerDocument) {
 
     // 未保存的修改、未处理的生成和审修结果共用一个离开提示。
     function guardUnload() {
-        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending;
+        rebind.status();
+        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
@@ -165,7 +195,7 @@ function createWorkspace(ctx, ownerDocument) {
         const pending = busy && busy !== 'save' ? progress[busy] : '';
         const message = pending || (!draft && listRequest ? '正在读取作品列表…' : '');
         area.innerHTML = message ? `<p class="writing-muted">${message}</p>`
-            : error ? `<div class="writing-error" role="alert">${escapeHtml(error)}${conflict ? renderConflict(remote) : ''}</div>`
+            : error ? `<div class="writing-error" role="alert">${escapeHtml(error)}${conflict ? renderConflict(remote, remote && remote.binding !== draft.binding) : ''}</div>`
                 : preview ? renderPreview(preview) : '';
 
         if (draft?.id) {
@@ -186,11 +216,29 @@ function createWorkspace(ctx, ownerDocument) {
         director.refresh();
     }
 
+    // 服务器上每个作品同时只有一个模型任务。这里列出占用者、停止位置和其他工具的提示。
+    function tasks() {
+        return [
+            { name: 'workflow', tool: workflow, title: '流程还有任务或候选待处理', place: '流程', reason: '请先处理当前流程。' },
+            { name: 'timeline', tool: timeline, title: '摘要还在生成', place: '分支', reason: '摘要还在生成，请先停止或等待完成。' },
+            { name: 'director', tool: director, title: '导演还在推进这个场景', place: '导演', reason: '导演还在推进场景，请等待完成或先停止。' },
+            { name: 'review', tool: review, title: '审稿还在进行', place: '审稿', reason: '审稿还在进行，请等待完成或先停止。' },
+            { name: 'research', tool: research, title: '考据建议还在生成', place: '考据', reason: '考据建议还在生成，请先停止或等待完成。' },
+            { name: 'extract', tool: extract, title: '素材提取还未结束', place: '资料 → 素材工坊', reason: '素材提取还未结束，请先在「资料 → 素材工坊」中停止或等待完成。' },
+        ];
+    }
+
+    /** @param {string} self @returns {string} 其他工具占用时的原因 */
+    function taskReason(self) {
+        return tasks().find(({ name, tool }) => name !== self && tool.active)?.reason || '';
+    }
+
     // 演绎和审稿以已保存的场景为准。等待模型时服务器不接受保存，整轮结束前也不切换场景。
     function taskBlocks(action, status = 'generating') {
-        const running = workflow.active ? ['流程还有任务或候选待处理', '流程'] : timeline.active ? ['摘要还在生成', '分支'] : director[status] ? ['导演还在推进这个场景', '导演'] : review[status] ? ['审稿还在进行', '审稿'] : null;
+        // 流程和摘要不区分等待中与结果未确认，一律按占用处理。
+        const running = tasks().find(({ tool }) => tool[status] ?? tool.active);
         if (!running) return false;
-        ctx.showToast(running[0], `请等待完成，或在「${running[1]}」中停止后再${action}。`);
+        ctx.showToast(running.title, `请等待完成，或在「${running.place}」中停止后再${action}。`);
         return true;
     }
 
@@ -288,6 +336,9 @@ function createWorkspace(ctx, ownerDocument) {
         workflow.dispose();
         timeline.reset();
         research.reset();
+        rebind.reset();
+        contexts.reset();
+        extract.reset();
         setDirty(false);
         activeScene = null;
         review.setWork(null);
@@ -325,6 +376,8 @@ function createWorkspace(ctx, ownerDocument) {
         director.showConnections();
         review.showConnections();
         workflow.showConnections();
+        research.showConnections();
+        extract.showConnections();
     }
 
     async function loadConnections() {
@@ -362,6 +415,19 @@ function createWorkspace(ctx, ownerDocument) {
         showLength();
     }
 
+    // 换绑成功后换成服务器上的新版本，留在原来的编辑位置。
+    function adoptBinding(work, notices) {
+        if (view.dirty) {
+            view.conflict = true;
+            view.error = '素材已调整，但本页在提交期间有新的修改，没有自动载入。';
+            return;
+        }
+        const { selectionStart: start, selectionEnd: end, scrollTop: top } = field('text');
+        scenePositions.set(work.writing.scenes.find(scene => scene.id === work.writing.activeSceneId), { start, end, top });
+        showWork(work, notices);
+        ctx.showToast('素材已调整', '角色和世界书已更新，正文与分支保持不变。');
+    }
+
     function startFromChat(text) {
         if (view.draft || view.busy || transfer.pending || unloadGuarded) {
             ctx.showToast('创作工作台正在使用中', '请切回「创作」，处理任务或导入，保存作品并返回作品列表后再试。');
@@ -381,6 +447,10 @@ function createWorkspace(ctx, ownerDocument) {
         workflow.dispose();
         timeline.reset();
         research.reset();
+        rebind.reset();
+        contexts.reset();
+        // 提取结果与正文版本无关，同一作品重新绘制后继续使用。
+        if (view.draft?.id !== work.id) extract.reset();
         setDirty(false);
         // 只有沿用酒馆模型时，创建作品才会同时生成新的 Agent 连接。
         const reuseConnections = view.busy === 'create' && !view.draft.useWorkspaceConnection;
@@ -393,6 +463,7 @@ function createWorkspace(ctx, ownerDocument) {
         review.setWork(work);
         director.setWork(work);
         workflow.render();
+        extract.render();
         picker.update(work);
         if (reuseConnections) showConnections();
         else void loadConnections();
@@ -483,6 +554,7 @@ function createWorkspace(ctx, ownerDocument) {
 
     function keepLocal() {
         const { remote, draft } = view;
+        if (remote.binding !== draft.binding) return;
         // 仅在用户看过差异并明确选择本地稿后更新基准。保存仍需匹配这个版本。
         draft.contentRevision = remote.contentRevision;
         draft.baseline = remote.baseline;
@@ -505,7 +577,13 @@ function createWorkspace(ctx, ownerDocument) {
             state.query = '';
             return false; // 交给 Modern 现有的资源跳转处理器。
         }
-        if (target.dataset.transfer) {
+        if (target.dataset.rebindAction || target.dataset.rebindMove) {
+            await rebind.handle(target);
+        } else if (target.dataset.contextAction || target.dataset.contextTurn) {
+            await contexts.handle(target);
+        } else if (target.dataset.extractAction) {
+            await extract.handleAction(target.dataset.extractAction, target);
+        } else if (target.dataset.transfer) {
             await transfer.handle(target, run);
         } else if (target.dataset.flow === 'save') {
             if (view.dirty) await submit('save');
@@ -526,9 +604,9 @@ function createWorkspace(ctx, ownerDocument) {
         } else if (writingScene) {
             chooseScene(target);
         } else if (writingMore) {
-            picker.showOptions(writingMore, true);
+            activePicker().showOptions(writingMore, true);
         } else if (writingRemove) {
-            picker.remove(writingRemove, target.dataset.writingSourceId);
+            activePicker().remove(writingRemove, target.dataset.writingSourceId);
         } else if (action === 'add-scene') {
             chooseScene();
         } else if (action === 'connections') {
@@ -541,9 +619,10 @@ function createWorkspace(ctx, ownerDocument) {
             if (taskBlocks('离开')) return;
             const losing = [
                 timeline.pending && '未确认的记忆',
-                view.dirty && '未保存的内容', research.pending && '未提交的考据条目',
-                director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
-            ].filter(Boolean).join('和');
+                view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
+                rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
+                extract.pending && '未处理的提取素材',
+            ].filter(Boolean).join('、');
             if (losing && !window.confirm(`作品还有${losing}，确定放弃并返回列表吗？`)) return;
             showList();
             root.scrollIntoView?.({ block: 'start' });
@@ -566,10 +645,11 @@ function createWorkspace(ctx, ownerDocument) {
 
     function handleInput({ target }) {
         const { writingSearch, writingField: name } = target.dataset;
+        if (target.dataset.extractField) return extract.handleInput(target);
         if (target.dataset.flowField) return workflow.edit(target);
         if (target.dataset.progressField || target.dataset.timelineField) return timeline.handleInput(target);
         if (writingSearch === 'works') return showWorks();
-        if (writingSearch) return picker.showOptions(writingSearch);
+        if (writingSearch) return activePicker().showOptions(writingSearch);
         if (target.dataset.reviewField === 'instructions') return review.handleField(target);
         if (target.dataset.researchField || target.dataset.researchAlias) return research.handleInput(target);
         if (!name || !view.draft) return false;
@@ -601,10 +681,12 @@ function createWorkspace(ctx, ownerDocument) {
         if (target.dataset.writingFile) return transfer.readFile(target);
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
+        if (target.dataset.rebindField || target.dataset.rebindSync) return rebind.handleChange(target);
+        if (target.dataset.extractField) return extract.handleChange(target);
         if (target.dataset.flowField) return workflow.edit(target);
         if (reviewField) return review.handleField(target);
         if (directorField || directorCast !== undefined) return director.handleChange(target);
-        if (writingSource) return picker.select(writingSource, target.value, target.checked);
+        if (writingSource) return activePicker().select(writingSource, target.value, target.checked);
         if (writingField === 'connection') {
             view.draft.useWorkspaceConnection = target.value === 'workspace';
             view.draft.connectionId = target.value.startsWith('agent:') ? target.value.slice(6) : '';
@@ -612,8 +694,10 @@ function createWorkspace(ctx, ownerDocument) {
             timeline.showConnections();
             director.showConnections();
             review.showConnections();
-        } else if (writingField === 'useWritingTiming') {
-            view.draft.useWritingTiming = target.checked;
+            research.showConnections();
+            extract.showConnections();
+        } else if (['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly'].includes(writingField)) {
+            view.draft[writingField] = target.checked;
         } else if (writingField === 'kind') {
             view.draft.writing.kind = target.value;
             if (view.draft.id) workflow.plan();
@@ -643,6 +727,9 @@ function createWorkspace(ctx, ownerDocument) {
         workflow.dispose();
         timeline.reset();
         research.reset();
+        rebind.reset();
+        contexts.reset();
+        extract.reset();
         review.dispose();
         director.dispose();
         setDirty(false);
