@@ -344,10 +344,14 @@ function worldbook(raw, settings, { useWritingTiming, useWritingWorldInfo: taver
     return { entries: converted, scanDepth, maxRecursion: recursive ? (steps ? steps - 1 : 4) : 0, ...(tavern ? { tavern: true } : {}) };
 }
 
-async function readCharacter(read, characterId, field) {
+async function readCharacter(read, characterId, field, basicCharactersOnly = false) {
     const card = await read('characters', characterId, { png: true, field });
     const character = card.data ?? card;
     check(object(character) && typeof character.name === 'string' && character.name.trim() && character.name.length <= 256, 'character');
+    if (basicCharactersOnly) {
+        const { name, description, personality, scenario } = character;
+        return { name, description, personality, scenario };
+    }
     check(character.extensions == null || object(character.extensions), 'character.extensions');
     const scripts = character.extensions?.regex_scripts ?? [];
     check(Array.isArray(scripts) && scripts.every(rule => rule?.disabled === true), 'character.extensions.regex_scripts');
@@ -448,7 +452,7 @@ export async function projectWorkspace(directories, body) {
     ] };
 }
 
-const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'useWritingTiming', 'useWritingWorldInfo', 'writing']);
+const WRITING_FIELDS = new Set(['schemaVersion', 'title', 'characterIds', 'worldbookIds', 'connectionId', 'useWorkspaceConnection', 'useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly', 'writing']);
 
 export function sourceIds(values, field) {
     check(Array.isArray(values), field);
@@ -490,6 +494,7 @@ function writingSettings(body) {
     check(object(body), 'request');
     check(Object.keys(body).every(key => WRITING_FIELDS.has(key)), 'request.fields');
     checkWritingTitle(body.title);
+    check(body.basicCharactersOnly === undefined || typeof body.basicCharactersOnly === 'boolean', 'basicCharactersOnly');
     check(body.useWritingWorldInfo === undefined || typeof body.useWritingWorldInfo === 'boolean', 'useWritingWorldInfo');
     check(body.useWritingTiming === undefined || typeof body.useWritingTiming === 'boolean', 'useWritingTiming');
     check(body.useWorkspaceConnection === undefined || typeof body.useWorkspaceConnection === 'boolean', 'useWorkspaceConnection');
@@ -573,16 +578,17 @@ async function projectWritingSources(directories, body, retainedBooks) {
     const { characterIds, worldbookIds } = writing.sources;
     check(!worldbookIds.some(name => retainedBooks.has(name)), 'writing.sources');
     const read = reader(directories);
-    const settings = characterIds.length || worldbookIds.length || body.useWorkspaceConnection
+    const settings = (!body.basicCharactersOnly && characterIds.length) || worldbookIds.length || body.useWorkspaceConnection
         ? await read('root', 'settings.json', { optional: !body.useWorkspaceConnection, field: 'settings' }) : {};
     const characters = [];
     const names = new Set(worldbookIds);
     const notices = [];
     const embedded = new Map();
     for (const id of characterIds) {
-        const character = await readCharacter(read, id, 'characterIds');
+        const character = await readCharacter(read, id, 'characterIds', body.basicCharactersOnly);
         check(!character.extensions?.depth_prompt?.prompt, 'character.depth_prompt');
         characters.push(characterResource(character));
+        if (body.basicCharactersOnly) continue;
         const primary = character.extensions?.world;
         if (primary != null && primary !== '') names.add(primary);
         for (const name of extraWorldbooks(settings, id)) names.add(name);
@@ -605,7 +611,8 @@ async function projectWritingSources(directories, body, retainedBooks) {
     const workspaceConnection = body.useWorkspaceConnection ? await readConnection(read, settings) : undefined;
     if (body.useWritingTiming) notices.push('世界书持续与冷却按采纳步数计时，与原聊天消息数不等价。');
     if (!body.connectionId && !workspaceConnection) notices.push('未选择模型，可手动编辑和保存作品。');
-    if (characters.length) notices.push('角色卡仅使用描述、性格和场景，不导入旧聊天、开场白、人设或聊天预设。');
+    if (body.basicCharactersOnly) notices.push('只取角色基础资料：本次新增或更新的角色只读取名字、描述、性格和场景，跳过正则脚本等扩展、深度提示、内嵌及自动关联的世界书。手选世界书仍按原规则校验。');
+    else if (characters.length) notices.push('角色卡仅使用描述、性格和场景，不导入旧聊天、开场白、人设或聊天预设。');
     if (characters.length > 1) notices.push('角色按选择顺序组成群组，默认使用第一张角色卡。');
     if (names.size > worldbookIds.length) notices.push(`另包含角色关联的 ${names.size - worldbookIds.length} 本世界书。`);
     if (worldbooks.length && !body.useWritingWorldInfo) {

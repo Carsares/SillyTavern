@@ -115,7 +115,7 @@ async function fixture(t) {
         await api(route, { ...request, preview: false, token });
         return api('/conversations/' + conversationId);
     };
-    return { api, actor, path, create, connect, connectionId, rebind, reopen };
+    return { api, actor, saveCard: extra => card('甲.png', characters[0], extra), path, create, connect, connectionId, rebind, reopen };
 }
 
 const source = '林舟是守灯人。白芷是船长。雾港终年有雾。';
@@ -257,4 +257,77 @@ test('提取、选择性换绑、跨账号迁移后重映射各线秘密和计�
         const next = writingCandidate({ worldInfo: cooldown });
         assert.deepEqual(select(copy, next, '灯42').effects.map(e => e.entryId), ['7']);
     }
+});
+
+test('只取角色基础资料跳过扩展和自动关联，仍校验基础正文及手选书', { timeout: 15000 }, async t => {
+    const { api, saveCard, path } = await fixture(t);
+    const preview = '/workspace/writing/preview';
+    const create = '/workspace/writing/create';
+    const request = { title: '灯', writing: line, ...options, characterIds: ['甲.png'], worldbookIds: ['港志'] };
+    const basic = { ...request, basicCharactersOnly: true };
+    const data = { description: '守灯人', personality: '沉稳', scenario: '海边' };
+    const save = extra => saveCard({ ...data, ...extra });
+    const extensions = { world: '缺书', depth_prompt: { prompt: '隐藏提示' }, regex_scripts: [{ disabled: false }] };
+    for (const value of [{ world: '缺书' }, { depth_prompt: extensions.depth_prompt }, extensions]) {
+        await save({ extensions: value, character_book: { name: '内嵌', entries: [] } });
+        await api(preview, request, 422);
+        const result = await api(preview, basic);
+        assert.deepEqual(result.worldbooks.map(book => book.name), ['港志']);
+        assert.match(result.notices.join(''), /只取角色基础资料.*深度提示.*手选世界书/);
+    }
+    await api(create, request, 422);
+    const created = await api(create, basic, 201);
+    assert.match(created.notices.join(''), /只取角色基础资料/);
+    const snapshot = await api('/conversations/' + created.conversationId);
+    assert.deepEqual(resource(snapshot, snapshot.settings.characterId).data, data);
+    assert.deepEqual(books(snapshot).map(book => book.name), ['港志']);
+    assert.doesNotMatch(JSON.stringify(snapshot), /basicCharactersOnly|隐藏提示|regex_scripts|缺书/);
+    await api(preview, request, 422);
+    await api(preview, { ...basic, characterIds: ['../甲.png'] }, 422);
+    await api(create, { ...basic, worldbookIds: ['内嵌'] }, 422);
+    await writeFile(path, JSON.stringify({ entries: { x: { key: ['灯'], content: '{{unsafe}}' } } }));
+    await api(preview, basic, 422);
+    for (const description of ['{{unsafe}}', '灯'.repeat(100001)]) {
+        await save({ description });
+        await api(preview, { ...basic, worldbookIds: [] }, 422);
+    }
+    await save({});
+    for (const basicCharactersOnly of [null, 1, 'true']) {
+        await api(preview, { ...basic, worldbookIds: [], basicCharactersOnly }, 422);
+    }
+});
+
+test('基础资料调整绑定预览开关，部分同步冻结旧书，全部同步解除旧关联', { timeout: 15000 }, async t => {
+    const { api, create, saveCard, path, reopen } = await fixture(t);
+    const sources = { characterIds: ['甲.png', '乙.png'], worldbookIds: [] };
+    const { id } = await create(sources);
+    const route = '/workspace/writing/rebind';
+    const snapshot = () => api('/conversations/' + id);
+    const before = await snapshot();
+    await unlink(path);
+    await saveCard({ description: '新版' });
+    const request = { ...sources, ...options, conversationId: id, contentRevision: 0, syncCharacterIds: ['甲.png'], syncWorldbookIds: [] };
+    const partial = { ...request, basicCharactersOnly: true };
+    await api(route, { ...request, preview: true, basicCharactersOnly: 'false' }, 422);
+    const preview = await api(route, { ...partial, preview: true });
+    assert.match(preview.notices.join(''), /只取角色基础资料.*保留 2 本旧关联书快照/);
+    await api(route, { ...request, preview: false, token: preview.token }, 409);
+    await reopen('writer');
+    const rejected = await snapshot();
+    assert.deepEqual(rejected.conversation, before.conversation);
+    assert.deepEqual(rejected.resources, before.resources);
+    await api(route, { ...partial, preview: false, token: preview.token });
+    const updated = await snapshot();
+    assert.deepEqual(books(updated), books(before));
+    assert.equal(resource(updated, members(updated)[0]).data.description, '新版');
+    assert.equal(members(updated)[1], members(before)[1]);
+    await saveCard({ description: '再版', extensions: { world: '缺书' } });
+    const full = { ...sources, ...options, conversationId: id, contentRevision: 1 };
+    await api(route, { ...full, preview: true }, 422);
+    const basic = { ...full, basicCharactersOnly: true };
+    const result = await api(route, { ...basic, preview: true });
+    assert.match(result.notices.join(''), /解除 2 本旧关联书/);
+    assert.equal(result.changes.filter(change => change.status === 'removed').length, 2);
+    await api(route, { ...basic, preview: false, token: result.token });
+    assert.deepEqual(books(await snapshot()), []);
 });

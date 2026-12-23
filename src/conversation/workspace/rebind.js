@@ -11,7 +11,7 @@ import { describeChange, excerpt } from './rebind-diff.js';
 
 const previewKey = randomBytes(32);
 const fields = new Set(['schemaVersion', 'conversationId', 'contentRevision', 'characterIds', 'worldbookIds',
-    'syncCharacterIds', 'syncWorldbookIds', 'useWritingTiming', 'useWritingWorldInfo', 'preview', 'token']);
+    'syncCharacterIds', 'syncWorldbookIds', 'useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly', 'preview', 'token']);
 
 function selection(body, field, sync) {
     const validate = values => {
@@ -123,11 +123,12 @@ function remap(writing, worldInfo, actors, reset, notices) {
 
 /** Project only requested files. Reuse unchanged resources and allocate replacements in one store transaction. */
 export async function rebindWriting(services, directories, body) {
-    const { conversationId, contentRevision, preview, token, useWritingTiming = false, useWritingWorldInfo = false } = body;
+    const { conversationId, contentRevision, preview, token, useWritingTiming = false, useWritingWorldInfo = false, basicCharactersOnly = false } = body;
     check(object(body) && Object.keys(body).every(key => fields.has(key)), 'request.fields');
     check(typeof conversationId === 'string' && conversationId.trim() && conversationId.length <= 256
         && Number.isSafeInteger(contentRevision) && contentRevision >= 0, 'conversationId');
     check(typeof preview === 'boolean', 'preview');
+    check(typeof basicCharactersOnly === 'boolean', 'basicCharactersOnly');
     check(typeof useWritingTiming === 'boolean', 'useWritingTiming');
     check(typeof useWritingWorldInfo === 'boolean', 'useWritingWorldInfo');
     check(preview ? token === undefined : typeof token === 'string' && /^[a-f0-9]{64}$/.test(token), 'token');
@@ -151,14 +152,14 @@ export async function rebindWriting(services, directories, body) {
     }
     // Use a minimal valid manuscript: projection must not rebuild or normalize the saved manuscript.
     const projection = await projectWriting(directories, {
-        title: current.title, characterIds: readCards, worldbookIds: readBooks, useWritingTiming, useWritingWorldInfo,
+        title: current.title, characterIds: readCards, worldbookIds: readBooks, useWritingTiming, useWritingWorldInfo, basicCharactersOnly,
         writing: { kind: current.writing.kind, brief: '', scenes: [{ id: 'preview', title: '', text: '' }], activeSceneId: 'preview' },
     }, { retainedBooks });
     const projectedBooks = projection.worldbooks.filter(book => !retainedBooks.has(book.name));
     const external = projectedBooks.filter(book => !projection.embeddedWorldbookNames?.includes(book.name));
     const versions = await fileVersions(directories, readCards, external);
     const hmac = createHmac('sha256', previewKey).update(JSON.stringify([
-        directories.root, conversationId, contentRevision, current.resourceRefs, cards, books, useWritingTiming, useWritingWorldInfo,
+        directories.root, conversationId, contentRevision, current.resourceRefs, cards, books, useWritingTiming, useWritingWorldInfo, basicCharactersOnly,
         versions, projection.worldbooks.map(book => book.name), projection.embeddedWorldbookNames,
     ]));
     for (const resource of [...projection.characters, ...projectedBooks]) hmac.update(JSON.stringify(resource));
@@ -178,9 +179,15 @@ export async function rebindWriting(services, directories, body) {
     check(bookIds.size <= 32, 'worldbookIds.limit');
     const worldbooks = merge(previous.worldbooks, [...bookIds], fresh, changes);
     for (const notice of projection.notices) {
-        if (/内嵌|高级世界书|按创作输入扫描|按各书设置|延迟、持续/.test(notice)) notices.push(excerpt(notice, 0, 384));
+        if (/^只取角色基础资料|内嵌|高级世界书|按创作输入扫描|按各书设置|延迟、持续/.test(notice)) notices.push(excerpt(notice, 0, 384));
     }
-    if (bookIds.size > books.ids.length) notices.push(`另含 ${bookIds.size - books.ids.length} 本角色关联世界书。部分同步会保留旧关联书，完整同步可按角色当前关联重新核对。`);
+    if (basicCharactersOnly) {
+        if (readCards.length < cards.ids.length || readBooks.length < books.ids.length) notices.push('未更新的角色和手选世界书沿用旧快照。');
+        const retained = bookIds.size - books.ids.length;
+        const removed = previous.worldbooks.items.filter(item => !item.explicit && !bookIds.has(item.sourceId)).length;
+        if (retained) notices.push(`本次部分同步保留 ${retained} 本旧关联书快照。勾选此项并全部更新时仅保留手选世界书。`);
+        if (removed) notices.push(`本次将解除 ${removed} 本旧关联书的绑定，仅保留手选世界书。`);
+    } else if (bookIds.size > books.ids.length) notices.push(`另含 ${bookIds.size - books.ids.length} 本角色关联世界书。部分同步会保留旧关联书，完整同步可按角色当前关联重新核对。`);
     if (useWritingTiming) notices.push('世界书持续与冷却按采纳步数计时，与原聊天消息数不等价。');
     if (characters.length > 1) notices.push('按选择顺序组成群组，第一张角色卡为默认角色。');
     if (characters.some(item => item.old && item.old !== item.resource)) notices.push('同一来源文件的角色更新后继承原有别名和知情范围。若已换人，请使用新文件名。');
