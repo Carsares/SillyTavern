@@ -254,7 +254,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             applyEffects(c, t.type === 'group' ? t.pendingEffects : result.effects);
             c.settings.worldInfo = { ...c.settings.worldInfo, turnIndex: t.turnIndex + 1 };
         }
-        if (success && t.type === 'auxiliary' && ['direct', 'compose'].includes(t.request.writingTask?.kind) && result.writingWorldInfo) {
+        if (success && t.type === 'auxiliary' && ['direct', 'compose'].includes(t.request.writingTask?.kind) && result.finishReason !== 'length' && result.writingWorldInfo) {
             t.writingWorldInfo = copy(result.writingWorldInfo);
         }
         if (success && t.type === 'auxiliary' && t.request.writingTask && result.writingContext) {
@@ -358,6 +358,10 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             check(c.contentRevision, request.expectedContentRevision); idle(c);
             if (request.media !== undefined) validateMedia(s, request.media);
             if (request.targetMessageId) { const target = get(s.messages, request.targetMessageId); invariant(target.conversationId === cid && !target.deletedAt && current(target).role === 'assistant', 'invalid-target', 'Expected current assistant message'); }
+            if (request.writingTask && c.settings.connectionId) {
+                const record = s.resources[c.settings.connectionId];
+                invariant(record && !record.deletedAt, 'unsupported-connection', '作品主力连接已失效，请重新选择', 422);
+            }
             const before = snapshot(s, cid, true);
             let plannedMembers; let pendingEffects = [];
             const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
@@ -433,6 +437,17 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             event(s, t.conversationId, 'group.member.completed', member, tid);
             return member;
         }),
+        updateProgress: (tid, { stage, attempt, maxAttempts, retryDelayMs, status }, epoch) => tx(s => {
+            const t = live(s, tid, epoch);
+            invariant(['connecting', 'waiting_retry', 'reasoning', 'writing', 'tool_running', 'finalizing'].includes(stage)
+                && Number.isSafeInteger(attempt) && attempt > 0 && Number.isSafeInteger(maxAttempts) && maxAttempts >= attempt,
+            'invalid-stage', 'Invalid executor stage');
+            const updatedAt = now();
+            t.progress = { stage, attempt, maxAttempts, startedAt: t.progress?.startedAt ?? updatedAt, updatedAt };
+            if (Number.isFinite(retryDelayMs) && retryDelayMs >= 0) t.progress.retryDelayMs = retryDelayMs;
+            event(s, t.conversationId, 'turn.stage', { ...t.progress, ...(Number.isInteger(status) ? { status } : {}) }, tid);
+            return t;
+        }),
         advanceTurn: (tid, status, epoch) => tx(s => {
             const t = live(s, tid, epoch);
             invariant(['preparing', 'generating', 'tool_running', 'finalizing'].includes(status), 'invalid-status', 'Invalid active turn phase');
@@ -446,6 +461,12 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return m.versions.filter(v => v.candidateId).map(v => ({ ...copy(v), selected: v.revision === m.revision && v.candidateId === m.candidateId && v.candidateRevision === m.candidateRevision }));
         },
         getTurn: tid => redact(get(read().turns, tid)),
+        findTurnByRequest: (cid, requestId) => {
+            const s = read();
+            conv(s, cid);
+            const turn = s[UNIT].values('turns', cid).find(item => item.clientRequestId === requestId);
+            return turn ? redact(turn) : null;
+        },
         appendDelta: (tid, delta, epoch) => tx(s => { const t = live(s, tid, epoch); for (const [key, type] of [['text', 'text.delta'], ['reasoning', 'reasoning.delta']]) if (delta[key] !== undefined) { invariant(typeof delta[key] === 'string', 'invalid-delta', 'Delta must be text'); const field = key === 'text' ? 'content' : 'reasoning'; const offset = t[field].length; t[field] += delta[key]; event(s, t.conversationId, type, { text: delta[key], offset, messageId: t.messageId, candidateId: t.candidateId }, tid); } t.status = 'generating'; return t; }),
         appendEvent: (cid, type, payload, tid) => tx(s => { if (tid) { const t = get(s.turns, tid); invariant(t.conversationId === cid && !terminal(t) && !t.cancelRequested, 'late-callback', 'Turn no longer active', 409); } return event(s, cid, type, payload, tid); }),
         events: (cid, after = 0) => { const s = read(); conv(s, cid); return s[UNIT].events(cid, after); },

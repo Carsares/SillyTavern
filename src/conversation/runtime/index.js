@@ -1,5 +1,7 @@
+import { countWritingTokens, isCalibratedWritingModel, measureWritingText, writingCalibration } from '../../../public/shared/conversation/tokens/writing-calibration.js';
 import { randomUUID } from 'node:crypto';
 import { CONNECTION_TIMEOUT_MS_MAX, ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
+import { visibleWritingText } from '../../../public/shared/conversation/writing-json.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
 import { prepareWritingTask, writingCandidate } from './writing.js';
 import { writingContext } from './writing-context.js';
@@ -116,6 +118,8 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             workingBudget: connection.workingBudget, tools: enabledTools,
             variables: snapshot.settings.variables ?? {}, seed: turn.id,
         };
+        const calibratedModel = request.writingTask && isCalibratedWritingModel(connection.model);
+        if (calibratedModel) compileOptions.countTokens = input => countWritingTokens(input, capability.mediaTokenCost);
         async function compress(budget) {
             const fingerprint = JSON.stringify(preparedSnapshot.folds);
             invariant(fingerprint !== lastCompression, 'compression-failed', 'Compression made no progress', 422);
@@ -148,7 +152,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             }
         }
         await prepare();
-        const contextView = request.writingTask && writingContext(requestPlan, request.writingTask.kind, snapshot.writingSkills, connection);
+        const contextView = request.writingTask && writingContext(requestPlan, request.writingTask.kind, snapshot.writingSkills, connection, snapshot.memoryStats);
         let traceId;
         let callNumber = 0;
         const memoryProposals = [];
@@ -182,6 +186,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 ?? TOOL_LIMITS.turnTimeoutMs;
             try {
                 result = await chosen.runTurn({
+                    ...(calibratedModel ? { measureWritingText } : {}),
                     snapshot: preparedSnapshot, requestPlan, connection, tools: toolDefinitions, traceId,
                     limits: { ...TOOL_LIMITS, ...snapshot.settings.toolLimits, turnTimeoutMs: effectiveTurnTimeoutMs, maxOutputTokens: connection.maxOutputTokens }, signal,
                     beforeRequest: async context => {
@@ -198,7 +203,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                             const limit = Math.min(connection.workingBudget ?? 65536, Math.min(connection.inputLimit ?? connection.contextWindow, connection.contextWindow - connection.maxOutputTokens) - safety);
                             const measured = Number.isSafeInteger(context.estimatedTokens) && context.estimatedTokens >= 0;
                             // Wire-request estimates (SDK gateway) already count tool declarations; message-only estimates do not.
-                            const estimated = (measured ? context.estimatedTokens : Buffer.byteLength(JSON.stringify(messages), 'utf8'))
+                            const estimated = (measured ? context.estimatedTokens : calibratedModel ? measureWritingText(JSON.stringify(messages)) : Buffer.byteLength(JSON.stringify(messages), 'utf8'))
                                 + (measured && context.request ? 0 : Buffer.byteLength(JSON.stringify(enabledTools), 'utf8'));
                             invariant(estimated <= limit, 'budget-blocked', 'Actual model context exceeds the conservative input budget', 422, { estimatedTokens: estimated, workingBudget: limit });
                         }
@@ -207,12 +212,19 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                     onEvent: async event => {
                         if (['text.delta', 'reasoning.delta', 'tool.call', 'tool.result', 'usage.updated'].includes(event.type)) dispatched = true;
                         check();
-                        if (event.type === 'text.delta') store.appendDelta(turn.id, { text: event.text ?? '' }, turn.attemptEpoch);
+                        // Writing clients consume stage metadata only. Never persist private reasoning in the writing event stream.
+                        if (request.writingTask && event.type === 'reasoning.delta') return;
+                        if (event.type === 'turn.stage') store.updateProgress(turn.id, event, turn.attemptEpoch);
+                        else if (event.type === 'text.delta') store.appendDelta(turn.id, { text: event.text ?? '' }, turn.attemptEpoch);
                         else if (event.type === 'reasoning.delta') store.appendDelta(turn.id, { reasoning: event.text ?? '' }, turn.attemptEpoch);
                         else if (['tool.call', 'tool.result', 'usage.updated'].includes(event.type)) store.appendEvent(turn.conversationId, event.type, { ...event, memberRunId: member?.id }, turn.id);
                         trace?.record?.(traceId, event);
                     },
                 });
+                if (request.writingTask) result = { ...result, content: visibleWritingText(result.content) };
+                if (request.writingTask && result.finishReason === 'length') {
+                    invariant(result.content?.trim(), 'writing-truncated', '达到输出上限，正文被截断且没有可恢复的文字。', 502);
+                }
                 if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
                 break;
             } catch (error) {
@@ -231,14 +243,14 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
         trace?.finish?.(traceId, result);
         if (request.writingTask) {
+            contextView.calibration = writingCalibration(requestPlan.tokenCount?.method, result.usage);
             const output = {
                 content: result.content,
-                reasoning: result.reasoning,
                 usage: result.usage,
                 writingContext: contextView,
                 ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
             };
-            if (['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
+            if (result.finishReason !== 'length' && ['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
             return output;
         }
         const preset = preparedSnapshot.resources.find(resource => resource.id === preparedSnapshot.settings.presetId && resource.kind === 'preset');
@@ -262,6 +274,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 : new ProtocolError('turn-timeout', 'Turn deadline exceeded', 408, { retryable: true, category: 'timeout' });
             timer = setTimeout(() => controller.abort(timeoutError), timeout);
             timer.unref?.();
+            controller.signal.throwIfAborted();
             phase(turn, 'preparing');
             let result;
             if (request.type === 'group') {
@@ -287,6 +300,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             if (!request.writingTask && tools?.memoryProposals) result.memoryProposals = tools.memoryProposals(turn.id);
             const toolFailure = tools?.fatalError?.(turn.id);
             if (toolFailure) throw toolFailure;
+            controller.signal.throwIfAborted();
             phase(turn, 'finalizing');
             store.finishTurn(turn.id, { status: 'completed', ...result }, turn.attemptEpoch);
             if (request.writingTask) return;
@@ -317,7 +331,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                     content: current.content ?? '',
                     reasoning: current.reasoning ?? '',
                     usage: null,
-                    finishReason: stopped ? 'aborted' : 'error',
+                    finishReason: stopped ? 'aborted' : finalError?.code === 'writing-truncated' ? 'length' : 'error',
                     error: {
                         code: finalError?.code ?? (stopped ? 'stopped' : 'generation-failed'),
                         message: finalError instanceof ProtocolError ? finalError.message : 'Generation failed; inspect the sanitized trace',

@@ -46,8 +46,48 @@ function isTransientNetworkFailure(message, transportState) {
         && /\b(?:connection error|fetch failed|econnreset|econnrefused|epipe|socket hang up|network error|und_err_socket)\b/i.test(message.errorMessage);
 }
 
+function retryAfter(value) {
+    if (!value) return undefined;
+    const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    return Number.isFinite(ms) && ms >= 0 ? Math.min(10000, Math.ceil(ms)) : undefined;
+}
+
+const authSignal = /\b(?:auth(?:entication|orization)?(?:[_-](?:error|failed))?|invalid[ _-]?api[ _-]?key|unauthorized|forbidden|401|403)\b|鉴权失败/i;
+
+// Some adapters discard the upstream body. Inspect a bounded prefix before
+// handing it off and retain only the boolean classification.
+async function wrappedAuth(response, signal) {
+    if (!response.body || !response.clone) return false;
+    const reader = response.clone().body.getReader();
+    const cancel = () => { reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+        const decoder = new TextDecoder();
+        let text = '';
+        let remaining = 8192;
+        while (remaining > 0 && !signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            text += decoder.decode(value.subarray(0, remaining), { stream: true });
+            remaining -= value.byteLength;
+            if (authSignal.test(text)) return true;
+        }
+        return false;
+    } catch { return false; } finally {
+        signal.removeEventListener('abort', cancel);
+        cancel();
+    }
+}
+
+function authenticationFailure(message, state) {
+    const status = extractHttpStatus(message, state);
+    return status === 401 || status === 403 || status === 502 && (state.authError
+        || authSignal.test([message.errorCode, message.errorMessage].join(' ')));
+}
+
 function isRetryableFailure(message, transportState) {
     const status = extractHttpStatus(message, transportState);
+    if (authenticationFailure(message, transportState)) return false;
     if (status !== undefined) return RETRYABLE_HTTP_STATUSES.has(status);
     return isTransientNetworkFailure(message, transportState);
 }
@@ -59,6 +99,9 @@ function providerTimeoutError() {
 /** Map upstream failures to structured, sanitized ProtocolErrors without leaking provider text or credentials. */
 function providerFailure(message, transportState) {
     const status = extractHttpStatus(message, transportState);
+    if (status === 502 && authenticationFailure(message, transportState)) {
+        return new ProtocolError('provider-auth-error', '上游模型服务鉴权失败，请检查 API 密钥与权限', 502, { status, retryable: false, category: 'auth' });
+    }
     if (status === 429) {
         return new ProtocolError('provider-rate-limited', '上游模型服务限流（HTTP 429），请稍后重试', 502, { status: 429, retryable: true, category: 'rate-limit' });
     }
@@ -100,7 +143,7 @@ function sleepAbortable(ms, signal) {
 /** Uses pi 1.0.2's Agent loop; stream/model injection changes transport, never scheduling. */
 export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fetch: fetchImpl, capabilityResolver = getCapabilities, modelFactory = createPrimaryModel, retryDelayMs } = {}) {
     return {
-        async runTurn({ requestPlan, connection, tools = [], limits = {}, signal, beforeRequest, onEvent }) {
+        async runTurn({ requestPlan, connection, measureWritingText, tools = [], limits = {}, signal, beforeRequest, onEvent }) {
             const c = connection?.data ?? connection;
             validateConnectionOptions(c);
             const capabilities = validateCapabilities(c, capabilityResolver(c));
@@ -119,6 +162,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 if (!Number.isSafeInteger(bounds[key]) || bounds[key] <= 0) throw fail('invalid-limits', `Invalid ${key} limit`);
             }
             const maxRetries = c.maxRetries ?? 2;
+            const measure = measureWritingText ?? (text => Buffer.byteLength(text, 'utf8'));
             const outputLimit = bounds.maxOutputTokens ?? c.maxOutputTokens;
             if (!Number.isSafeInteger(outputLimit) || outputLimit <= 0 || outputLimit > c.maxOutputTokens || outputLimit > capabilities.outputLimit) throw fail('invalid-limits', 'Invalid output token limit');
             const inputBudget = Math.min(capabilities.inputLimit, c.contextWindow - outputLimit, c.workingBudget, requestPlan?.budget?.workingBudget ?? Infinity);
@@ -133,7 +177,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
             const messages = toPiMessages(requestPlan?.messages, model, capabilities);
             const mediaReserve = messages.reduce((sum, message) => sum + (message.providerParts ?? message.content ?? []).reduce((cost, part) => cost + (['image', 'audio', 'video', 'document'].includes(part.type) ? capabilities.mediaTokenCost[part.type] : 0), 0), 0);
             function checkTextContext(value) {
-                if (value !== undefined && (typeof value !== 'string' || estimateContext(value) + mediaReserve > inputBudget)) throw fail('budget-blocked', 'Text context and media exceed the input budget with output reserve');
+                if (value !== undefined && (typeof value !== 'string' || measure(JSON.stringify(value)) + 64 + mediaReserve > inputBudget)) throw fail('budget-blocked', 'Text context and media exceed the input budget with output reserve');
             }
             checkTextContext(c.parameters?.negative_prompt);
             if (c.type === 'text') checkTextContext(requestPlan.prompt);
@@ -155,6 +199,20 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 if (['text.delta', 'reasoning.delta', 'tool.call', 'tool.result'].includes(event.type)) hasEmittedOutput = true;
                 try { await onEvent?.(redact(event)); } catch { const error = fail('event-persistence-failed', 'Could not persist the executor event'); stop(error); throw error; }
                 check();
+            }
+            let currentAttempt = 1;
+            let lastStage;
+            async function stage(name, extra) {
+                if (lastStage === name && !extra) return;
+                lastStage = name;
+                await emit({ type: 'turn.stage', stage: name, attempt: currentAttempt, maxAttempts: maxRetries + 1, ...extra });
+            }
+            async function backoff(attempt, failure) {
+                const delay = transportState.retryAfter ?? resolveRetryDelay(retryDelayMs, attempt);
+                const status = extractHttpStatus(failure, transportState);
+                if (effectiveSignal.aborted) return;
+                await stage('waiting_retry', { retryDelayMs: delay, ...(status ? { status } : {}) });
+                await sleepAbortable(delay, effectiveSignal);
             }
             const sdkTools = tools.map(tool => {
                 if (!tool?.name || typeof tool.execute !== 'function' || !tool.parameters || tool.parameters.type !== 'object') throw fail('invalid-tool', 'Tools require a name, object schema and execute wrapper');
@@ -200,15 +258,15 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 };
             });
             if (new Set(sdkTools.map(t => t.name)).size !== sdkTools.length) throw fail('invalid-tool', 'Duplicate tool names');
-            function checkWireSize(bytes) {
+            function checkWireSize(tokens) {
                 // Media uses verified token reserves, not base64 byte length. Text-only
                 // requests can additionally be checked at the final transport boundary.
-                if (mediaReserve === 0 && bytes + 64 > inputBudget) {
+                if (mediaReserve === 0 && tokens + 64 > inputBudget) {
                     stop(fail('budget-blocked', 'Serialized provider payload exceeds the input budget'));
                     throw fatal;
                 }
             }
-            const baseCapturedFetch = createCapturedFetch({ fetchImpl, redact, check, beforeDispatch: text => checkWireSize(Buffer.byteLength(text, 'utf8')), onRequest: async trace => {
+            const baseCapturedFetch = createCapturedFetch({ fetchImpl, redact, check, beforeDispatch: text => checkWireSize(measure(text)), onRequest: async trace => {
                 try { await onRequest?.({ ...trace, requestIndex: requests }); } catch { stop(fail('request-capture-failed', 'Could not persist the request capture')); throw fatal; }
             } });
             const capturedFetch = async (input, init) => {
@@ -217,7 +275,11 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 transportState.timedOut = false;
                 try {
                     const res = await baseCapturedFetch(input, init);
-                    if (res && !res.ok && Number.isSafeInteger(res.status)) transportState.lastHttpStatus = res.status;
+                    if (res && !res.ok && Number.isSafeInteger(res.status)) {
+                        transportState.lastHttpStatus = res.status;
+                        transportState.authError = res.status === 502 && await wrappedAuth(res, effectiveSignal);
+                        transportState.retryAfter = retryAfter(res.headers?.get('retry-after'));
+                    }
                     return res;
                 } catch (error) {
                     if (!fatal && !effectiveSignal.aborted && error?.name !== 'ProtocolError') {
@@ -244,7 +306,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                             if (++requests > bounds.rounds + 1) throw fail('request-limit', 'Model request limit exceeded');
                             calls = 0;
                             // The callback sees a copy of SDK history, including tool results/declarations.
-                            const actual = { ...requestPlan, messages: structuredClone(context.messages), estimatedTokens: estimatePiContext(context.messages, capabilities), estimationMethod: 'utf8-byte-upper-bound-with-verified-media', mediaTokenCost: capabilities.mediaTokenCost, mediaTokenCostVerified: capabilities.verified === true, budget: { hardInputBudget: Math.min(capabilities.inputLimit, c.contextWindow - outputLimit), workingBudget: inputBudget }, requestIndex: requests, signal: effectiveSignal };
+                            const actual = { ...requestPlan, messages: structuredClone(context.messages), estimatedTokens: estimatePiContext(context.messages, capabilities, measureWritingText), estimationMethod: measureWritingText ? requestPlan.tokenCount.method : 'utf8-byte-upper-bound-with-verified-media', mediaTokenCost: capabilities.mediaTokenCost, mediaTokenCostVerified: capabilities.verified === true, budget: { hardInputBudget: Math.min(capabilities.inputLimit, c.contextWindow - outputLimit), workingBudget: inputBudget }, requestIndex: requests, signal: effectiveSignal };
                             await beforeRequest?.(actual);
                             check();
                             if (actual.estimatedTokens > inputBudget) throw fail('budget-blocked', 'Actual SDK context exceeds the input budget');
@@ -262,9 +324,14 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                 transportState.lastHttpStatus = undefined;
                                 transportState.transientNetworkError = false;
                                 transportState.timedOut = false;
+                                transportState.retryAfter = undefined;
+                                transportState.authError = false;
+                                currentAttempt = attempt + 1;
                                 let pendingStart = null;
                                 let attemptStreamed = false;
                                 try {
+                                    await stage('connecting');
+                                    check();
                                     const inner = await stream(activeModel, context, {
                                         ...options,
                                         maxTokens: outputLimit,
@@ -273,10 +340,11 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                         transport: 'sse',
                                         samplingParams: parameters,
                                         fetch: capturedFetch,
+                                        onToolStreamStart() { hasEmittedOutput = true; },
                                         async onPayload(payload) {
                                             check();
                                             try { checkTextContext(payload.negative_prompt); if (c.type === 'text') checkTextContext(payload.prompt ?? payload.input); } catch (error) { stop(error); throw fatal; }
-                                            checkWireSize(Buffer.byteLength(JSON.stringify(payload), 'utf8'));
+                                            checkWireSize(measure(JSON.stringify(payload)));
                                         },
                                         async onProviderStreamEvent(raw) {
                                             check();
@@ -285,7 +353,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                             }
                                         },
                                     });
-                                    let retryAttempt = false;
+                                    let retryAttempt;
                                     let finished = false;
                                     for await (const event of inner) {
                                         if (event.type === 'start') {
@@ -303,7 +371,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                             const canRetry = !hasEmittedOutput && !attemptStreamed && !fatal && !effectiveSignal.aborted
                                                 && attempt < maxRetries && isRetryableFailure(event.error, transportState);
                                             if (canRetry) {
-                                                retryAttempt = true;
+                                                retryAttempt = event.error;
                                                 break;
                                             }
                                             if (pendingStart) { outer.push(pendingStart); pendingStart = null; }
@@ -322,7 +390,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                     }
                                     if (finished) return;
                                     if (retryAttempt) {
-                                        await sleepAbortable(resolveRetryDelay(retryDelayMs, attempt), effectiveSignal);
+                                        await backoff(attempt, retryAttempt);
                                         if (fatal || effectiveSignal.aborted) {
                                             const aborted = { role: 'assistant', api: activeModel.api, provider: activeModel.provider, model: activeModel.id, content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'aborted', timestamp: Date.now() };
                                             outer.push({ type: 'error', reason: 'aborted', error: aborted });
@@ -331,9 +399,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                         }
                                         continue;
                                     }
-                                    // Stream terminated without done/error.
-                                    outer.end();
-                                    return;
+                                    throw new Error('Network error: stream closed without a terminal event');
                                 } catch (error) {
                                     const errorMsg = {
                                         role: 'assistant', api: activeModel.api, provider: activeModel.provider, model: activeModel.id, content: [],
@@ -347,7 +413,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                     const canRetry = !hasEmittedOutput && !attemptStreamed && !fatal && !effectiveSignal.aborted
                                         && error?.name !== 'ProtocolError' && attempt < maxRetries && isRetryableFailure(errorMsg, transportState);
                                     if (canRetry) {
-                                        await sleepAbortable(resolveRetryDelay(retryDelayMs, attempt), effectiveSignal);
+                                        await backoff(attempt, errorMsg);
                                         if (!fatal && !effectiveSignal.aborted) continue;
                                         errorMsg.stopReason = 'aborted';
                                     }
@@ -357,7 +423,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                                     return;
                                 }
                             }
-                        })();
+                        })().catch(error => { stop(error); outer.end(); });
                         return outer;
                     },
                     async beforeToolCall({ assistantMessage }) {
@@ -374,9 +440,10 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                     if (event.type === 'turn_start') rawUsage = undefined;
                     if (event.type === 'message_update') {
                         const delta = event.assistantMessageEvent;
-                        if (delta.type === 'text_delta') { content += delta.delta; await emit({ type: 'text.delta', text: delta.delta }); }
-                        if (delta.type === 'thinking_delta') { reasoning += delta.delta; await emit({ type: 'reasoning.delta', text: delta.delta }); }
+                        if (delta.type === 'text_delta') { await stage('writing'); content += delta.delta; await emit({ type: 'text.delta', text: delta.delta }); }
+                        if (delta.type === 'thinking_delta') { await stage('reasoning'); reasoning += delta.delta; await emit({ type: 'reasoning.delta', text: delta.delta }); }
                     } else if (event.type === 'tool_execution_start') {
+                        await stage('tool_running');
                         await emit({ type: 'tool.call', toolCallId: event.toolCallId, name: event.toolName, args: event.args });
                     } else if (event.type === 'tool_execution_end') {
                         await emit({ type: 'tool.result', toolCallId: event.toolCallId, name: event.toolName, result: event.result, isError: event.isError });
@@ -403,6 +470,7 @@ export function createPiExecutor({ onRequest, streamFn, model: injectedModel, fe
                 await agent.prompt(messages);
                 check();
                 if (!usage.requests.length) throw fail('provider-error', 'Model returned no completed message');
+                await stage('finalizing');
                 return { ...redact({ content, reasoning, usage, finishReason }), ...(outputMedia.length ? { media: outputMedia } : {}) };
             } catch (error) {
                 if (fatal) throw fatal;

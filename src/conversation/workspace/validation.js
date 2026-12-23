@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
+import { WRITING_TASK_TIERS } from '../../../public/shared/conversation/writing-tiers.js';
 import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
 import { FACT_CATEGORIES, reviewersError, validReviewChecks } from '../../../public/shared/conversation/writing-panel.js';
 
@@ -202,6 +203,16 @@ export function checkWriting(writing, { creating = false, characters = [], books
     if (creating) check(only(writing, ['kind', 'brief', 'scenes', 'activeSceneId']), 'writing');
     else check(writing.version === 1, 'writing.version');
     checkKeys(writing);
+    if (writing.tiers !== undefined) {
+        const tiers = writing.tiers;
+        check(!portable && object(tiers) && only(tiers, ['assistantConnectionId', 'overrides'])
+            && object(tiers.overrides), 'writing.tiers');
+        checkModel(tiers.assistantConnectionId, lookup, 'writing.tiers.assistantConnectionId');
+        for (const [kind, id] of Object.entries(tiers.overrides)) {
+            check(Object.hasOwn(WRITING_TASK_TIERS, kind), 'writing.tiers.overrides');
+            checkModel(id, lookup, 'writing.tiers.overrides');
+        }
+    }
     if (writing.workflow !== undefined) {
         const unchanged = !portable && isLegacyWorkflow(writing.workflow) && isDeepStrictEqual(writing.workflow, previous?.workflow);
         if (!unchanged) checkWorkflow(writing.workflow, lookup);
@@ -248,6 +259,7 @@ export function checkWritingUpdate(conversation, { title, settings }, lookup) {
     const current = conversation.settings.writing;
     const changesWriting = Object.hasOwn(settings ?? {}, 'writing');
     if (current !== undefined) {
+        if (settings?.connectionId != null) checkModel(settings.connectionId, lookup, 'connectionId');
         for (const key of ['groupId', 'characterId', 'worldbookIds']) {
             check(!Object.hasOwn(settings ?? {}, key) || isDeepStrictEqual(settings[key], conversation.settings[key]), 'writing.sources');
         }

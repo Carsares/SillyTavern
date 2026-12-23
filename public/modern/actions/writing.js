@@ -156,12 +156,19 @@ export function createWritingActions({ apiFetch }) {
     }
 
     // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
-    function createTask(draft, spec) {
+    function createTask(draft, spec, frozen) {
         const { id, baseline } = draft;
+        if (frozen) {
+            const connectionId = spec.connectionId || frozen.resolvedConnections[spec.kind];
+            const connectionRevision = frozen.connectionRevision[connectionId];
+            spec = { ...spec, connectionId, connectionRevision,
+                invalidConnection: !connectionId || !Object.hasOwn(frozen.connectionRevision, connectionId) };
+        }
         return createWritingTask({
             request,
             readSnapshot: workId => request(path(workId)),
-            isCurrent: conversation => workBaseline(conversation) === baseline,
+            isCurrent: conversation => workBaseline(conversation) === baseline && (!frozen ||
+                frozen.workId === id && frozen.sceneId === spec.sceneId && frozen.contentRevision === conversation.contentRevision),
         }, id, applyWritingSkills(draft, spec));
     }
 
@@ -221,7 +228,7 @@ export function createWritingActions({ apiFetch }) {
     async function context(id, turnId) {
         const turn = await request(`/turns/${encodeURIComponent(turnId)}`);
         const value = turn?.writingContext;
-        if (turn?.conversationId !== id || value?.version !== 1 || !['messages', 'skills', 'omitted'].every(key => Array.isArray(value[key]))
+        if (turn?.id !== turnId || turn.conversationId !== id || value?.version !== 1 || !['messages', 'skills', 'omitted'].every(key => Array.isArray(value[key]))
             || !value.messages.every(item => typeof item?.content === 'string')) {
             throw new Error('这条记录不完整或不属于当前作品，请刷新后重试。');
         }

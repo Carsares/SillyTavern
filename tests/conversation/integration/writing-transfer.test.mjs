@@ -147,6 +147,13 @@ function manuscript([post, keeper], book, bookRevision, connectionId) {
             checkpoints: [{ id: 'start', branchId: 'alt', name: '起点', at, data: line('出发', 1) }] } };
 }
 
+function portable(writing) {
+    const copy = structuredClone(writing);
+    for (const step of copy.workflow.steps) delete step.connectionId;
+    for (const line of [copy, ...copy.timeline.branches.map(b => b.data), ...copy.timeline.checkpoints.map(c => c.data)]) delete line.review.models;
+    return copy;
+}
+
 async function transfer(t) {
     const f = await fixture(t);
     const { api, conversation, connection, reader } = f;
@@ -160,7 +167,7 @@ async function transfer(t) {
     assert.deepEqual(saved.settings.writing, writing);
     const request = revision(saved.conversation);
     const bundle = await api(exporting, request);
-    assert.deepEqual(bundle.writing, manuscript(members, book.id, 1, ''));
+    assert.deepEqual(bundle.writing, portable(manuscript(members, book.id, 1, '')));
     assert.ok(!JSON.stringify(bundle).includes(connection.id));
     assert.deepEqual(bundle.characters.map(r => r.id), members);
     assert.deepEqual(bundle.worldbooks.map(r => r.id), worldbookIds);
@@ -208,7 +215,7 @@ test('portable writing preserves history and rebinds only fresh account resource
     });
     const writing = manuscript(members, settings.worldbookIds[0], 1, '');
     assert.deepEqual(settings.writing, writing);
-    assert.deepEqual(await api(exporting, revision(copy), 200, reader), { ...bundle, writing,
+    assert.deepEqual(await api(exporting, revision(copy), 200, reader), { ...bundle, writing: portable(writing),
         characters: rebound(bundle.characters, members, 'character'), worldbooks: rebound(bundle.worldbooks, settings.worldbookIds, 'worldbook') });
     const after = await inventory(reader);
     assert.deepEqual(after.conversations.filter(c => c.id !== copy.id), before.conversations);
@@ -280,7 +287,7 @@ test('preview and import reject malformed or executable copies without writing',
         'branch audience': b => b.writing.timeline.branches[0].data.scenes[0].memory.visibleTo = ['unknown'],
         'branch version': b => b.writing.timeline.branches[0].data.scenes[0].versions[0].at = 'invalid',
         'branch extension': b => b.writing.timeline.branches[0].data.scenes[0].versions[0].tools = [],
-        'checkpoint model': b => b.writing.timeline.checkpoints[0].data.review.models.polish = connection.id,
+        'checkpoint model': b => b.writing.timeline.checkpoints[0].data.review.models = { review: '', revise: '', polish: connection.id },
         'checkpoint clock': b => Object.values(b.writing.timeline.checkpoints[0].data.scenes[0].worldInfo.state)[0].bookRevision = 2,
         'checkpoint branch': b => b.writing.timeline.checkpoints[0].branchId = 'missing',
     };

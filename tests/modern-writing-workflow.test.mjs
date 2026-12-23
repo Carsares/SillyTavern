@@ -50,7 +50,7 @@ test('空配置相互独立，预设往返仅传声明字段且清除禁用步�
     const preset = exportWorkflow(workflow);
     assert.deepEqual(preset, {
         format: 'modern-writing-workflow', version: 1,
-        workflow: { skills: [skill('甲')], steps: [step('review', { enabled: false })] },
+        workflow: { skills: [skill('甲')], steps: [{ id: 'step-review', kind: 'review', instructions: '', enabled: false }] },
     });
     assert.equal(workflow.steps[0].connectionId, 'local');
     const copy = importWorkflow(preset);
@@ -124,7 +124,7 @@ test('叙述者连续推进候选，成篇与审稿都使用上一步全文', as
     const second = await run('compose', { text: first.text });
     assert.ok(calls[1].content.includes(first.text));
     assert.match(calls[1].content, /1000 字/);
-    assert.equal(Object.hasOwn(calls[1], 'connectionId'), false);
+    assert.equal(calls[1].connectionId, 'work');
     assert.equal(second.text, first.text + '\n\n雨停了。');
     await run('review', { text: second.text });
     assert.equal(payload(calls[2]).text, second.text);
@@ -133,13 +133,13 @@ test('叙述者连续推进候选，成篇与审稿都使用上一步全文', as
     assert.deepEqual(draft, before);
 });
 
-test('返修只替换目标，按阶段选模型，步骤覆盖全部子请求，禁用隐式润色', async () => {
+test('返修只替换目标，按阶段选模型，步骤覆盖返修主干，禁用隐式润色', async () => {
     for (const connectionId of ['', 'override']) {
         const { calls, run, draft, events } = fixture(problem(), '{"replacement":"沈先生"}', pass);
         const before = structuredClone(draft);
         const result = await run('repair', { step: step('repair', { connectionId, instructions: '保留标点' }) });
         assert.deepEqual(result, { text: fixed, rounds: 1, report: JSON.parse(pass) });
-        assert.deepEqual(calls.map(c => c.connectionId), ['check', 'edit', 'check'].map(id => connectionId || id));
+        assert.deepEqual(calls.map(c => c.connectionId), ['check', connectionId || 'edit', 'check']);
         assert.deepEqual(events.map(e => [e.kind, e.round]), [['review', 0], ['revise', 1], ['review', 1]]);
         assert.equal(payload(calls[1]).issue.quote, '沈遥');
         assert.equal(payload(calls[2]).text, fixed);

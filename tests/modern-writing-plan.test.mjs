@@ -126,7 +126,7 @@ async function studio(t, replies) {
     const adopted = [];
     let lock = '';
     const director = createDirector({
-        find, api, view: { connections: [], busy: '', dirty: false, conflict: false },
+        find, api, view: { connections: await api.connections(), busy: '', dirty: false, conflict: false },
         adopt: (...args) => adopted.push(args), locked: () => lock, pendingChanged() {},
     });
     director.setWork(work);

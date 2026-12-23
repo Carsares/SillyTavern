@@ -1,3 +1,4 @@
+import { portableWorkflow, normalizeWorkflow } from '../../../public/shared/conversation/writing-workflow.js';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { validateResource } from '../resources/index.js';
 import { CARD_MATCH_FIELDS } from '../../../public/shared/conversation/world-info/index.js';
@@ -77,7 +78,7 @@ function checkResources(bundle) {
 
 function lines(writing) {
     const { branches = [], checkpoints = [] } = writing.timeline ?? {};
-    return [writing, ...branches.map(item => item.data), ...checkpoints.map(item => item.data)];
+    return [writing, ...branches.map(item => item?.data), ...checkpoints.map(item => item?.data)];
 }
 
 // Ordinary saves tolerate legacy extensions. Portable copies have a closed schema,
@@ -90,11 +91,6 @@ function checkPortable(writing, exporting, books) {
         const values = writing.sources[key];
         check(Array.isArray(values) && values.length <= 32 && sourceIds(values, key).length === values.length, 'writing.sources');
     }
-    const clear = (item, key) => {
-        check(exporting || item[key] === '', 'writing.models');
-        if (exporting) item[key] = '';
-    };
-    for (const step of writing.workflow?.steps ?? []) clear(step, 'connectionId');
     const delays = new Map();
     for (const book of books) {
         if (!book.data.tavern) continue;
@@ -111,11 +107,11 @@ function checkPortable(writing, exporting, books) {
             fields(review, ['checks', 'instructions', 'maxRounds', 'polish', 'models', 'reviewers'], 'writing.review');
             for (const reviewer of review.reviewers ?? []) {
                 fields(reviewer, ['name', 'instructions', 'checks', 'connectionId', 'when'], 'writing.review.reviewers');
-                clear(reviewer, 'connectionId');
+                check(exporting || reviewer.connectionId === '', 'writing.models');
             }
             const models = ['review', 'revise', 'polish'];
             fields(review.models, models, 'writing.review.models');
-            for (const key of models) clear(review.models, key);
+            for (const key of models) check(exporting || review.models[key] === '', 'writing.models');
         }
         if (research !== undefined) {
             fields(research, ['aliases', 'facts', 'strict', 'publicBrief'], 'writing.research');
@@ -163,6 +159,55 @@ function remap(writing, actors, books) {
     }
 }
 
+// Portable documents use the same closed schema on every historical line.
+function restoreLocalSlots(writing) {
+    if (writing.workflow !== undefined) {
+        writing.workflow = normalizeWorkflow(writing.workflow);
+        check(Array.isArray(writing.workflow?.steps) && writing.workflow.steps.every(step => step?.connectionId === ''), 'writing.models');
+    }
+    for (const key of ['branches', 'checkpoints']) {
+        if (writing.timeline !== undefined) check(Array.isArray(writing.timeline?.[key]), 'writing.timeline');
+    }
+    for (const line of lines(writing)) {
+        check(object(line), 'writing');
+        if (line.review === undefined) continue;
+        const review = line.review;
+        check(object(review), 'writing.review');
+        if (!Object.hasOwn(review, 'models')) review.models = { review: '', revise: '', polish: '' };
+        if (review.reviewers !== undefined) {
+            check(Array.isArray(review.reviewers), 'writing.review.reviewers');
+            for (const reviewer of review.reviewers) {
+                check(object(reviewer), 'writing.review.reviewers');
+                if (!Object.hasOwn(reviewer, 'connectionId')) reviewer.connectionId = '';
+            }
+        }
+    }
+}
+
+function portableLine(line) {
+    const { kind, brief, scenes, activeSceneId, worldInfo, research, review } = line;
+    const data = { kind, brief, scenes, activeSceneId };
+    if (worldInfo) data.worldInfo = worldInfo;
+    if (research) data.research = research;
+    if (review) {
+        const { checks, instructions, maxRounds, polish, reviewers } = review;
+        data.review = { checks, instructions, maxRounds, polish };
+        if (reviewers) data.review.reviewers = reviewers.map(({ name, instructions, checks, when }) => ({ name, instructions, checks, when }));
+    }
+    return data;
+}
+
+function portableWriting(writing) {
+    const { version, sources, timeline, workflow } = writing;
+    const result = { version, sources, ...portableLine(writing) };
+    if (workflow) result.workflow = portableWorkflow(workflow);
+    if (timeline) {
+        const project = ({ data, ...metadata }) => ({ ...metadata, data: portableLine(data) });
+        result.timeline = { id: timeline.id, name: timeline.name, branches: timeline.branches.map(project), checkpoints: timeline.checkpoints.map(project) };
+    }
+    return result;
+}
+
 function validate(bundle, originals, notices = []) {
     fields(bundle, ['format', 'version', 'title', 'writing', 'characters', 'worldbooks'], 'bundle');
     check(bundle.format === 'modern-writing' && bundle.version === 1, 'bundle.version');
@@ -171,6 +216,8 @@ function validate(bundle, originals, notices = []) {
     checkTavernBooks(bundle.worldbooks, notices);
     const books = originals ?? bundle.worldbooks.map(book => ({ ...book, kind: 'worldbook', revision: 1 }));
     // No lookup of account resources during preview, even for malicious model IDs.
+    check(object(bundle.writing), 'writing');
+    if (!originals) restoreLocalSlots(bundle.writing);
     checkWriting(bundle.writing, { characters: bundle.characters, books, portable: true });
     checkPortable(bundle.writing, Boolean(originals), books);
     if (hasFilters(books)) {
@@ -203,16 +250,17 @@ export function exportWriting(store, body) {
     const snapshot = ({ id, name, data }) => ({ id, name, data });
     if (hasFilters(books)) check(writingFilenames(store, { settings, resources }, characters), 'writing.sources');
     const writing = structuredClone(settings.writing);
+    delete writing.tiers;
     const bundle = { format: 'modern-writing', version: 1, title: conversation.title, writing,
         characters: characters.map(snapshot), worldbooks: books.map(snapshot) };
     validate(bundle, books);
-    return bundle;
+    return { ...bundle, writing: portableWriting(writing) };
 }
 
 export function importWriting(store, body) {
     fields(body, ['schemaVersion', 'bundle', 'preview'], 'request');
     check(body.preview === undefined || typeof body.preview === 'boolean', 'preview');
-    const { bundle } = body;
+    const bundle = structuredClone(body.bundle);
     const notices = ['仅新建作品和素材副本，来源文件名仅供参考。请重新选择模型连接。'];
     validate(bundle, undefined, notices);
     const { title, writing, characters, worldbooks } = bundle;

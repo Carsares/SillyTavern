@@ -31,7 +31,7 @@ test('详情转义全部内容，并说明预算、省略、裁剪和截断', ()
 
 test('按游标翻页，拒绝其他作品或缺少快照的记录', async () => {
     const urls = [];
-    let turn = { conversationId: 'work/1', writingContext: context() };
+    let turn = { id: 't/2', conversationId: 'work/1', writingContext: context() };
     const actions = createWritingActions({ apiFetch: async url => {
         urls.push(url.replace(/^.*\/v1/, ''));
         return url.includes('/turns/') ? turn : { items: [{ turnId: 't' }, null], nextBefore: 9 };
@@ -40,7 +40,8 @@ test('按游标翻页，拒绝其他作品或缺少快照的记录', async () =>
     await actions.contexts('work/1', 9);
     assert.equal((await actions.context('work/1', 't/2')).kind, 'direct');
     assert.deepEqual(urls, ['/conversations/work%2F1/writing-contexts?limit=30', '/conversations/work%2F1/writing-contexts?limit=30&before=9', '/turns/t%2F2']);
-    turn = { ...turn, conversationId: 'other' };
+    await assert.rejects(actions.context('work/1', 't'), /不属于当前作品/);
+    turn = { ...turn, id: 't', conversationId: 'other' };
     await assert.rejects(actions.context('work/1', 't'), /不属于当前作品/);
     turn = { conversationId: 'work/1' };
     await assert.rejects(actions.context('work/1', 't'), /不完整/);

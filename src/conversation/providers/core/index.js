@@ -46,7 +46,7 @@ export function createCapturedFetch({ fetchImpl = globalThis.fetch, onRequest, r
 export function estimateContext(messages) { return Buffer.byteLength(JSON.stringify(messages), 'utf8') + 64; }
 
 /** Replace media bytes with verified token costs for the fallback estimate. */
-export function estimatePiContext(messages, capabilities) {
+export function estimatePiContext(messages, capabilities, measure) {
     let mediaTokens = 0;
     const stripped = messages.map(message => {
         const { providerParts, content, ...metadata } = message;
@@ -64,5 +64,5 @@ export function estimatePiContext(messages, capabilities) {
             return { type: part.type };
         }) : parts };
     });
-    return estimateContext(stripped) + mediaTokens;
+    return (measure ? measure(JSON.stringify(stripped)) + 64 : estimateContext(stripped)) + mediaTokens;
 }

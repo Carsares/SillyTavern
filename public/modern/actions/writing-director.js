@@ -218,7 +218,7 @@ function sanitizePublicText(source, { actorId, actorName, aliases, characters, p
 
     let output = keptParagraphs.join('\n\n').trim();
     for (const { name, label } of nameReplacements) {
-        output = output.replaceAll(name, label);
+        output = output.replaceAll(name, () => label);
     }
     return output || `${selfPublicLabel}沉默片刻，没有多说。`;
 }
@@ -278,7 +278,7 @@ export function projectSceneTextForActor(scene, actor, strict) {
         if (!proj || proj.actorId === actor.id) continue;
         if (typeof proj.text !== 'string' || !proj.text || typeof proj.publicText !== 'string') continue;
         if (text.includes(proj.text)) {
-            text = text.replaceAll(proj.text, proj.publicText);
+            text = text.replaceAll(proj.text, () => proj.publicText);
         }
     }
     return text;

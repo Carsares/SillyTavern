@@ -1,3 +1,4 @@
+import { assertValidConnection, resolveWritingConnection } from '../../../public/shared/conversation/writing-tiers.js';
 import { expandMacros } from '../../../public/shared/conversation/macros/index.js';
 import { invariant, validateWritingTask } from '../../../public/shared/conversation/schemas/index.js';
 import { CARD_MATCH_FIELDS, withWritingScan } from '../../../public/shared/conversation/world-info/index.js';
@@ -24,8 +25,9 @@ function cardFields({ name, data }) {
         .map(key => [key, expandMacros(data[key], { bindings, allowWrites: false }).content]));
 }
 
-function castText(characters, actor, research) {
+function castText(characters, actor, research, publicOnlyPlan) {
     const aliases = new Map(research?.aliases.map(item => [item.actorId, item.label]));
+    if (publicOnlyPlan) return characters.map(({ id }, index) => '人物' + (index + 1) + '：' + (aliases.get(id) || '人物' + (index + 1))).join('\n');
     if (actor) {
         // The compiler renders the selected character's own card and binds worldbook macros to it.
         const others = characters.flatMap((item, index) => item === actor ? []
@@ -44,14 +46,14 @@ function castText(characters, actor, research) {
 function researchText({ research, scenes, activeSceneId }, characters, actor, kind) {
     const order = new Map(scenes.map((scene, index) => [scene.id, index]));
     const current = order.get(activeSceneId);
-    const publicOnly = !actor && Boolean(research?.strict) && kind === 'rewrite';
+    const publicOnly = !actor && Boolean(research?.strict) && ['rewrite', 'plan'].includes(kind);
     // Filter before resolving overrides. A later or private adaptation cannot
     // even suppress the original for a character who has not learned it.
     const facts = research.facts.filter(fact =>
         (!fact.fromSceneId || order.get(fact.fromSceneId) <= current)
         && (fact.kind !== 'pending' || !actor && kind === 'review')
         && (actor ? fact.visibleTo === null || fact.visibleTo.includes(actor.id)
-            : !publicOnly || fact.visibleTo == null));
+            : !publicOnly || fact.visibleTo === null));
     const overridden = new Set(facts.map(fact => fact.overrides).filter(Boolean));
     if (actor) {
         // Titles, citations and internal IDs can themselves reveal an identity.
@@ -83,11 +85,12 @@ function researchText({ research, scenes, activeSceneId }, characters, actor, ki
     return lines.join('\n');
 }
 
-function memoryBlocks(scenes, current, characters, actor, block, { publicOnly = false } = {}) {
+export function memoryBlocks(scenes, current, characters, actor, block, { publicOnly = false } = {}) {
     const names = new Map(characters.map(card => [card.id, card.name]));
     const blocks = [];
+    const stats = { included: 0, stale: 0, permissionFiltered: 0, capDropped: 0, clipped: 0 };
     let remaining = 6000;
-    for (let index = current - 1; index >= 0 && blocks.length < 8 && remaining > 0; index--) {
+    for (let index = current - 1; index >= 0; index--) {
         const { memory, progress, text } = scenes[index];
         const lines = [];
         let clipped = false;
@@ -99,9 +102,9 @@ function memoryBlocks(scenes, current, characters, actor, block, { publicOnly = 
             if (notes) lines.push('物件与备注：' + notes.slice(0, 300));
             if (lines.length) lines.unshift('作者状态（仅供叙述和审修）');
         }
-        if (memory && memory.sourceText === text && (actor
-            ? memory.visibleTo === null || memory.visibleTo.includes(actor.id)
-            : !publicOnly || memory.visibleTo == null)) {
+        if (memory && memory.sourceText !== text) stats.stale++;
+        else if (memory && memory.visibleTo !== null && (actor ? !memory.visibleTo.includes(actor.id) : publicOnly)) stats.permissionFiltered++;
+        else if (memory) {
             if (!actor && !publicOnly) {
                 const scope = memory.visibleTo === null ? '公开' : memory.visibleTo.map(id => names.get(id)).join('、') || '仅作者和叙述者';
                 lines.push('记忆知情范围：' + scope);
@@ -109,12 +112,18 @@ function memoryBlocks(scenes, current, characters, actor, block, { publicOnly = 
             lines.push(memory.text);
         }
         if (!lines.length) continue;
+        if (blocks.length >= 8 || !remaining) {
+            stats.capDropped++;
+            continue;
+        }
         const full = [`第${index + 1}场记忆`, ...lines].join('\n');
         const content = full.slice(0, Math.min(remaining, 2000));
         blocks.push({ ...block, id: 'writing:memory:' + index, priority: -blocks.length, required: false, content, clipped: clipped || content.length < full.length });
+        stats.included++;
+        if (clipped || content.length < full.length) stats.clipped++;
         remaining -= content.length;
     }
-    return blocks;
+    return { blocks, stats };
 }
 
 function writingClock(store, snapshot, task, current) {
@@ -126,7 +135,7 @@ function writingClock(store, snapshot, task, current) {
         // Optional intervening stages may be skipped. Only creative stages donate a clock.
         const chained = prior === 'direct' && task.kind === 'direct'
             || ['direct', 'compose'].includes(prior) && steps.indexOf(prior) >= 0 && steps.indexOf(prior) < steps.lastIndexOf(task.kind);
-        invariant(chained && previous.status === 'completed' && previous.conversationId === snapshot.conversation.id
+        invariant(chained && previous.status === 'completed' && previous.finishReason !== 'length' && previous.conversationId === snapshot.conversation.id
             && previous.request.expectedContentRevision === snapshot.conversation.contentRevision
             && previous.request.writingTask.sceneId === task.sceneId
             && previous.writingWorldInfo, 'revision-conflict', '上一步演绎与当前作品或场景不匹配', 409);
@@ -180,15 +189,16 @@ export function prepareWritingTask(store, snapshot, request) {
     invariant(task.kind !== 'plan' || characters.length, 'invalid-member', '请先为作品添加可调度的角色', 422);
 
     // The account store returns a redacted versioned resource. Only connectionFor resolves its credentials.
-    const connectionId = task.connectionId ?? snapshot.settings.connectionId;
+    const connectionId = resolveWritingConnection({ settings: snapshot.settings, kind: task.kind, explicitConnectionId: task.connectionId });
     invariant(connectionId, 'connection-required', '请先选择写作连接', 422);
-    const connection = snapshot.resources.find(item => item.id === connectionId) ?? store.getResource(connectionId);
+    const connection = assertValidConnection(connectionId, id => snapshot.resources.find(item => item.id === id) ?? store.getResource(id));
+    invariant(task.connectionRevision === undefined || connection.revision === task.connectionRevision,
+        'revision-conflict', '写作连接已更新，请重新开始生成', 409);
     const mode = connection.data.type ?? 'chat';
-    invariant(connection.kind === 'connection' && ['chat', 'text'].includes(mode), 'unsupported-connection', '请选择聊天或文本连接', 422);
-
+    const publicOnlyPlan = writing.research?.strict === true && task.kind === 'plan';
     const extract = task.kind === 'extract';
     const publicOnlyRewrite = !actor && Boolean(writing.research?.strict) && task.kind === 'rewrite';
-    const cast = extract ? '' : castText(characters, actor, writing.research);
+    const cast = extract ? '' : castText(characters, actor, writing.research, publicOnlyPlan);
     const block = { layer: 'L1', placement: { type: 'prefix' }, priority: 1, template: false };
     const blocks = cast ? [{ ...block, id: 'writing:cast', content: cast }] : [];
     if (!extract && writing.research) {
@@ -196,10 +206,12 @@ export function prepareWritingTask(store, snapshot, request) {
         if (researchContent) blocks.push({ ...block, id: 'writing:research', content: researchContent });
     }
     const current = writing.scenes.findIndex(scene => scene.id === task.sceneId);
-    if (!extract && task.kind !== 'summarize') blocks.push(...memoryBlocks(writing.scenes, current, characters, actor, block, { publicOnly: publicOnlyRewrite }));
+    const memory = memoryBlocks(writing.scenes, extract || task.kind === 'summarize' ? 0 : current,
+        characters, actor, block, { publicOnly: publicOnlyRewrite || publicOnlyPlan });
+    blocks.push(...memory.blocks);
     const preset = { id: 'writing-task', kind: 'preset', data: { mode, blocks } };
     if (INSTRUCTIONS[task.kind]) preset.data.generationInstructions = { auxiliary: INSTRUCTIONS[task.kind] };
-    const strict = extract || actor && writing.research?.strict;
+    const strict = extract || publicOnlyPlan || actor && writing.research?.strict;
     const worldbookIds = strict ? [] : snapshot.settings.worldbookIds ?? [];
     const clock = extract ? { turnIndex: 0, state: {} } : writingClock(store, snapshot, task, current);
     const revisions = new Map(selected.map(book => [book.id, book.revision]));
@@ -219,6 +231,7 @@ export function prepareWritingTask(store, snapshot, request) {
     return {
         id: snapshot.id, conversationId: snapshot.conversation.id, conversation: { id: snapshot.conversation.id, settings },
         settings, resources, messages: [], summaries: [], folds: [], memories: [],
+        memoryStats: memory.stats,
         writingSkills: includedSkills(writing, task.kind, request.content),
     };
 }

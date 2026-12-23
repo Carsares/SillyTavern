@@ -3,7 +3,7 @@ import { writingProblem } from '../actions/writing.js';
 import { appendDraft, directorContent, parseActorStepOutput } from '../actions/writing-director.js';
 import { planActions, planContent, readPlan } from '../actions/writing-plan.js';
 import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../actions/writing-rewrite.js';
-import { PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
+import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
 import { renderRewriteDiff, renderRewritePreview } from '../components/writing-rewrite.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
@@ -43,8 +43,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const scene = currentScene();
         if (scene.id !== run.scene.id) return `场景已切换，这份结果属于「${run.scene.title || '未命名场景'}」，已过时，不能采纳。可复制需要的文字，或放弃后重新生成。`;
         if (scene.text !== run.scene.text) return '正文已在生成后修改，这份结果已过时，不能采纳。可复制需要的文字，或放弃后重新生成。';
-        // 起稿时作品必定已保存，之后出现未保存修改、冲突或新版本都表示依据已变。
-        if (view.conflict || view.dirty || work.contentRevision !== run.revision) {
+        // 本轮使用冻结的连接，修改连接不改变稿件依据。
+        if (view.conflict || view.dirty && !view.routingOnly || work.contentRevision !== run.revision) {
             return '作品资料已在生成后变动，这份结果已过时，不能采纳。可复制需要的文字，或放弃后重新生成。';
         }
         return '';
@@ -53,12 +53,12 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     // 暂停后依据已变时无法继续，允许直接放弃。
     const discardable = () => Boolean(run && (!active() || run.phase === 'paused' && staleReason()));
 
-    function blockReason() {
+    function blockReason(kind = 'direct') {
         if (locked()) return locked();
         if (view.conflict) return '请先处理版本冲突。';
         if (view.busy === 'save') return '正在保存，完成后即可生成。';
         if (view.dirty) return '有未保存的修改。生成使用已保存的当前场景，请先保存作品。';
-        if (!work.connectionId && !field('connection').value) return '请在「本次使用」中选择模型连接。';
+        if (!work.connectionId && !field('connection').value && !work.writing.tiers?.overrides?.[kind]) return '请在「本次使用」中选择模型连接。';
         return '';
     }
 
@@ -70,7 +70,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const length = rewriting ? run.range.end - run.range.start : selectionEnd - selectionStart || 0;
         part('selection').textContent = length ? `${rewriting ? '已锁定' : '已选'} ${formatNumber(length)} 字符` : '未选择文字';
         button('rewrite').textContent = rewriting && run.steps.length ? '换一版' : '重写选区';
-        button('rewrite').disabled = Boolean(active() || blockReason() || staleReason() || (run ? !rewriting : !length));
+        button('rewrite').disabled = Boolean(active() || blockReason('rewrite') || staleReason() || (run ? !rewriting : !length));
     }
 
     function actorHint() {
@@ -94,9 +94,9 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         hint.textContent = busy ? '' : blocked || `将使用已保存的场景「${currentScene().title || '未命名场景'}」。${actorHint()}`;
         hint.classList.toggle('is-warning', Boolean(blocked));
         for (const action of ['step', 'continuous']) {
-            button(action).disabled = Boolean(busy || blocked || stale || ['compose', 'rewrite'].includes(run?.mode));
+            button(action).disabled = Boolean(busy || blocked || stale || run?.truncated || ['compose', 'rewrite'].includes(run?.mode));
         }
-        button('compose').disabled = Boolean(busy || blocked || run);
+        button('compose').disabled = Boolean(busy || blockReason('compose') || run);
         button('pause').disabled = !pausable();
         button('stop').disabled = !busy || run.stopping;
         button('undo').hidden = !undoable();
@@ -187,7 +187,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     function showConnections() {
         if (!work) return;
         const select = field('connection');
-        select.innerHTML = renderDirectorConnections(view.connections, work.connectionId, select.value);
+        select.innerHTML = renderDirectorConnections(view.connections, work.writing.tiers?.overrides?.direct || work.connectionId, select.value);
+        if (work.writing.tiers && select.options?.length) select.options[0].textContent = '按环节选择（主力 / 辅助）';
         refresh();
     }
 
@@ -242,11 +243,11 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         if (staleReason()) {
             throw new Error(`${currentScene().text === current.scene.text ? '作品资料已变动' : '当前场景正文已修改'}，后续步骤没有继续生成。`);
         }
-        const { title, writing } = work;
+        const { title, writing } = current.draft;
         const { scene } = current;
         const details = { title, kind: writing.kind, brief: writing.brief, research: writing.research };
         const createTask = spec => {
-            current.task = api.createTask(work, { ...spec, sceneId: scene.id, connectionId: field('connection').value });
+            current.task = api.createTask(current.draft, { ...spec, sceneId: scene.id, connectionId: current.connectionId }, current.frozen);
         };
         current.planning = false;
         const selectedActorMode = field('actor').value;
@@ -298,7 +299,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const strictMulti = Boolean(writing.research?.strict && actor && ['auto', 'rotate'].includes(selectedActorMode) && knownCharacters.length >= 2);
         current.actor = actor;
         current.actorMode = selectedActorMode;
-        current.strictMulti = strictMulti;
+        current.strictMulti = Boolean(writing.research?.strict && actor);
         const content = directorContent({
             mode: current.mode, work: details, scene, previous, steps: current.steps, actor,
             action: plan && planActions.get(plan.action), directive, words,
@@ -320,13 +321,9 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const isTruncated = Boolean(truncated || turn?.finishReason === 'length');
         current.live = '';
         if (current.planning) {
+            if (isTruncated) throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
             const { content, cast: ids } = current.planInput;
-            let plan;
-            try {
-                plan = readPlan(text, characters, ids);
-            } catch (problem) {
-                throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
-            }
+            const plan = readPlan(text, characters, ids);
             if (plan.stop) {
                 current.remaining = 0;
                 current.ended = `人物自主停笔${plan.reason ? `：${plan.reason}` : ''}。`;
@@ -344,16 +341,16 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             current.steps = [{ label: current.label, text: rewritten }];
             current.remaining = 0;
         } else {
-            current.previousTurnId = turn?.id;
-            current.worldInfo = turn?.writingWorldInfo;
+            current.previousTurnId = isTruncated ? undefined : turn?.id;
+            current.worldInfo = isTruncated ? undefined : turn?.writingWorldInfo;
             if (isTruncated) current.truncated = true;
             const knownCharacters = characters || work.characters || [];
-            const privateFacts = (work.writing.research?.facts || []).filter(item => item?.visibleTo !== null);
+            const privateFacts = (current.draft.writing.research?.facts || []).filter(item => item?.visibleTo !== null);
             const parsed = parseActorStepOutput(text, {
                 strictMulti: Boolean(current.strictMulti),
                 actorId: current.actor?.id || '',
                 actorName: current.actor?.name || '',
-                aliases: work.writing.research?.aliases,
+                aliases: current.draft.writing.research?.aliases,
                 characters: knownCharacters,
                 privateFacts,
             });
@@ -361,10 +358,10 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
                 label: current.label,
                 text: parsed.text,
                 ...(current.actor ? { actorId: current.actor.id } : {}),
-                ...(parsed.publicText !== parsed.text ? { publicText: parsed.publicText } : {}),
+                publicText: parsed.publicText,
             });
             current.plan = null;
-            current.remaining--;
+            current.remaining = isTruncated ? 0 : current.remaining - 1;
         }
         current.task = null;
     }
@@ -431,7 +428,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     }
 
     async function start(mode) {
-        if (active() || blockReason() || staleReason() || run && (mode !== run.mode || mode === 'compose')
+        if (run?.truncated && mode !== 'rewrite') return showError('请先恢复或放弃截断片段。');
+        if (active() || blockReason(['compose', 'rewrite'].includes(mode) ? mode : 'direct') || staleReason() || run && (mode !== run.mode || mode === 'compose')
             && [mode, run.mode].some(value => ['compose', 'rewrite'].includes(value))) return;
         let total = 1;
         let range = run?.range;
@@ -448,14 +446,17 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             showError(problem.message);
             return;
         }
-        const { id, title, text } = currentScene();
+        const { text } = currentScene();
         // 未采纳的步骤继续累积，新一步能看到前面的稿子。
         // 各个场景独立轮换。轮次在采纳时才推进，放弃后仍从 firstTurn 重来。
         run ||= {
-            scene: { id, title, text }, revision: work.contentRevision,
+            scene: structuredClone(currentScene()), revision: work.contentRevision,
             firstTurn: sceneProgress(currentScene()).rotation, steps: [], live: '', task: null,
             ...range ? { range, original: text.slice(range.start, range.end) } : {},
         };
+        run.draft = structuredClone(work);
+        run.frozen = freezeWritingRun(work, view.connections);
+        run.connectionId = field('connection').value;
         Object.assign(run, { mode, total, remaining: total, stopping: false, plan: null, ended: '', truncated: false });
         await advance();
     }

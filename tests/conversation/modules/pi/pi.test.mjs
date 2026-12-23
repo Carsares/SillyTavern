@@ -39,7 +39,7 @@ test('real SDK + fake fetch preserve roles, await events and capture only redact
     assert.equal(requests[0].max_tokens ?? requests[0].max_completion_tokens, 1000);
     assert.ok(order.indexOf('budget') < order.indexOf('capture'));
     assert.ok(!JSON.stringify(traces).includes('test-secret'));
-    assert.deepEqual(order.slice(-2), ['text.delta', 'usage.updated']);
+    assert.deepEqual(order.slice(-3), ['text.delta', 'usage.updated', 'turn.stage']);
 });
 
 test('real SDK executes tools then rechecks budget with tool results before the next request', async () => {
@@ -52,6 +52,8 @@ test('real SDK executes tools then rechecks budget with tool results before the 
     assert.ok(bodies[1].messages.some(m => m.role === 'tool'));
     assert.equal(result.content, 'Done'); assert.equal(result.usage.inputTokens, 22);
     assert.equal(events.filter(e => e.type === 'tool.call').length, 1);
+    assert.deepEqual(events.filter(e => e.type === 'turn.stage').map(e => e.stage),
+        ['connecting', 'tool_running', 'connecting', 'writing', 'finalizing']);
     assert.ok(events.findIndex(e => e.type === 'tool.result') < events.findIndex(e => e.type === 'text.delta'));
 });
 
@@ -110,7 +112,7 @@ test('abort after persisted delta terminates without further events', async () =
     const events = [];
     const executor = createPiExecutor({ fetch: async () => response({ content: 'Partial' }) });
     await assert.rejects(run(executor, { signal: controller.signal, onEvent: async event => { events.push(event.type); if (event.type === 'text.delta') controller.abort(); } }), { code: 'aborted' });
-    assert.deepEqual(events, ['text.delta']);
+    assert.deepEqual(events, ['turn.stage', 'turn.stage', 'text.delta']);
 });
 
 test('abort during a tool reaches the execute wrapper and prevents continuation', async () => {
@@ -632,7 +634,7 @@ test('retries never run after text delta emission or abort', async () => {
         return true;
     });
     assert.equal(attempts, 1);
-    assert.deepEqual(events.map(event => event.type), ['text.delta']);
+    assert.deepEqual(events.map(event => event.type), ['turn.stage', 'turn.stage', 'text.delta']);
 
     const controller = new AbortController();
     let abortedAttempts = 0;

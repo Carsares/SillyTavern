@@ -1,3 +1,5 @@
+import { writingProgress } from './writing-progress.js';
+import { applyTierPreset, buildTierPresetPatch, WRITING_TIER_LABELS } from '../../shared/conversation/writing-tiers.js';
 import { newScene, newWork, writingProblem } from '../actions/writing.js';
 import { checkSceneSize, keepLegacyExtensions } from '../actions/writing-timeline.js';
 import { recordVersion } from '../actions/writing-versions.js';
@@ -96,7 +98,7 @@ export function createWritingRoute(ctx) {
 }
 
 function createWorkspace(ctx, ownerDocument) {
-    const { state, writing: api } = ctx;
+    const { state } = ctx;
     const root = ownerDocument.createElement('div');
     root.className = 'writing-workspace';
     root.innerHTML = '<div data-writing-banner></div><div data-writing-page></div>';
@@ -110,6 +112,9 @@ function createWorkspace(ctx, ownerDocument) {
         draft: null, works: [], connections: [], busy: '', dirty: false,
         error: '', preview: null, conflict: false, remote: null,
     };
+    const monitor = writingProgress({ find, view, api: ctx.writing });
+    const api = { ...ctx.writing, createTask: monitor.createTask };
+    let tierUndo;
     // 考据、提取和导演状态变化都从 director.refresh() 出发，各工具的按钮和离开提示一起更新。
     const research = createResearch({
         find, api, view, changed, pendingChanged: () => director.refresh(), locked: () => taskReason('research'),
@@ -152,7 +157,7 @@ function createWorkspace(ctx, ownerDocument) {
         },
     });
     const extract = createExtract({
-        ctx, view, find, pendingChanged: () => director.refresh(), locked: () => taskReason('extract'),
+        ctx: { ...ctx, writing: api }, view, find, pendingChanged: () => director.refresh(), locked: () => taskReason('extract'),
         addSources(ids) {
             const added = rebind.add(ids);
             ctx.showToast(added ? `已带入 ${added} 项素材` : '素材已在清单中', '作品尚未改动，请预览差异后再确认。');
@@ -396,7 +401,8 @@ function createWorkspace(ctx, ownerDocument) {
         if (name === 'timeline') void timeline.open();
     }
 
-    function changed() {
+    function changed(routing = false) {
+        view.routingOnly = routing === true && (!view.dirty || view.routingOnly);
         edits++;
         const refresh = !view.dirty || view.preview || (view.error && !view.conflict);
         setDirty(true);
@@ -442,6 +448,8 @@ function createWorkspace(ctx, ownerDocument) {
         research.reset();
         rebind.reset();
         contexts.reset();
+        monitor.reset();
+        tierUndo = null;
         extract.reset();
         setDirty(false);
         activeScene = null;
@@ -474,7 +482,43 @@ function createWorkspace(ctx, ownerDocument) {
         button('connections').hidden = connectionLoading || !info;
     }
 
+    function showTiers() {
+        const { tiers } = view.draft.writing;
+        const options = (selected, label) => {
+            const choices = [['', label], ...view.connections.map(item => [item.id, item.name])];
+            if (selected && !view.connections.some(item => item.id === selected)) choices.push([selected, '连接不可用']);
+            return choices.map(([id, name]) => '<option value="' + escapeHtml(id) + '"' + (id === selected ? ' selected' : '') + '>' + escapeHtml(name) + '</option>').join('');
+        };
+        field('assistant').innerHTML = options(tiers?.assistantConnectionId, '沿用主力连接');
+        find('[data-tier-overrides]').innerHTML = Object.entries(WRITING_TIER_LABELS).map(([kind, label]) =>
+            '<label class="field-label">' + label + '<select class="select-input" data-tier-kind="' + kind + '">' +
+            options(tiers?.overrides[kind], '按档位选择') + '</select></label>').join('');
+        button('tier-undo').hidden = !tierUndo;
+    }
+
+    function preset(action) {
+        const { writing, connectionId } = view.draft;
+        const note = find('[data-tier-changes]');
+        if (action === 'tier-undo') {
+            tierUndo?.();
+            tierUndo = null;
+            note.textContent = '已撤销本次套用。';
+        } else {
+            const patch = buildTierPresetPatch({ writing, primaryId: connectionId, assistantId: writing.tiers?.assistantConnectionId });
+            if (!patch.changes.length) {
+                note.textContent = '没有可补充的空项。' + (tierUndo ? note.textContent.replace(/^没有可补充的空项。/, '') : '');
+                return;
+            }
+            const result = applyTierPreset(writing, patch);
+            tierUndo = result.undo;
+            note.textContent = '已固定连接，保存后生效。' + result.changes.join('、');
+        }
+        showConnections();
+        changed(true);
+    }
+
     function showConnections() {
+        if (view.draft.id) showTiers();
         field('connection').innerHTML = renderConnections(view, ctx);
         showConnectionNote();
         timeline.showConnections();
@@ -507,6 +551,7 @@ function createWorkspace(ctx, ownerDocument) {
         const text = field('text');
         text.value = activeScene.text;
         if (!view.draft.id) return;
+        find('[data-writing-budget]').hidden = find('[data-writing-fragment]').hidden = true;
         if (selectedButton) {
             find('[data-writing-scene][aria-current="true"]').setAttribute('aria-current', 'false');
             selectedButton.setAttribute('aria-current', 'true');
@@ -554,6 +599,8 @@ function createWorkspace(ctx, ownerDocument) {
         research.reset();
         rebind.reset();
         contexts.reset();
+        monitor.reset();
+        tierUndo = null;
         // 提取结果与正文版本无关，同一作品重新绘制后继续使用。
         if (view.draft?.id !== work.id) extract.reset();
         setDirty(false);
@@ -700,6 +747,7 @@ function createWorkspace(ctx, ownerDocument) {
         if (target.dataset.rebindAction || target.dataset.rebindMove) {
             await rebind.handle(target);
         } else if (target.dataset.contextAction || target.dataset.contextTurn) {
+            if (target.dataset.writingAudit !== undefined) showTab('sources');
             await contexts.handle(target);
         } else if (target.dataset.extractAction) {
             await extract.handleAction(target.dataset.extractAction, target);
@@ -732,6 +780,8 @@ function createWorkspace(ctx, ownerDocument) {
             find('.writing-tabs').scrollIntoView({ block: 'start', behavior: 'instant' });
         } else if (action === 'add-scene') {
             chooseScene();
+        } else if (action === 'tier-preset' || action === 'tier-undo') {
+            preset(action);
         } else if (action === 'connections') {
             await loadConnections();
         } else if (action === 'new') {
@@ -810,7 +860,15 @@ function createWorkspace(ctx, ownerDocument) {
         if (reviewField) return review.handleField(target);
         if (directorField || directorCast !== undefined) return director.handleChange(target);
         if (writingSource) return activePicker().select(writingSource, target.value, target.checked);
-        if (writingField === 'connection') {
+        if (writingField === 'assistant' || target.dataset.tierKind) {
+            const writing = view.draft.writing;
+            const tiers = writing.tiers ??= { assistantConnectionId: '', overrides: {} };
+            if (writingField === 'assistant') tiers.assistantConnectionId = target.value;
+            else tiers.overrides[target.dataset.tierKind] = target.value;
+            tierUndo = null;
+            find('[data-tier-changes]').textContent = '保存后用于下次生成，已固定的环节保持原连接。';
+            showConnections();
+        } else if (writingField === 'connection') {
             view.draft.useWorkspaceConnection = target.value === 'workspace';
             view.draft.connectionId = target.value.startsWith('agent:') ? target.value.slice(6) : '';
             showConnectionNote();
@@ -827,7 +885,7 @@ function createWorkspace(ctx, ownerDocument) {
         } else {
             return false;
         }
-        changed();
+        changed(Boolean(target.dataset.tierKind || ['assistant', 'connection'].includes(writingField)));
     }
 
     function handleKeydown(event) {
@@ -854,6 +912,8 @@ function createWorkspace(ctx, ownerDocument) {
         research.reset();
         rebind.reset();
         contexts.reset();
+        monitor.reset();
+        tierUndo = null;
         extract.reset();
         review.dispose();
         director.dispose();

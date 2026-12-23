@@ -117,7 +117,7 @@ test('project → compile → adopt → export → preview → import → re-exp
     const updated = source.command(work.id, { type: 'conversation.configure', expectedContentRevision: work.contentRevision, settings: { writing } });
     const pack = exportWriting(source, { conversationId: work.id, expectedContentRevision: updated.conversation.contentRevision });
     assert.ok(pack.worldbooks[0].data.tavern);
-    assert.equal(pack.writing.review.reviewers[0].connectionId, '');
+    assert.ok(!Object.hasOwn(pack.writing.review.reviewers[0], 'connectionId'));
     const unsafe = structuredClone(pack);
     unsafe.writing.review.reviewers[0].connectionId = connectionId;
     assert.throws(() => importWriting(target, { bundle: unsafe, preview: true }), field('writing.models'));

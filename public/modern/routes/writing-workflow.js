@@ -1,6 +1,6 @@
 import { newReviewSettings } from '../actions/writing-review.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
-import { PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
+import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { matchingSkills, newWorkflow, runWorkflowStep, validateWorkflow } from '../actions/writing-workflow.js';
 import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
@@ -34,7 +34,7 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
     }
 
     function stale(current) {
-        return current !== run || current.draft !== view.draft || view.dirty || view.conflict
+        return current !== run || current.draft !== view.draft || view.dirty && !view.routingOnly || view.conflict
             || current.revision !== view.draft.contentRevision || current.scene !== scene() || current.original !== scene().text;
     }
 
@@ -178,9 +178,8 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         const creative = ['direct', 'compose'].includes(spec.kind);
         if (stale(current) || current.stopping) throw new Error('流程已停止或过时。');
         if (creative && current.turnId) spec.previousTurnId = current.turnId;
-        const task = api.createTask(current.draft, spec);
+        const task = api.createTask(current.snapshot, spec, current.frozen);
         current.task = task;
-        current.lastTruncated = false;
         while (current === run) {
             try {
                 part('message').textContent = current.stopping ? '正在停止…' : `正在生成 · ${skillLabels.get(spec.kind)}…`;
@@ -191,10 +190,10 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
                     live.hidden = false;
                     live.textContent = turn.content || '';
                 });
+                if (stale(current)) throw new Error('作品已修改，流程中止。');
                 current.task = null;
                 const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
-                current.lastTruncated = isTruncated;
-                if ((creative || spec.kind === 'polish') && isTruncated) current.proseTruncated = true;
+                if (isTruncated) throw new Error(creative || spec.kind === 'polish' ? PROSE_TRUNCATION_WARNING : STRUCTURED_TRUNCATION_MESSAGE);
                 if (creative) {
                     current.turnId = task.turn?.id;
                     current.clock = task.turn?.writingWorldInfo;
@@ -230,7 +229,7 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
         try {
             if (!skip) {
                 const result = await runWorkflowStep({
-                    draft: current.draft, step, text: current.text, remainingRounds: current.remaining, repaired: current.repaired,
+                    draft: current.snapshot, step, text: current.text, remainingRounds: current.remaining, repaired: current.repaired,
                     generate: spec => generate(current, spec),
                     onStep: ({ report, reports, reasons }) => {
                         if (report) Object.assign(current, { report, panel: reports ? { reports, reasons } : null });
@@ -255,17 +254,14 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
             if (status === 'uncertain' && current.panel) throw new Error('审稿人有分歧或待确认，不能采纳。停止流程即保留原稿，也可调整审稿人后重新运行。');
             if (status && status !== 'pass') throw new Error('审稿未通过或待确认，不能采纳。');
         } catch (error) {
-            current.failed = current.lastTruncated && /JSON|格式|字段|标记|替换|定位/.test(error?.message || '')
-                ? STRUCTURED_TRUNCATION_MESSAGE
-                : writingProblem(error).message;
+            current.failed = writingProblem(error).message;
         } finally {
             if (run === current) {
                 current.busy = false;
                 current.questions = reviewQuestions(current.report, current.panel?.reports);
                 if (current.stopping) dispose();
                 draw();
-                const truncWarn = !current.failed && current.proseTruncated ? `注意：${PROSE_TRUNCATION_WARNING}` : '';
-                part('message').textContent = current.stopping ? '已停止，正文未改动。' : current.failed || truncWarn;
+                part('message').textContent = current.stopping ? '已停止，正文未改动。' : current.failed || '';
             }
         }
     }
@@ -280,9 +276,10 @@ export function createWorkflow({ api, view, find, changed, refresh, locked, adop
             const steps = validateWorkflow(config()).steps.filter(item => item.enabled);
             const draft = view.draft;
             run = {
+                frozen: freezeWritingRun(draft, view.connections), snapshot: structuredClone(draft),
                 draft, scene: scene(), revision: draft.contentRevision, original: scene().text, text: scene().text,
                 index: 0, steps, remaining: draft.writing.review?.maxRounds ?? newReviewSettings().maxRounds, rotation: 0,
-                panel: null, repaired: [], questions: [], lastTruncated: false, proseTruncated: false,
+                panel: null, repaired: [], questions: [],
             };
             return advance(false);
         }

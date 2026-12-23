@@ -3,6 +3,12 @@
  * JSON object without greedy regexes or silent duplicate-key overwrites.
  */
 
+// Never surface an unfinished reasoning prefix during streaming or truncation.
+export function visibleWritingText(raw) {
+    const text = stripThinking(raw);
+    return /^\s*<think>/iu.test(text) ? '' : text;
+}
+
 const LEADING_THINK = /^\s*<think>[\s\S]*?<\/think>/iu;
 
 /**

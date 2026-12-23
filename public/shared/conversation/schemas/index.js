@@ -70,7 +70,7 @@ export function validateTurnRequest(body) {
 export function validateWritingTask(body) {
     const task = requireObject(body.writingTask, 'writingTask');
     invariant(body.type === 'auxiliary' && body.writingContext === undefined && WRITING_TASK_KINDS.includes(task.kind)
-        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'previousTurnId'].includes(key)), 'invalid-request', '无效的写作任务');
+        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'connectionRevision', 'previousTurnId'].includes(key)), 'invalid-request', '无效的写作任务');
     invariant(body.targetMessageId === undefined && (body.media === undefined || Array.isArray(body.media) && !body.media.length),
         'invalid-request', '写作任务仅接受文本指令');
     requireString(body.content, 'content');
@@ -80,6 +80,7 @@ export function validateWritingTask(body) {
         requireString(task.actorId, 'writingTask.actorId', 256);
     }
     if (task.connectionId !== undefined) requireString(task.connectionId, 'writingTask.connectionId', 256);
+    if (task.connectionRevision !== undefined) requireRevision(task.connectionRevision, 'writingTask.connectionRevision');
     if (task.previousTurnId !== undefined) {
         invariant(['direct', 'compose'].includes(task.kind), 'invalid-request', '仅连续创作可承接上一步计时');
         requireString(task.previousTurnId, 'writingTask.previousTurnId', 256);

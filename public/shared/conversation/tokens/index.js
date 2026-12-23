@@ -3,7 +3,7 @@ import { ProtocolError } from '../schemas/index.js';
 export const TOKEN_DEFAULTS = Object.freeze({ messageOverhead: 16, requestOverhead: 32 });
 
 /** UTF-8 byte estimate intentionally favors overcounting text; media requires an explicit cost. */
-export function estimateTokens(request, { mediaTokenCost } = {}) {
+export function estimateTokens(request, { mediaTokenCost, measure = text => new TextEncoder().encode(text).length } = {}) {
     let mediaTokens = 0;
     const messages = request.messages.map(message => ({ ...message, content: typeof message.content === 'string' ? message.content : message.content.map(part => {
         if (part.type === 'text') return part;
@@ -13,7 +13,7 @@ export function estimateTokens(request, { mediaTokenCost } = {}) {
         return { type: part.type };
     }) }));
     const text = request.mode === 'text' ? { prompt: request.prompt, tools: request.tools } : { messages, tools: request.tools };
-    return new TextEncoder().encode(JSON.stringify(text)).length + mediaTokens
+    return measure(JSON.stringify(text)) + mediaTokens
         + messages.length * TOKEN_DEFAULTS.messageOverhead + TOKEN_DEFAULTS.requestOverhead;
 }
 

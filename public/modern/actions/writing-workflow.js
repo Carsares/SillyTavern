@@ -1,4 +1,5 @@
-import { fields, isLegacyWorkflow, nonempty, validStep, workflowError } from '../../shared/conversation/writing-workflow.js';
+import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
+import { portableWorkflow, normalizeWorkflow, fields, isLegacyWorkflow, nonempty, validStep, workflowError } from '../../shared/conversation/writing-workflow.js';
 import { writingKinds } from './writing.js';
 import { appendDraft, directorContent } from './writing-director.js';
 import { newReviewSettings, runReview } from './writing-review.js';
@@ -15,7 +16,7 @@ import { newReviewSettings, runReview } from './writing-review.js';
  * onStep({ kind, round, text, report? }) 用于展示进度，中间稿不可采纳。
  * 返回 { text, report, rounds }，调用者从流程剩余额度扣除 rounds。
  * 有多位审稿人时另含 reports、reasons 和 repaired，下一步须传回 repaired。
- * 步骤模型用于首审、返修、润色和未指定模型的审稿人，不覆盖审稿人自己的模型。
+ * 步骤连接仅覆盖主干，返修和润色后的复检独立选用审稿连接。
  * report 为 null 表示未审。仅 review 的 fail 可交给显式 repair，其余非通过结果
  * 均须停下。调用者负责过时检查、步骤间确认、最终差异预览和留版采纳。
  */
@@ -30,16 +31,14 @@ export function validateWorkflow(workflow) {
 }
 
 export function exportWorkflow(workflow) {
-    const copy = validateWorkflow(workflow);
-    for (const step of copy.steps) step.connectionId = '';
-    return { format: 'modern-writing-workflow', version: 1, workflow: copy };
+    return { format: 'modern-writing-workflow', version: 1, workflow: portableWorkflow(validateWorkflow(workflow)) };
 }
 
 export function importWorkflow(preset) {
     if (!fields(preset, ['format', 'version', 'workflow']) || preset.format !== 'modern-writing-workflow' || preset.version !== 1) {
         throw new Error('流程预设格式或版本不受支持。');
     }
-    const workflow = validateWorkflow(preset.workflow);
+    const workflow = validateWorkflow(normalizeWorkflow(preset.workflow));
     if (workflow.steps.some(step => step.connectionId)) throw new Error('流程预设不能包含模型连接。');
     return workflow;
 }
@@ -69,7 +68,12 @@ export async function runWorkflowStep({ draft, step, text, generate, onStep, rem
     const scene = writing.scenes[index];
     const previous = writing.scenes[index - 1];
     const { kind, instructions, connectionId } = step;
-    const request = spec => generate({ ...(connectionId ? { connectionId } : {}), ...spec, sceneId });
+    const main = kind === 'repair' ? 'revise' : kind;
+    const request = spec => {
+        const id = resolveWritingConnection({ settings: draft, writing, kind: spec.kind,
+            explicitConnectionId: spec.connectionId, stageOverride: main === spec.kind ? connectionId : '' });
+        return generate({ ...spec, sceneId, ...(id ? { connectionId: id } : {}) });
+    };
 
     if (kind === 'direct' || kind === 'compose') {
         const content = directorContent({
@@ -88,7 +92,7 @@ export async function runWorkflowStep({ draft, step, text, generate, onStep, rem
     const review = writing.review ?? defaults;
     const settings = {
         ...defaults, ...review, polish: false,
-        models: connectionId ? { review: connectionId, revise: connectionId, polish: connectionId } : { ...defaults.models, ...review.models },
+        models: { ...defaults.models, ...review.models, ...(connectionId ? { [main]: connectionId } : {}) },
         instructions: [review.instructions, instructions].filter(Boolean).join('\n'),
     };
     if (remainingRounds !== undefined) {

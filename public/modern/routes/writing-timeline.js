@@ -1,3 +1,4 @@
+import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { writingProblem } from '../actions/writing.js';
 import { checkSceneSize, editTimeline, sceneClock, sceneProgress, timelineOf } from '../actions/writing-timeline.js';
 import { renderDirectorConnections } from '../components/writing-director.js';
@@ -29,7 +30,7 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
     function showConnections() {
         if (!scene) return;
         const select = field('connection');
-        select.innerHTML = renderDirectorConnections(view.connections, view.draft.connectionId, select.value);
+        select.innerHTML = renderDirectorConnections(view.connections, resolveWritingConnection({ settings: view.draft, kind: 'summarize' }), select.value);
     }
 
     function status() {
@@ -125,7 +126,7 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
             if (locked()) throw new Error('其他写作任务还在进行，请先停止或等待完成。');
             if (view.dirty || view.conflict || view.busy || !scene.text.trim()) throw new Error('请先填写正文并保存作品，再生成摘要。');
             const connectionId = field('connection').value;
-            if (!connectionId && !view.draft.connectionId) throw new Error('请先选择摘要模型。');
+            if (!connectionId && !resolveWritingConnection({ settings: view.draft, kind: 'summarize' })) throw new Error('请先选择摘要模型。');
             if (pending && !window.confirm('生成摘要将替换当前未确认的记忆内容，继续吗？')) return;
             task = api.createTask(view.draft, {
                 kind: 'summarize', sceneId: scene.id, connectionId,
@@ -145,6 +146,7 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
         try {
             const text = await current.run();
             if (current !== task) return;
+            if (current.truncated) throw new Error('摘要被截断，请复制片段或重新生成。');
             if (!stopping) {
                 proposal = source;
                 field('memory').value = text;

@@ -218,13 +218,18 @@ test('提取、选择性换绑、跨账号迁移后重映射各线秘密和计�
     assert.deepEqual(updated.settings.writing, expected);
     const bundle = await api('/workspace/writing/export', { conversationId: id, expectedContentRevision: 2 });
     const cleared = ['', '', ''];
-    assert.deepEqual(bundle.writing, { ...expected, ...manuscript(refreshed, null, clock, cleared) });
+    const portable = { ...expected, ...manuscript(refreshed, null, clock, cleared) };
+    for (const data of lines(portable)) {
+        delete data.review.models;
+        for (const reviewer of data.review.reviewers) delete reviewer.connectionId;
+    }
+    assert.deepEqual(bundle.writing, portable);
     for (const key of connections) assert.ok(!JSON.stringify(bundle).includes(key));
     const transfer = (value, preview, status) => api('/workspace/writing/import', { bundle: value, preview }, status, reader);
     const inventory = async () => Promise.all(['/resources', '/conversations'].map(path => api(path, undefined, 200, reader)));
     const before = await inventory();
     for (const change of [
-        value => lines(value.writing)[0].review.models.polish = connectionId,
+        value => lines(value.writing)[0].review.models = { review: '', revise: '', polish: connectionId },
         value => lines(value.writing)[1].review.reviewers[1].connectionId = connections[2],
         value => lines(value.writing)[2].review.reviewers[0].connectionId = connections[1],
         value => lines(value.writing)[2].review.reviewers[0].headers = {},

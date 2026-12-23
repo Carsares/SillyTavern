@@ -37,12 +37,14 @@ export function renderContextItems(items, writing) {
         </button>`).join('');
 }
 
-export function renderContext({ kind, mode, messages, prompt, skills, estimatedTokens, budget, omitted, truncated }) {
+export function renderContext({ kind, mode, messages, prompt, skills, estimatedTokens, budget, omitted, truncated, calibration, omittedSummary, memoryStats }) {
     const block = (title, text) => `
         <details>
             <summary>${escapeHtml(title)} <small>${formatNumber(text.length)} 字符</small></summary>
             <pre class="writing-context-text" tabindex="0">${escapeHtml(text)}</pre>
         </details>`;
+    const cut = omittedSummary?.budget;
+    const other = omittedSummary?.nonBudget;
     const counts = new Map();
     for (const { source, reason } of omitted) {
         const text = `${label(sources, source)}（${label(reasons, reason)}）`;
@@ -52,6 +54,11 @@ export function renderContext({ kind, mode, messages, prompt, skills, estimatedT
         <div class="writing-context-detail" role="region" aria-label="发送内容" tabindex="-1" data-context="content">
             <strong>${escapeHtml(label(kinds, kind))} · ${mode === 'text' ? '文本补全' : '聊天补全'}</strong>
             <p>估算输入 ${formatNumber(estimatedTokens)} 词元，工作预算 ${formatNumber(budget?.workingBudget)}，输入上限 ${formatNumber(budget?.hardInputBudget)}，安全余量 ${formatNumber(budget?.safetyTokens)}。</p>
+            <p>${calibration?.calibrated ? '已校准' : '未校准'} · ${escapeHtml(calibration?.method || '旧记录')}</p>
+            ${cut ? `<p>预算裁剪共 ${formatNumber(cut.total)} 块，世界书 ${formatNumber(cut.world)}，记忆 ${formatNumber(cut.memory)}，其他 ${formatNumber(cut.other)}。</p>` : ''}
+            ${other ? `<p>来源过滤　重复 ${formatNumber(other.duplicateSource)}，过期 ${formatNumber(other.staleSource)}，其他 ${formatNumber(other.other)}。</p>` : ''}
+            ${memoryStats ? `<p>记忆上限（8 块、共 6000 字符、每块 2000 字符）　入选 ${formatNumber(memoryStats.included)}，超限跳过 ${formatNumber(memoryStats.capDropped)}，截短 ${formatNumber(memoryStats.clipped)}。</p>
+            <p>记忆失效　过期 ${formatNumber(memoryStats.stale)}，权限过滤 ${formatNumber(memoryStats.permissionFiltered)}。</p>` : ''}
             <p>技能　${skills.length ? skills.map(escapeHtml).join('、') : '未使用'}</p>
             <p>世界书　命中 ${messages.filter(item => item.source === 'world').length} 段</p>
             ${omitted.length ? `<p>未发送　${[...counts].map(([text, count]) => `${escapeHtml(text)} ${count} 段`).join('、')}</p>` : ''}

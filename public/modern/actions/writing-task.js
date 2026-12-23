@@ -1,7 +1,23 @@
+import { visibleWritingText } from '../../shared/conversation/writing-json.js';
+import { resolveWritingConnection, WRITING_TASK_TIERS } from '../../shared/conversation/writing-tiers.js';
 import { SCHEMA_VERSION } from '../../shared/conversation/schemas/index.js';
 import { agentTurnTerminal, agentTurnWaitMs } from '../core/chat-agent-state.js';
 
+let nextRunId = 0;
+
+export function freezeWritingRun(draft, connections = []) {
+    const resolvedConnections = Object.fromEntries(Object.keys(WRITING_TASK_TIERS).map(kind =>
+        [kind, resolveWritingConnection({ settings: draft, kind })]));
+    return Object.freeze({
+        workId: draft.id, sceneId: draft.writing.activeSceneId, contentRevision: draft.contentRevision,
+        runId: ++nextRunId, resolvedConnections: Object.freeze(resolvedConnections),
+        connectionRevision: Object.freeze(Object.fromEntries(connections.map(item => [item.id, item.revision]))),
+    });
+}
+
 const messages = {
+    'unsupported-connection': '写作连接不可用或无权访问，请重新选择。',
+    'writing-truncated': '达到输出上限，正文被截断且没有可恢复的文字。',
     'conversation-busy': '这个作品还有未结束的任务，请等它结束，或到 Agent 会话中停止后再试。',
     'revision-conflict': '作品在提交时有更新，本次没有生成，请重试。',
     'budget-blocked': '内容超出模型的上下文预算，请缩短当前场景、减少素材或改用上下文更大的模型。',
@@ -28,6 +44,7 @@ export function describeTurnError(error) {
     const status = Number.isInteger(error?.details?.status) ? error.details.status
         : Number.isInteger(error?.status) ? error.status : 0;
 
+    if (code === 'provider-auth-error' && status === 502) return '网关报告上游模型鉴权失败，请检查连接权限。';
     if (code === 'provider-rate-limited' || status === 429) {
         return `上游模型服务限流（HTTP ${status || 429}），请稍后重试或切换模型连接。`;
     }
@@ -71,6 +88,7 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
     const { content, kind, sceneId, actorId, connectionId } = spec;
     const writingTask = {
         kind, sceneId, ...(actorId ? { actorId } : {}), ...(connectionId ? { connectionId } : {}),
+        ...(spec.connectionRevision ? { connectionRevision: spec.connectionRevision } : {}),
         ...(spec.previousTurnId ? { previousTurnId: spec.previousTurnId } : {}),
     };
     const turnPath = id => `/turns/${encodeURIComponent(id)}`;
@@ -84,6 +102,7 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
     const stopped = () => Object.assign(new Error('已停止生成。'), { stopped: true });
 
     async function begin() {
+        if (spec.invalidConnection) throw new Error(messages['unsupported-connection']);
         const snapshot = await readSnapshot(workId);
         waitMs = agentTurnWaitMs(snapshot);
         const { activeTurnId, contentRevision } = snapshot.conversation;
@@ -91,6 +110,8 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
             // 提交时断线后要求停止：只找回已受理的那次调用，不为了停止而重发。
             const active = activeTurnId && await request(turnPath(activeTurnId));
             if (active?.request?.clientRequestId === body.clientRequestId) return active;
+            const accepted = await request('/conversations/' + encodeURIComponent(workId) + '/turns/by-request/' + encodeURIComponent(body.clientRequestId));
+            if (accepted?.request?.clientRequestId === body.clientRequestId) return accepted;
         }
         if (stopRequested) {
             body = null;
@@ -122,11 +143,12 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
 
     function finish() {
         const { status, error } = turn;
-        const text = typeof turn.content === 'string' ? turn.content.replace(/^(?:[^\S\n]*\n)+/, '').trimEnd() : '';
+        const text = visibleWritingText(turn.content).replace(/^(?:[^\S\n]*\n)+/, '').trimEnd();
         body = null;
         if (status === 'stopped') throw stopped();
         if (status === 'interrupted') throw new Error('服务重启中断了本次生成，请重试。');
         if (status !== 'completed') throw new Error(describeTurnError(error));
+        if (!text && readFinishReason() === 'length') throw new Error(messages['writing-truncated']);
         if (!text) throw new Error('模型返回了空内容，请重试或更换模型。');
         return text;
     }
@@ -136,14 +158,15 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
             if (!turn) turn = await begin();
             const deadline = Date.now() + waitMs;
             while (true) {
-                if (stopRequested && !stopSent) {
+                if (stopRequested && !stopSent && !agentTurnTerminal(turn.status)) {
                     turn = await request(`${turnPath(turn.id)}/stop`, { schemaVersion: SCHEMA_VERSION });
                     stopSent = true;
+                    if (turn.status === 'completed') turn = await request(turnPath(turn.id));
                 } else {
                     turn = await request(turnPath(turn.id));
                 }
                 if (agentTurnTerminal(turn.status)) return finish();
-                onUpdate?.(turn);
+                onUpdate?.({ id: turn.id, status: turn.status, progress: turn.progress, content: visibleWritingText(turn.content) });
                 if (Date.now() >= deadline) throw new Error('等待生成结果超时，服务器可能仍在处理。');
                 await new Promise(resolve => {
                     const timer = setTimeout(resolve, pollMs);
@@ -161,8 +184,12 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
 
     const readFinishReason = () => turn?.finishReason ?? turn?.result?.finishReason ?? '';
 
+    let pending;
     return {
-        run,
+        run(onUpdate) {
+            pending ??= run(onUpdate).finally(() => { pending = null; });
+            return pending;
+        },
         /** 正在 run() 时由它发送停止并等待结束。未在运行时，再次 run() 即可完成停止。 */
         stop() {
             stopRequested = true;

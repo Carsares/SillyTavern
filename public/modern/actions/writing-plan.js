@@ -1,7 +1,7 @@
 import { extractSingleJsonObject } from '../../shared/conversation/writing-json.js';
-import { section } from './writing-director.js';
+import { section, projectSceneTextForActor, publicLabelFor } from './writing-director.js';
 
-// 规划者了解全部资料。只把固定的行动类型交给演员，规划原文和理由都不外传。
+// 严格视角下，规划者只读公开资料。只把固定的行动类型交给演员，规划原文和理由都不外传。
 export const planActions = new Map([
     ['speak', '开口说话'],
     ['act', '采取行动'],
@@ -19,16 +19,21 @@ const rules = [
 
 /** characters 为作品的全部角色，编号与服务器的人物资料一致，cast 限定可选范围。 */
 export function planContent({ work, scene, previous, steps, characters, cast, directive, schedule, ending, remaining }) {
-    const options = characters.flatMap(({ id, name }, index) => cast.includes(id) ? [`人物${index + 1}：${name}`] : []);
+    const strict = work.research?.strict === true;
+    const label = id => publicLabelFor(id, characters, work.research?.aliases);
+    const project = value => projectSceneTextForActor(value, {}, strict);
+    const options = characters.flatMap(({ id, name }, index) => cast.includes(id) ? [`人物${index + 1}：${strict ? label(id) : name}`] : []);
     const availableNumbers = characters.flatMap(({ id }, index) => cast.includes(id) ? [`"人物${index + 1}"`] : []);
     const exampleNext = availableNumbers.length ? `（本次可用：${availableNumbers.join('、')}）` : '';
     const parts = [
         rules.join('\n'),
-        section('作品', [`标题：${work.title}`, `当前场景：${scene.title || '未命名场景'}`, `创作简述：${work.brief || '（未填写）'}`].join('\n')),
+        section('作品', strict ? '公开简述：' + (work.research.publicBrief || '（未填写）') : [`标题：${work.title}`, `当前场景：${scene.title || '未命名场景'}`, `创作简述：${work.brief || '（未填写）'}`].join('\n')),
     ];
-    if (previous?.text) parts.push(section('上一场景结尾', previous.text.slice(-1500)));
-    parts.push(section('当前场景正文', scene.text || '（还没有正文）'));
-    if (steps.length) parts.push(section('接在正文后的新稿', steps.map(({ label, text }) => `【${label}】\n${text}`).join('\n\n')));
+    if (previous?.text) parts.push(section('上一场景结尾', project(previous).slice(-1500)));
+    parts.push(section('当前场景正文', project(scene) || '（还没有正文）'));
+    if (steps.length) parts.push(section('接在正文后的新稿', steps.map(step => strict
+        ? '【' + label(step.actorId) + '】\n' + (step.publicText ?? '（未提供公开内容）')
+        : '【' + step.label + '】\n' + step.text).join('\n\n')));
     parts.push(
         section('可选人物', options.join('\n')),
         section('导演指令', directive || '（未指定）'),

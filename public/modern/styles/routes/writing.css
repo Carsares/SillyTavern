@@ -1134,3 +1134,20 @@ html:has(.writing-editor) {
 :is(.writing-rebind, [data-rebind="preview"], [data-context="content"]) {
     scroll-margin-top: 58px;
 }
+
+.writing-run,
+[data-tier-changes] {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-run [data-writing-budget],
+.writing-run [data-writing-fragment] {
+    padding: 8px 0;
+}
+
+.writing-run [data-writing-progress]:not(:empty) {
+    padding-block: 6px;
+    font-variant-numeric: tabular-nums;
+}

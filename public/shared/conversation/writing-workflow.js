@@ -34,6 +34,17 @@ export function validStep(step) {
         && (step.connectionId === '' || identifier(step.connectionId, 256));
 }
 
+// Caller validates the closed schema before projecting a portable workflow.
+export function portableWorkflow({ skills, steps }) {
+    return { skills: structuredClone(skills), steps: steps.map(({ id, kind, enabled, instructions }) => ({ id, kind, enabled, instructions })) };
+}
+
+export function normalizeWorkflow(workflow) {
+    if (!fields(workflow, ['skills', 'steps']) || !Array.isArray(workflow.steps)) return workflow;
+    return { ...workflow, steps: workflow.steps.map(step =>
+        fields(step, ['id', 'kind', 'enabled', 'instructions']) ? { ...step, connectionId: '' } : step) };
+}
+
 export function workflowError(workflow) {
     if (!fields(workflow, ['skills', 'steps']) || !Array.isArray(workflow.skills) || workflow.skills.length > 16
         || !Array.isArray(workflow.steps) || workflow.steps.length > 8) {

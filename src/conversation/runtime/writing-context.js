@@ -1,3 +1,4 @@
+import { writingCalibration } from '../../../public/shared/conversation/tokens/writing-calibration.js';
 import { createRedactor } from '../providers/core/index.js';
 import { redact } from '../traces/index.js';
 
@@ -15,8 +16,27 @@ function source(id) {
     return 'instruction';
 }
 
+export function summarizeOmissions(omitted) {
+    const budget = { world: 0, memory: 0, other: 0, total: 0 };
+    const nonBudget = { duplicateSource: 0, staleSource: 0, other: 0 };
+    const reasons = new Map();
+    for (const { id, reason } of omitted) {
+        if (!reasons.has(id) || reasons.get(id) === 'budget') reasons.set(id, reason);
+    }
+    for (const [id, reason] of reasons) {
+        if (reason === 'budget') {
+            const category = source(id);
+            budget[category === 'world' || category === 'memory' ? category : 'other']++;
+            budget.total++;
+        } else if (reason === 'duplicate-source') nonBudget.duplicateSource++;
+        else if (reason === 'stale-source') nonBudget.staleSource++;
+        else nonBudget.other++;
+    }
+    return { budget, nonBudget, totalUnique: reasons.size };
+}
+
 /** Freeze a display-only projection of the plan handed to the executor, never the snapshot or wire request. */
-export function writingContext(plan, kind, skills, connection) {
+export function writingContext(plan, kind, skills, connection, memoryStats) {
     const scrub = createRedactor(connection);
     const clean = value => redact(scrub(value))
         .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
@@ -50,6 +70,8 @@ export function writingContext(plan, kind, skills, connection) {
         ...(plan.mode === 'text' ? { prompt: clip(plan.prompt, MAX_TEXT) } : {}),
         skills: skills.map(name => clip(name, 128)), estimatedTokens: plan.estimatedTokens,
         budget: { workingBudget, hardInputBudget, safetyTokens },
+        calibration: writingCalibration(plan.tokenCount?.method),
+        memoryStats, omittedSummary: summarizeOmissions(plan.omitted),
         omitted: plan.omitted.slice(0, MAX_ITEMS).map(item => ({ source: source(item.id), reason: item.reason })),
         truncated,
     };

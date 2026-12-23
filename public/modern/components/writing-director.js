@@ -107,7 +107,8 @@ export function renderDirectorConnections(connections, savedId, selected) {
     const saved = connections.find(item => item.id === savedId);
     return renderOptions([
         ['', savedId ? `作品默认 · ${saved?.name || '连接不可用'}` : '请选择模型连接'],
-        ...connections.filter(item => item.id !== savedId).map(({ id, name }) => [id, name]),
+        ...(selected && !connections.some(item => item.id === selected) ? [[selected, '连接不可用']] : []),
+        ...connections.map(({ id, name }) => [id, name]),
     ], selected);
 }
 

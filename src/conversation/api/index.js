@@ -1,4 +1,5 @@
 import express from 'express';
+import { visibleWritingText } from '../../../public/shared/conversation/writing-json.js';
 import { SCHEMA_VERSION, BACKUP_MAX_BYTES, RESOURCE_KINDS, requireObject, requireString, requireRevision, invariant, serializeError } from '../../../public/shared/conversation/schemas/index.js';
 import { summarizeUsage } from '../traces/usage.js';
 
@@ -23,6 +24,8 @@ function sanitizePublicError(error) {
 const publicTurn = turn => ({
     ...turn,
     payloadHash: undefined,
+    ...(turn.request?.writingTask ? { reasoning: undefined, content: visibleWritingText(turn.content) } : {}),
+    ...(turn.progress ? { progress: turn.progress } : {}),
     request: turn.request ? { ...turn.request, apiKey: undefined } : undefined,
     ...(turn.error !== undefined ? { error: sanitizePublicError(turn.error) } : {}),
     ...(turn.finishReason !== undefined ? { finishReason: turn.finishReason } : {}),
@@ -88,6 +91,10 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
     router.delete('/conversations/:id', wrap((req, res) => res.json(store.deleteConversation(req.params.id, requireRevision(req.body.expectedContentRevision)))));
     router.post('/conversations/:id/turns', wrap((req, res) => res.status(202).json(runtime.start(req.params.id, req.body))));
     router.get('/conversations/:id/writing-contexts', wrap((req, res) => res.json(writingHistory(store, req.params.id, req.query))));
+    router.get('/conversations/:id/turns/by-request/:requestId', wrap((req, res) => {
+        const turn = store.findTurnByRequest(req.params.id, requireString(req.params.requestId, 'clientRequestId', 128));
+        res.json(turn ? publicTurn(turn) : null);
+    }));
     router.get('/turns/:id', wrap((req, res) => res.json(publicTurn(store.getTurn(req.params.id)))));
     router.post('/turns/:id/stop', wrap((req, res) => res.json(publicTurn(runtime.stop(req.params.id)))));
     router.post('/conversations/:id/commands', wrap((req, res) => {

@@ -50,11 +50,14 @@ export function createContextHistory({ find, api, view }) {
 
     async function show(target) {
         const id = target.dataset.contextTurn;
+        if (target.dataset.writingAudit !== undefined) {
+            part('detail').closest('details').open = true;
+        }
         const current = session;
         const work = view.draft;
         selected = id;
         for (const item of part('list').querySelectorAll('[data-context-turn]')) {
-            item.setAttribute('aria-pressed', String(item === target));
+            item.setAttribute('aria-pressed', String(item.dataset.contextTurn === id));
         }
         part('detail').innerHTML = '';
         part('status').textContent = '正在读取发送内容…';

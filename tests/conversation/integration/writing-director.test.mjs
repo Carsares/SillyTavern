@@ -142,7 +142,7 @@ test('invalid writing tasks never reach a model or create chat messages', async 
     for (const connectionId of [outsider.id, image.id]) {
         await api(path + '/turns', request({ connectionId }), 422);
     }
-    await api(path + '/turns', request({ connectionId: reader.connection.id }), 404);
+    await api(path + '/turns', request({ connectionId: reader.connection.id }), 422);
     for (const input of [request({ sceneId: undefined }), request({ kind: 'unknown' }), request({}, '  '), { ...request(), type: 'send' }]) {
         await api(path + '/turns', input, 400);
     }

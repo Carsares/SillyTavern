@@ -1,3 +1,4 @@
+import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { writingProblem } from '../actions/writing.js';
 import { sceneSource } from '../actions/writing-ledger.js';
 import { localQuestions, parseQuestions, questionContent } from '../actions/writing-questions.js';
@@ -39,7 +40,7 @@ export function createQuestions({ find, api, view, locked, pendingChanged, fillQ
         if (view.dirty) return '有未保存的修改。分析使用已保存的当前场景，请先保存作品。';
         if (!currentScene().text.trim()) return '当前场景还没有正文。';
         if (!model) return '';
-        return locked() || (!connection().value && !work.connectionId ? '请选择分析模型，或使用本地分析。' : '');
+        return locked() || (!connection().value && !resolveWritingConnection({ settings: work, kind: 'research' }) ? '请选择分析模型，或使用本地分析。' : '');
     }
 
     function say(message) {
@@ -67,7 +68,7 @@ export function createQuestions({ find, api, view, locked, pendingChanged, fillQ
     }
 
     function showConnections() {
-        if (work) connection().innerHTML = renderDirectorConnections(view.connections, work.connectionId, connection().value);
+        if (work) connection().innerHTML = renderDirectorConnections(view.connections, resolveWritingConnection({ settings: work, kind: 'research' }), connection().value);
     }
 
     function setWork(value) {
@@ -100,14 +101,8 @@ export function createQuestions({ find, api, view, locked, pendingChanged, fillQ
             const text = await current.task.run();
             if (run !== current) return;
             const isTruncated = Boolean(current.task.truncated || current.task.turn?.finishReason === 'length');
-            let result = null;
-            if (!current.stopping) {
-                try {
-                    result = parseQuestions(text, current.basis.text);
-                } catch (problem) {
-                    throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
-                }
-            }
+            if (isTruncated) throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
+            const result = current.stopping ? null : parseQuestions(text, current.basis.text);
             run = null;
             if (result) present(current.basis, result, '');
             else say('已停止，没有新增建议。');

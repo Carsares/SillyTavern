@@ -49,8 +49,10 @@ export function createPiStreamBridge({ generate }) {
                         options.signal?.throwIfAborted();
                         if (event.type === 'text.delta') delta('text', event.text);
                         else if (event.type === 'reasoning.delta') delta('thinking', event.text);
-                        else if (event.type === 'tool.call') streamedCalls.push(event);
-                        else if (event.type === 'usage' || event.type === 'usage.updated') latestUsage = event.usage;
+                        else if (event.type === 'tool.call') {
+                            options.onToolStreamStart?.();
+                            streamedCalls.push(event);
+                        } else if (event.type === 'usage' || event.type === 'usage.updated') latestUsage = event.usage;
                     },
                 }), options.signal);
                 options.signal?.throwIfAborted();

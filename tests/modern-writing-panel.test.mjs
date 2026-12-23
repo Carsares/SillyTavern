@@ -127,7 +127,7 @@ test('配置无效时不发起调用，任一人失败或停止时整轮不通�
 
 test('流程步骤模型不覆盖审稿人的模型，已修位置跨步骤保留', async () => {
     const draft = {
-        title: '雨夜', writing: {
+        title: '雨夜', connectionId: 'primary', writing: {
             kind: 'short', brief: '', activeSceneId: 'now', scenes: [{ id: 'now', title: '', text }],
             review: settings([reviewer('史实', { connectionId: 'history' }), reviewer('文风')]),
         },
@@ -135,7 +135,7 @@ test('流程步骤模型不覆盖审稿人的模型，已修位置跨步骤保�
     const step = { id: 'a', kind: 'repair', enabled: true, instructions: '', connectionId: 'step' };
     const model = script(answer('fail'), answer('fail'), answer('fail'), patch('沈先生'), pass, pass, pass);
     const result = await runWorkflowStep({ draft, step, text, generate: model.generate, remainingRounds: 2 });
-    assert.deepEqual(model.calls.map(call => call.connectionId), ['step', 'history', 'step', 'step', 'step', 'history', 'step']);
+    assert.deepEqual(model.calls.map(call => call.connectionId), ['primary', 'history', 'primary', 'step', 'primary', 'history', 'primary']);
     assert.equal(result.report.status, 'pass');
     assert.equal(result.rounds, 1);
 
@@ -146,9 +146,9 @@ test('流程步骤模型不覆盖审稿人的模型，已修位置跨步骤保�
     assert.deepEqual(next.calls.map(call => call.kind), ['review', 'review', 'review']);
 });
 
-test('流程中的条件审稿人按首审结论启用，未指定模型时沿用步骤模型', async () => {
+test('流程中的条件审稿人按首审结论启用，未指定模型时沿用审稿默认档', async () => {
     const draft = {
-        title: '雨夜', writing: {
+        title: '雨夜', connectionId: 'primary', writing: {
             kind: 'short', brief: '', activeSceneId: 'now', scenes: [{ id: 'now', title: '', text }],
             review: settings([reviewer('甲', { when: 'if-issue' }), reviewer('乙', { when: 'if-pass', connectionId: 'own' })]),
         },
@@ -157,7 +157,7 @@ test('流程中的条件审稿人按首审结论启用，未指定模型时沿�
     const model = script(answer('fail'), answer('fail'), patch('沈先生'), pass, pass);
     const result = await runWorkflowStep({ draft, step, text, generate: model.generate });
     assert.deepEqual(model.calls.map(call => [call.kind, call.connectionId]),
-        [['review', 'step'], ['review', 'step'], ['revise', 'step'], ['review', 'step'], ['review', 'own']]);
+        [['review', 'primary'], ['review', 'primary'], ['revise', 'step'], ['review', 'primary'], ['review', 'own']]);
     assert.deepEqual(result.reports.map(item => item.name), ['首审', '乙']);
 });
 

@@ -182,6 +182,15 @@ export function renderEditor(work, notices) {
             </div>
         </header>
         <div data-writing-feedback role="status"></div>
+        <div class="writing-run">
+            <div role="status" data-writing-progress></div>
+            <div data-writing-budget hidden>上下文预算不足，部分资料未发送。
+                <button type="button" class="writing-link" data-writing-audit>查看本次发送记录</button>
+            </div>
+            <details data-writing-fragment hidden><summary>输出已截断，可复制片段手动恢复</summary>
+                <pre class="writing-context-text" data-writing-recovery></pre>
+            </details>
+        </div>
         <div class="writing-editor">
             <section class="panel writing-toc">
                 <div class="panel-header">
@@ -211,7 +220,18 @@ export function renderEditor(work, notices) {
                 <div role="tabpanel" id="writing-panel-sources" aria-labelledby="writing-tab-sources">
                     <details open>
                         <summary>作品信息</summary>
-                        <div class="writing-details">${workFields(work)}</div>
+                        <div class="writing-details">${workFields(work)}
+                            <label class="field-label">可选辅助连接
+                                <select class="select-input" data-writing-field="assistant"></select>
+                            </label>
+                            <p class="writing-muted">主力负责正文、返修和润色。辅助负责调度、审稿、提取、考据和摘要。未选辅助时沿用主力。</p>
+                            <div class="row-actions">
+                                <button type="button" class="secondary-button" data-writing-action="tier-preset">一键套用分层预设</button>
+                                <button type="button" class="writing-link" data-writing-action="tier-undo" hidden>撤销分层预设</button>
+                            </div>
+                            <p class="writing-muted" data-tier-changes role="status"></p>
+                            <details><summary>各环节固定连接</summary><div class="writing-details" data-tier-overrides></div></details>
+                        </div>
                     </details>
                     <details>
                         <summary>导出作品与正文</summary>

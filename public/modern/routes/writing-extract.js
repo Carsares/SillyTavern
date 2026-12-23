@@ -1,3 +1,4 @@
+import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { cardFile, extractPrompt, parseExtraction, worldbookFile } from '../../shared/conversation/writing-extract.js';
 import { checkBookName, readSourceFile } from '../actions/writing-extract.js';
 import { STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
@@ -40,7 +41,7 @@ export function createExtract({ ctx, view, find, locked, pendingChanged, addSour
         if (view.dirty) return '请先保存作品，再开始提取。';
         if (!source.trim()) return '请粘贴或加载原作文本。';
         if (source.length > 120000) return '原作超过 120000 字，请分段提取。';
-        if (!connectionId && !view.draft.connectionId) return '请选择提取模型。';
+        if (!connectionId && !resolveWritingConnection({ settings: view.draft, kind: 'extract' })) return '请选择提取模型。';
         return '';
     }
 
@@ -88,7 +89,7 @@ export function createExtract({ ctx, view, find, locked, pendingChanged, addSour
 
     function showConnections() {
         if (!view.draft?.id) return;
-        field('connection').innerHTML = renderDirectorConnections(view.connections, view.draft.connectionId, session.connectionId);
+        field('connection').innerHTML = renderDirectorConnections(view.connections, resolveWritingConnection({ settings: view.draft, kind: 'extract' }), session.connectionId);
         refresh();
     }
 
@@ -137,12 +138,8 @@ export function createExtract({ ctx, view, find, locked, pendingChanged, addSour
             if (current.stopping) message = '已停止，没有采用任何结果。';
             else {
                 const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
-                let parsed;
-                try {
-                    parsed = parseExtraction(text, current.sent, { partial: true });
-                } catch (problem) {
-                    throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
-                }
+                if (isTruncated) throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
+                const parsed = parseExtraction(text, current.sent, { partial: true });
                 const { characters, entries, rejected = [] } = parsed;
                 const make = kind => value => ({ kind, value, original: structuredClone(value), selected: false, saved: '', error: '' });
                 current.items = [...characters.map(make('character')), ...entries.map(make('entry'))];

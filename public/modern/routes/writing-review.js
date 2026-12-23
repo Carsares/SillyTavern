@@ -1,8 +1,9 @@
+import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { reviewersError } from '../../shared/conversation/writing-panel.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
-import { PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
+import { freezeWritingRun, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
@@ -107,10 +108,11 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
 
     function missingModel(mode, { models, polish, reviewers = [] }) {
         if (work.connectionId) return '';
+        const resolved = kind => resolveWritingConnection({ settings: work, kind, explicitConnectionId: models[kind] });
         const needed = mode === 'review' ? ['review'] : mode === 'polish' ? ['polish', 'review'] : ['review', 'revise', ...(polish ? ['polish'] : [])];
-        const missing = reviewModels.find(([key]) => needed.includes(key) && !models[key]);
+        const missing = reviewModels.find(([key]) => needed.includes(key) && !resolved(key));
         if (missing) return `请选择作品的模型连接，或指定${missing[1]}模型。`;
-        const reviewer = reviewers.find(item => !item.connectionId);
+        const reviewer = reviewers.find(item => !item.connectionId && !resolved('review'));
         return reviewer ? `请选择作品的模型连接，或为审稿人「${reviewer.name}」指定模型。` : '';
     }
 
@@ -238,9 +240,9 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (!work) return;
         const { models } = readSettings(work.writing);
         for (const [key] of reviewModels) {
-            find(`[data-review-model="${key}"]`).innerHTML = renderReviewConnections(view.connections, work.connectionId, models[key]);
+            find(`[data-review-model="${key}"]`).innerHTML = renderReviewConnections(view.connections, resolveWritingConnection({ settings: work, kind: key }), models[key]);
         }
-        reviewers.showConnections(work.connectionId);
+        reviewers.showConnections(resolveWritingConnection({ settings: work, kind: 'review' }));
         refresh();
     }
 
@@ -252,7 +254,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         field('maxRounds').value = String(settings.maxRounds);
         field('polish').checked = settings.polish;
         showSummary(settings);
-        reviewers.show(work.connectionId);
+        reviewers.show(resolveWritingConnection({ settings: work, kind: 'review' }));
         showConnections();
     }
 
@@ -293,9 +295,8 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const step = { kind, state: 'running', turn };
         current.steps.push(step);
         if (!turn) current.label = kind === 'review' && previous ? '复检' : stepLabels[kind];
-        const task = api.createTask(work, { kind, content, connectionId, sceneId: current.sceneId });
+        const task = api.createTask(current.draft, { kind, content, connectionId, sceneId: current.sceneId }, current.frozen);
         current.task = task;
-        current.lastTruncated = false;
         try {
             while (true) {
                 current.phase = 'running';
@@ -304,8 +305,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                     const text = await task.run();
                     if (run !== current || current.stopping) throw stoppedError();
                     const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
-                    current.lastTruncated = isTruncated;
-                    if (kind === 'polish' && isTruncated) current.polishTruncated = true;
+                    if (isTruncated) throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
                     step.state = 'done';
                     return text;
                 } catch (problem) {
@@ -325,14 +325,13 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         }
     }
 
-    function finishNotice({ mode, report, polishTruncated = false }, rounds) {
-        const warning = polishTruncated ? ` 注意：${PROSE_TRUNCATION_WARNING}` : '';
-        if (report.status === 'pass') return (revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。') + warning;
-        if (disputed()) return '审稿人有分歧或待确认，已停止自动修改，原稿没有改动。请在下方处理。' + warning;
-        if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。' + warning;
+    function finishNotice({ mode, report }, rounds) {
+        if (report.status === 'pass') return (revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。');
+        if (disputed()) return '审稿人有分歧或待确认，已停止自动修改，原稿没有改动。请在下方处理。';
+        if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。';
         const count = `${report.issues.length} 处问题`;
         return (mode === 'review' ? `发现 ${count}，可逐条返修。`
-            : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`) + warning;
+            : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`);
     }
 
     // recheck 沿用当前稿件，按最新设置重审，不要求旧依据仍然有效。
@@ -346,9 +345,10 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const kept = issue || recheck ? run : null;
         const text = kept ? kept.text : scene.text;
         const current = {
+            frozen: freezeWritingRun(work, view.connections), draft: structuredClone(work),
             phase: 'running', mode, label: '准备', sceneId: scene.id, sceneTitle: scene.title,
             original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: kept?.report || null,
-            panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false, lastTruncated: false, polishTruncated: false,
+            panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
         };
         run = current;
         notice = '';
@@ -389,9 +389,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const step = current.steps.at(-1);
             if (step && !problem.outdated && (!stopped || step.state === 'running')) step.state = stopped ? 'stopped' : 'failed';
             if (stopped) notice = '已停止，原稿没有改动。';
-            else if (current.lastTruncated && /JSON|格式|字段|标记|替换|定位/.test(problem?.message || '')) {
-                showError(`${STRUCTURED_TRUNCATION_MESSAGE} 原稿没有改动。`);
-            } else showError(`${writingProblem(problem).message} 原稿没有改动。`);
+            else showError(`${writingProblem(problem).message} 原稿没有改动。`);
         } finally {
             if (run === current) {
                 current.phase = 'ready';
@@ -501,17 +499,17 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         } else if (name === 'maxRounds') settings.maxRounds = Number(target.value);
         else if (name === 'polish') settings.polish = target.checked;
         else if (name === 'model') settings.models[target.dataset.reviewModel] = target.value;
-        saveSettings(settings);
+        saveSettings(settings, name === 'model');
     }
 
-    function saveSettings(settings) {
+    function saveSettings(settings, routing = false) {
         const review = isObject(work.writing.review) ? { ...work.writing.review } : {};
         delete review.reviewers;
         const { reviewers: items, ...rest } = settings;
         // 没有其他审稿人时不写这个字段，与旧作品保持一致。
         work.writing.review = { ...review, ...rest, ...(items?.length ? { reviewers: items } : {}) };
         showSummary(settings);
-        changed();
+        changed(routing);
     }
 
     return {
