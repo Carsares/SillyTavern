@@ -32,7 +32,61 @@ export function reviewersError(reviewers) {
     return '';
 }
 
-function combine(reports, text, repaired) {
+function isInsufficientEvidence(evidence) {
+    if (!nonempty(evidence)) return true;
+    const trimmed = evidence.trim();
+    if (/^(?:无|暂无|未提供|具体依据|null|n\/?a|[-—]+)[。.]?$/iu.test(trimmed)) return true;
+    if (/无法确认|无法核实|无法判断|无法判定|难以确认|尚无法确定/iu.test(trimmed)) return true;
+    // 正文/前文/原文/剧情“缺乏某事实的证据/依据”属于合法反证，不是审稿人自身依据不足。
+    if (/(?:正文|前文|原文|文中|上文|剧情|情节|场景|文本)[^。！？\n]{0,24}(?:无|没有|缺少|缺乏|未提供|未给出|不足)/iu.test(trimmed)) return false;
+    if (/(?:无|没有|缺少|缺乏|未提供)(?:充分|足够|具体)?(?:证据|依据)(?:说明|证明|表明|支撑|支持|显示)/iu.test(trimmed)) return false;
+    return /(?:^|[，,；;。])(?:目前|当前|现有)?(?:资料|信息|设定|上下文)?(?:仍|尚)?(?:证据|依据|资料|信息)不足(?:[，,；;。.]|$)|^(?:目前|当前|现有)?(?:无|没有|缺少|缺乏|未提供)(?:充分|足够|具体)?(?:证据|依据|资料|信息)[。.]?$|资料不足以|信息不足以|证据不足以/iu.test(trimmed);
+}
+
+const OPPOSITE_PAIRS = [
+    ['姓氏', '全名'],
+    ['真名', '化名'],
+    ['真名', '称呼'],
+    ['删除', '保留'],
+    ['删去', '保留'],
+    ['增加', '删除'],
+    ['增加', '删去'],
+    ['保留', '删掉'],
+    ['敲门', '开锁'],
+    ['推门', '敲门'],
+];
+
+function normalizeSuggestion(text) {
+    return text.trim()
+        .replace(/^(?:建议|请|可以|可|应|应该|尝试|将此句|把此处|此处|把该句|将该句)+/u, '')
+        .replace(/(?:即可|处理|修改|调整)+$/u, '')
+        .replace(/[\s\p{P}\p{S}]+/gu, '')
+        .toLowerCase();
+}
+
+function suggestionsCompatible(first, second) {
+    if (first.trim() === second.trim()) return true;
+    const a = normalizeSuggestion(first);
+    const b = normalizeSuggestion(second);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    for (const [left, right] of OPPOSITE_PAIRS) {
+        if ((a.includes(left) && b.includes(right) && !a.includes(right) && !b.includes(left))
+            || (a.includes(right) && b.includes(left) && !a.includes(left) && !b.includes(right))) {
+            return false;
+        }
+    }
+    const shorter = a.length <= b.length ? a : b;
+    const longer = a.length <= b.length ? b : a;
+    if (shorter.length >= 3 && longer.includes(shorter)) return true;
+    // Character overlap similarity for minor wording rewrites of the same fix direction.
+    const setLong = new Set(Array.from(longer));
+    const charsShort = Array.from(shorter);
+    const shared = charsShort.filter(ch => setLong.has(ch)).length;
+    return charsShort.length >= 4 && shared / charsShort.length >= 0.7;
+}
+
+export function combine(reports, text, repaired = []) {
     const reasons = new Set();
     const issues = new Map();
     const ranges = [];
@@ -44,12 +98,14 @@ function combine(reports, text, repaired) {
         for (const issue of report.issues) {
             const { quote, evidence, suggestion } = issue;
             if (!nonempty(quote) || !nonempty(suggestion)) throw new Error('审稿引用或建议无效。');
-            if (!nonempty(evidence) || /^(?:无|暂无|未提供|具体依据|null|n\/?a|[-—]+)[。.]?$|(?:证据|依据|资料|信息)不足|(?:无|缺少|缺乏|未提供)(?:充分|足够|具体)?(?:证据|依据)|无法确认/iu.test(evidence.trim())) {
+            if (isInsufficientEvidence(evidence)) {
                 reasons.add('审稿依据不足。');
             }
             const prior = issues.get(quote);
             if (prior) {
-                if (prior.suggestion.trim() !== suggestion.trim()) reasons.add('同一原句的修改建议不同。');
+                if (!suggestionsCompatible(prior.suggestion, suggestion)) {
+                    reasons.add('同一原句存在多条不同改法，请由作者择一或采用首审建议。');
+                }
                 continue;
             }
             issues.set(quote, issue);

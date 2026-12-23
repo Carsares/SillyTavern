@@ -1,5 +1,6 @@
 import { cardFile, extractPrompt, parseExtraction, worldbookFile } from '../../shared/conversation/writing-extract.js';
 import { checkBookName, readSourceFile } from '../actions/writing-extract.js';
+import { STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { writingProblem } from '../actions/writing.js';
 import { renderDirectorConnections } from '../components/writing-director.js';
 import { renderExtractItem, renderExtractItems, renderExtractRaw } from '../components/writing-extract.js';
@@ -135,10 +136,19 @@ export function createExtract({ ctx, view, find, locked, pendingChanged, addSour
             if (current !== session) return;
             if (current.stopping) message = '已停止，没有采用任何结果。';
             else {
-                const { characters, entries } = parseExtraction(text, current.sent);
+                const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
+                let parsed;
+                try {
+                    parsed = parseExtraction(text, current.sent);
+                } catch (problem) {
+                    throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
+                }
+                const { characters, entries, rejected = [] } = parsed;
                 const make = kind => value => ({ kind, value, original: structuredClone(value), selected: false, saved: '', error: '' });
                 current.items = [...characters.map(make('character')), ...entries.map(make('entry'))];
-                message = `提取到 ${characters.length} 位角色、${entries.length} 条世界书，请逐项核对。`;
+                if (rejected.length) current.raw = text;
+                const filteredNote = rejected.length ? `（另有 ${rejected.length} 条未通过逐字引文核验已过滤）` : '';
+                message = `提取到 ${characters.length} 位角色、${entries.length} 条世界书${filteredNote}，请逐项核对。`;
             }
         } catch (error) {
             if (current !== session) return;

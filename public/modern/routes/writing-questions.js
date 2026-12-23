@@ -1,6 +1,7 @@
 import { writingProblem } from '../actions/writing.js';
 import { sceneSource } from '../actions/writing-ledger.js';
 import { localQuestions, parseQuestions, questionContent } from '../actions/writing-questions.js';
+import { STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { renderDirectorConnections } from '../components/writing-director.js';
 import { renderQuestionItems } from '../components/writing-questions.js';
 
@@ -98,7 +99,15 @@ export function createQuestions({ find, api, view, locked, pendingChanged, fillQ
         try {
             const text = await current.task.run();
             if (run !== current) return;
-            const result = current.stopping ? null : parseQuestions(text, current.basis.text);
+            const isTruncated = Boolean(current.task.truncated || current.task.turn?.finishReason === 'length');
+            let result = null;
+            if (!current.stopping) {
+                try {
+                    result = parseQuestions(text, current.basis.text);
+                } catch (problem) {
+                    throw isTruncated ? new Error(STRUCTURED_TRUNCATION_MESSAGE) : problem;
+                }
+            }
             run = null;
             if (result) present(current.basis, result, '');
             else say('已停止，没有新增建议。');

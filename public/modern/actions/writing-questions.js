@@ -1,3 +1,4 @@
+import { extractSingleJsonObject } from '../../shared/conversation/writing-json.js';
 import { nonempty } from '../../shared/conversation/writing-workflow.js';
 import { factCategories, factTiming } from './writing-ledger.js';
 
@@ -16,33 +17,70 @@ export function questionContent(text) {
     return `${rules}\n\n${JSON.stringify({ text })}`;
 }
 
-function hasKeys(value, keys) {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const categoryAliases = new Map([
+    ['character', 'character'], ['人物', 'character'], ['角色', 'character'], ['职业', 'character'],
+    ['身份', 'character'], ['称谓', 'character'], ['person', 'character'], ['role', 'character'],
+    ['occupation', 'character'], ['people', 'character'],
+
+    ['relationship', 'relationship'], ['关系', 'relationship'], ['人物关系', 'relationship'],
+    ['亲属', 'relationship'], ['称呼', 'relationship'], ['relation', 'relationship'], ['social', 'relationship'],
+
+    ['event', 'event'], ['事件', 'event'], ['年代', 'event'], ['历史', 'event'], ['时代', 'event'],
+    ['制度', 'event'], ['医学', 'event'], ['法律', 'event'], ['程序', 'event'], ['习俗', 'event'],
+    ['背景', 'event'], ['history', 'event'], ['era', 'event'], ['time', 'event'], ['date', 'event'],
+    ['timeline', 'event'], ['medicine', 'event'], ['medical', 'event'], ['law', 'event'], ['custom', 'event'],
+    ['canon', 'event'], ['setting', 'event'], ['world', 'event'],
+
+    ['item', 'item'], ['物件', 'item'], ['物品', 'item'], ['器物', 'item'], ['道具', 'item'],
+    ['交通', 'item'], ['工具', 'item'], ['武器', 'item'], ['服饰', 'item'], ['货币', 'item'],
+    ['技术', 'item'], ['通讯', 'item'], ['object', 'item'], ['artifact', 'item'], ['prop', 'item'],
+    ['transport', 'item'], ['vehicle', 'item'], ['tool', 'item'], ['weapon', 'item'], ['tech', 'item'],
+    ['technology', 'item'],
+
+    ['secret', 'secret'], ['秘密', 'secret'], ['隐情', 'secret'], ['线索', 'secret'], ['真相', 'secret'],
+    ['mystery', 'secret'], ['clue', 'secret'],
+
+    ['location', 'location'], ['地点', 'location'], ['地理', 'location'], ['场所', 'location'],
+    ['建筑', 'location'], ['地名', 'location'], ['场景', 'location'], ['place', 'location'],
+    ['geography', 'location'], ['geo', 'location'], ['site', 'location'], ['building', 'location'],
+]);
+
+function normalizeCategory(value) {
+    if (typeof value !== 'string') return '';
+    const key = value.trim().toLowerCase();
+    if (factCategories.has(key)) return key;
+    return categoryAliases.get(key) || '';
 }
 
-/** 只接受约定字段。引文对不上原文时清空，不冒充正文依据。 */
+const forbiddenRootKeys = new Set(['search', '__proto__', 'constructor', 'prototype']);
+const forbiddenItemKeys = new Set(['url', 'search', '__proto__', 'constructor', 'prototype']);
+
+/** 只接受约定字段并允许无害辅助字段，安全映射常见分类别名。引文对不上原文时清空，不冒充正文依据。 */
 export function parseQuestions(raw, text) {
-    const source = String(raw).trim();
-    const json = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(source)?.[1] ?? source;
     let value;
     try {
-        if (json.length <= 64000) value = JSON.parse(json);
+        value = extractSingleJsonObject(String(raw ?? ''), { maxLength: 64000, allowPreamble: true, preferLast: true });
     } catch { /* 统一按格式错误处理。 */ }
-    if (!hasKeys(value, ['questions']) || !Array.isArray(value.questions) || value.questions.length > questionLimits.items) {
+    if (!value || !Array.isArray(value.questions) || value.questions.length > questionLimits.items
+        || Object.keys(value).some(key => forbiddenRootKeys.has(key))) {
         throw new Error('模型返回的考据建议格式无效，请重试、更换模型或使用本地分析。');
     }
     const seen = new Set();
     return value.questions.flatMap(item => {
-        if (!hasKeys(item, ['gap', 'question', 'quote', 'category']) || !nonempty(item.gap) || !nonempty(item.question)
-            || typeof item.quote !== 'string' || !factCategories.has(item.category)
-            || ['gap', 'question', 'quote'].some(key => item[key].length > questionLimits[key])) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)
+            || Object.keys(item).some(key => forbiddenItemKeys.has(key))) {
+            throw new Error('模型返回的考据建议字段缺失、多余或超长，请重试或使用本地分析。');
+        }
+        const category = normalizeCategory(item.category);
+        const quote = item.quote === undefined ? '' : item.quote;
+        if (!nonempty(item.gap) || !nonempty(item.question) || typeof quote !== 'string' || !category
+            || item.gap.length > questionLimits.gap || item.question.length > questionLimits.question || quote.length > questionLimits.quote) {
             throw new Error('模型返回的考据建议字段缺失、多余或超长，请重试或使用本地分析。');
         }
         const question = item.question.replace(/\s+/g, ' ').trim();
         if (seen.has(question)) return [];
         seen.add(question);
-        return [{ gap: item.gap.trim(), question, quote: nonempty(item.quote) && text.includes(item.quote) ? item.quote : '', category: item.category }];
+        return [{ gap: item.gap.trim(), question, quote: nonempty(quote) && text.includes(quote) ? quote : '', category }];
     });
 }
 
@@ -50,12 +88,12 @@ export function parseQuestions(raw, text) {
 /** @type {[string, RegExp, (term: string) => string][]} */
 const topics = [
     ['event', /(?:公元前?)?\d{3,4}年|民国[元一二三四五六七八九十\d]{1,3}年|(?:洪武|永乐|嘉靖|万历|崇祯|顺治|康熙|雍正|乾隆|嘉庆|道光|咸丰|同治|光绪|宣统|贞观|开元|天宝)[元一二三四五六七八九十\d]{1,3}年/g, term => `${term}前后的社会背景、物价和技术条件是怎样的？`],
-    ['item', /电报|电话|收音机|照相机|留声机|火车|轮船|渡轮|汽车|马车|煤油灯|怀表/g, term => `${term}在不同年代的普及程度和使用方式是怎样的？`],
+    ['item', /有轨电车|电车|黄包车|电报|电话|收音机|照相机|玻璃干版|底片|留声机|汽灯|煤油灯|火漆|自鸣钟|火车|轮船|渡轮|汽车|马车|怀表/g, term => `${term}在不同年代的普及程度和使用方式是怎样的？`],
     ['item', /手枪|步枪|火枪|猎枪|长剑|匕首|弓弩|火药/g, term => `${term}的构造、用法和历史上的管制情况是怎样的？`],
     ['event', /砒霜|中毒|麻醉|手术|骨折|枪伤|失血|溺水|失忆|高烧/g, term => `${term}的常见表现、处理方法和恢复时间是怎样的？`],
     ['event', /开庭|审判|逮捕|遗嘱|验尸|通缉|科举|婚约/g, term => `${term}在不同时代的程序和参与者是怎样的？`],
     ['character', /县令|巡抚|知府|捕快|仵作|灯塔看守|守塔人|船长|法医|律师|药剂师/g, term => `${term}的日常职责、权限和常用称谓是怎样的？`],
-    ['location', /灯塔|码头|驿站|客栈|教堂|县衙|修道院|疗养院|监狱|矿井/g, term => `${term}的典型布局、运作方式和作息是怎样的？`],
+    ['location', /照相馆|灯塔|码头|驿站|客栈|教堂|县衙|修道院|疗养院|监狱|矿井/g, term => `${term}的典型布局、运作方式和作息是怎样的？`],
 ];
 
 function sentence(text, index) {

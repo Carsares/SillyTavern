@@ -8,7 +8,44 @@ const messages = {
     'turn-timeout': '模型生成超时，请重试或减少目标字数。',
     'generation-failed': '模型调用失败，请检查模型连接后重试。',
     'model-capability-required': '模型连接缺少上下文或输出长度设置。',
+    'provider-rate-limited': '上游模型服务限流（HTTP 429），请稍后重试或切换模型连接。',
+    'provider-gateway-error': '上游模型网关异常（HTTP 502/503），请稍后重试或检查连接状态。',
+    'provider-auth-error': '上游模型鉴权失败（HTTP 401/403），请检查模型连接的 API 密钥与权限。',
+    'provider-timeout': '上游模型请求超时，请稍后重试或缩短请求内容。',
+    'provider-network-error': '无法连接到上游模型服务，请检查网络或接口地址后重试。',
 };
+
+export const STRUCTURED_TRUNCATION_MESSAGE = '模型输出因达到最大输出上限被截断，请调大连接的最大输出 token 或更换思考开销更低的模型。';
+export const PROSE_TRUNCATION_WARNING = '本次生成触发长度上限，结尾可能不完整，请核对后再采纳。';
+
+/**
+ * Formats upstream / turn error payloads into clear Chinese diagnostics.
+ * @param {{ code?: string, message?: string, details?: { status?: number }, status?: number } | null | undefined} error
+ * @returns {string}
+ */
+export function describeTurnError(error) {
+    const code = typeof error?.code === 'string' ? error.code : '';
+    const status = Number.isInteger(error?.details?.status) ? error.details.status
+        : Number.isInteger(error?.status) ? error.status : 0;
+
+    if (code === 'provider-rate-limited' || status === 429) {
+        return `上游模型服务限流（HTTP ${status || 429}），请稍后重试或切换模型连接。`;
+    }
+    if (code === 'provider-gateway-error' || [502, 503, 504].includes(status)) {
+        return `上游模型网关异常（HTTP ${status || '502/503'}），请稍后重试或检查连接状态。`;
+    }
+    if (code === 'provider-auth-error' || status === 401 || status === 403) {
+        return `上游模型鉴权失败（HTTP ${status || '401/403'}），请检查模型连接的 API 密钥与权限。`;
+    }
+    if (code === 'provider-timeout' || status === 408) {
+        return `上游模型请求超时${status ? `（HTTP ${status}）` : ''}，请稍后重试或缩短请求内容。`;
+    }
+    if (code && Object.hasOwn(messages, code)) return messages[code];
+    if (code === 'provider-http-error' && status) {
+        return `上游模型返回异常（HTTP ${status}），请检查模型连接后重试。`;
+    }
+    return `生成失败：${error?.message || '模型没有返回结果'}`;
+}
 
 function errorCode(error) {
     try { return JSON.parse(error.body)?.error?.code; } catch { return ''; }
@@ -89,7 +126,7 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
         body = null;
         if (status === 'stopped') throw stopped();
         if (status === 'interrupted') throw new Error('服务重启中断了本次生成，请重试。');
-        if (status !== 'completed') throw new Error(messages[error?.code] || `生成失败：${error?.message || '模型没有返回结果'}`);
+        if (status !== 'completed') throw new Error(describeTurnError(error));
         if (!text) throw new Error('模型返回了空内容，请重试或更换模型。');
         return text;
     }
@@ -122,6 +159,8 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
         }
     }
 
+    const readFinishReason = () => turn?.finishReason ?? turn?.result?.finishReason ?? '';
+
     return {
         run,
         /** 正在 run() 时由它发送停止并等待结束。未在运行时，再次 run() 即可完成停止。 */
@@ -130,5 +169,7 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
             wake();
         },
         get turn() { return turn; },
+        get finishReason() { return readFinishReason(); },
+        get truncated() { return readFinishReason() === 'length'; },
     };
 }

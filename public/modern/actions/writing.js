@@ -3,7 +3,7 @@ import { SCHEMA_VERSION, canonicalJson } from '../../shared/conversation/schemas
 import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
 import { applyWritingSkills, validateWorkflow } from './writing-workflow.js';
-import { createWritingTask } from './writing-task.js';
+import { createWritingTask, describeTurnError } from './writing-task.js';
 import { rebindBody } from './writing-rebind.js';
 import { createExtractActions } from './writing-extract.js';
 
@@ -382,6 +382,9 @@ export function writingProblem(error) {
     if (hints.length && hints.every(Boolean)) {
         const message = hints.map((hint, index) => `${hint}（${fields[index]}）`).join('；') + '。';
         return { message: message + (fields.some(field => field.startsWith('worldbook.')) ? linked : '') };
+    }
+    if (problem?.code && (problem.code.startsWith('provider-') || problem.code === 'turn-timeout')) {
+        return { message: describeTurnError(problem) };
     }
     const detail = problem && describeAgentError({ code: problem.code, details: problem.details });
     if (detail) return { message: problem.code === 'workspace-resource-unavailable' && fields.includes('worldbookIds') ? `${detail}。${linked}` : detail };

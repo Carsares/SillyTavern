@@ -2,6 +2,7 @@ import { reviewersError } from '../../shared/conversation/writing-panel.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
+import { PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
@@ -294,6 +295,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (!turn) current.label = kind === 'review' && previous ? '复检' : stepLabels[kind];
         const task = api.createTask(work, { kind, content, connectionId, sceneId: current.sceneId });
         current.task = task;
+        current.lastTruncated = false;
         try {
             while (true) {
                 current.phase = 'running';
@@ -301,6 +303,9 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                 try {
                     const text = await task.run();
                     if (run !== current || current.stopping) throw stoppedError();
+                    const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
+                    current.lastTruncated = isTruncated;
+                    if (kind === 'polish' && isTruncated) current.polishTruncated = true;
                     step.state = 'done';
                     return text;
                 } catch (problem) {
@@ -320,13 +325,14 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         }
     }
 
-    function finishNotice({ mode, report }, rounds) {
-        if (report.status === 'pass') return revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。';
-        if (disputed()) return '审稿人有分歧或待确认，已停止自动修改，原稿没有改动。请在下方处理。';
-        if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。';
+    function finishNotice({ mode, report, polishTruncated = false }, rounds) {
+        const warning = polishTruncated ? ` 注意：${PROSE_TRUNCATION_WARNING}` : '';
+        if (report.status === 'pass') return (revised() ? '复检通过，采纳后才会替换正文。' : '审稿通过，正文没有改动。') + warning;
+        if (disputed()) return '审稿人有分歧或待确认，已停止自动修改，原稿没有改动。请在下方处理。' + warning;
+        if (report.status === 'uncertain') return '依据不足或有冲突，需要作者确认。可在审稿要求中写明设定后重审，原稿没有改动。' + warning;
         const count = `${report.issues.length} 处问题`;
-        return mode === 'review' ? `发现 ${count}，可逐条返修。`
-            : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`;
+        return (mode === 'review' ? `发现 ${count}，可逐条返修。`
+            : `${rounds ? `已返修 ${rounds} 轮，` : ''}仍有 ${count}，原稿没有改动。`) + warning;
     }
 
     // recheck 沿用当前稿件，按最新设置重审，不要求旧依据仍然有效。
@@ -342,7 +348,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const current = {
             phase: 'running', mode, label: '准备', sceneId: scene.id, sceneTitle: scene.title,
             original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: kept?.report || null,
-            panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
+            panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false, lastTruncated: false, polishTruncated: false,
         };
         run = current;
         notice = '';
@@ -383,7 +389,9 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const step = current.steps.at(-1);
             if (step && !problem.outdated && (!stopped || step.state === 'running')) step.state = stopped ? 'stopped' : 'failed';
             if (stopped) notice = '已停止，原稿没有改动。';
-            else showError(`${writingProblem(problem).message} 原稿没有改动。`);
+            else if (current.lastTruncated && /JSON|格式|字段|标记|替换|定位/.test(problem?.message || '')) {
+                showError(`${STRUCTURED_TRUNCATION_MESSAGE} 原稿没有改动。`);
+            } else showError(`${writingProblem(problem).message} 原稿没有改动。`);
         } finally {
             if (run === current) {
                 current.phase = 'ready';
