@@ -1,6 +1,7 @@
 import { writingProgress } from './writing-progress.js';
 import { applyTierPreset, buildTierPresetPatch, WRITING_TIER_LABELS } from '../../shared/conversation/writing-tiers.js';
 import { newScene, newWork, writingProblem } from '../actions/writing.js';
+import { latestEffectiveProgress } from '../actions/writing-chapter.js';
 import { checkSceneSize, keepLegacyExtensions } from '../actions/writing-timeline.js';
 import { recordVersion } from '../actions/writing-versions.js';
 import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList } from '../components/writing.js';
@@ -8,6 +9,7 @@ import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
 import { createContextHistory } from './writing-context.js';
 import { createBridge } from './writing-bridge.js';
+import { createDeslopController } from './writing-deslop.js';
 import { createDirector } from './writing-director.js';
 import { createExtract } from './writing-extract.js';
 import { createMatrix } from './writing-matrix.js';
@@ -18,6 +20,7 @@ import { createSourcePicker } from './writing-sources.js';
 import { createTimeline } from './writing-timeline.js';
 import { createWorkflow } from './writing-workflow.js';
 import { createTransfer } from './writing-transfer.js';
+import { createBridgeStarterController, createPostCreateQuirkController, createVoiceController } from './writing-voice.js';
 
 const progress = {
     import: '正在导入作品…',
@@ -145,6 +148,7 @@ function createWorkspace(ctx, ownerDocument) {
             research.status();
             extract.refresh();
             matrix.refresh();
+            deslop.refresh();
         },
     });
     const review = createReview({
@@ -193,6 +197,43 @@ function createWorkspace(ctx, ownerDocument) {
         view,
         startDraft: startDraftFromBridge,
         pendingChanged: guardUnload,
+    });
+    const voice = createVoiceController({
+        find,
+        view,
+        api,
+        changed,
+        refresh: () => {
+            deslop.refresh();
+            updateFeedback();
+        },
+    });
+    const starter = createBridgeStarterController({
+        find,
+        view,
+        apiFetch: ctx.apiFetch,
+        applyToNewWork,
+    });
+    const postQuirk = createPostCreateQuirkController({
+        find,
+        view,
+        api,
+        changed: () => {},
+        onSaved: () => {
+            showScene();
+            setDirty(false);
+            voice.refresh();
+            deslop.refresh();
+            updateFeedback();
+        },
+    });
+    const deslop = createDeslopController({
+        find,
+        view,
+        locked: () => taskReason(''),
+        addAllowLiteral: literal => voice.addAllowLiteral(literal),
+        switchSceneForRewrite,
+        prepareRewrite,
     });
     let unloadGuarded = false;
     let activeScene;
@@ -505,6 +546,10 @@ function createWorkspace(ctx, ownerDocument) {
         workspaceGeneration += 1;
         transfer.reset();
         bridge.reset();
+        voice.reset();
+        starter.reset();
+        postQuirk.reset();
+        deslop.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();
@@ -613,6 +658,8 @@ function createWorkspace(ctx, ownerDocument) {
         const { writing } = view.draft;
         activeScene = writing.scenes.find(scene => scene.id === writing.activeSceneId);
         field('sceneTitle').value = activeScene.title;
+        const chapterInput = field('chapterTitle');
+        if (chapterInput) chapterInput.value = activeScene.chapterTitle || '';
         const text = field('text');
         text.value = activeScene.text;
         if (!view.draft.id) return;
@@ -682,14 +729,66 @@ function createWorkspace(ctx, ownerDocument) {
         work.useWritingTiming = Boolean(draft?.useWritingTiming);
         work.useWritingWorldInfo = Boolean(draft?.useWritingWorldInfo);
         work.basicCharactersOnly = Boolean(draft?.basicCharactersOnly);
+        if (draft?.characterIds?.length === 1) {
+            work.starterCharacterFilename = draft.characterIds[0];
+        }
         showWork(work);
         return true;
+    }
+
+    function applyToNewWork({ title, brief, text, fillTitle, fillBrief } = {}) {
+        if (!view.draft || view.draft.id) return;
+        if (fillTitle && typeof title === 'string') {
+            view.draft.title = title;
+            const titleEl = field('title');
+            if (titleEl) titleEl.value = title;
+        }
+        if (fillBrief && typeof brief === 'string') {
+            view.draft.writing.brief = brief;
+            const briefEl = field('brief');
+            if (briefEl) briefEl.value = brief;
+        }
+        if (typeof text === 'string') {
+            view.draft.writing.scenes[0].text = text;
+            const textEl = field('text');
+            if (textEl) {
+                textEl.value = text;
+                if (text.trim()) {
+                    const details = textEl.closest?.('details');
+                    if (details) details.open = true;
+                }
+            }
+        }
+    }
+
+    function switchSceneForRewrite(sceneId) {
+        const { writing } = view.draft || {};
+        if (!writing || !sceneId || sceneId === writing.activeSceneId || taskBlocks('切换场景', 'active')) return;
+        const text = field('text');
+        if (text && activeScene) {
+            scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
+        }
+        writing.activeSceneId = sceneId;
+        showScene();
+        research.showScene();
+        review.showVersions();
+        director.refresh();
+        find('[data-writing-scene][aria-current="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+
+    function prepareRewrite(spec) {
+        showTab('director');
+        director.prepareTargetedRewrite(spec);
     }
 
     function showWork(work, notices = []) {
         workspaceGeneration += 1;
         transfer.reset();
         bridge.reset();
+        voice.reset();
+        starter.reset();
+        postQuirk.reset();
+        deslop.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();
@@ -732,6 +831,12 @@ function createWorkspace(ctx, ownerDocument) {
         workflow.render();
         extract.render();
         matrix.open();
+        if (work.id) {
+            voice.open();
+            deslop.open();
+        } else if (work.starterCharacterFilename) {
+            void starter.load(work.starterCharacterFilename);
+        }
         picker.update(work);
         if (reuseConnections) showConnections();
         else void loadConnections();
@@ -785,7 +890,9 @@ function createWorkspace(ctx, ownerDocument) {
             return;
         }
         // 发送时冻结一份，保存期间继续编辑的内容仍留在原控件和草稿内。
+        const pendingQuirks = action === 'create' ? starter.getPendingQuirks() : null;
         const sent = structuredClone(draft);
+        delete sent.starterCharacterFilename;
         await run(action, async (submitted, generation) => {
             if (action === 'preview') {
                 const result = await api.preview(sent);
@@ -795,6 +902,13 @@ function createWorkspace(ctx, ownerDocument) {
                 const { work, notices } = await api.create(sent);
                 if (generation !== workspaceGeneration) return;
                 showWork(work, notices);
+                if (pendingQuirks?.selectedSamples?.length) {
+                    void postQuirk.prepare({
+                        workId: work.id,
+                        characterFilename: pendingQuirks.characterFilename,
+                        selectedSamples: pendingQuirks.selectedSamples,
+                    });
+                }
             } else {
                 const saved = await api.save(sent);
                 if (generation !== workspaceGeneration) return;
@@ -802,6 +916,7 @@ function createWorkspace(ctx, ownerDocument) {
                 draft.baseline = saved.baseline;
                 draft.savedConnectionId = saved.connectionId;
                 if (edits === submitted) setDirty(false);
+                deslop.refresh();
             }
         });
     }
@@ -814,7 +929,11 @@ function createWorkspace(ctx, ownerDocument) {
         if (timeline.pending && !window.confirm('切换场景将放弃尚未确认的记忆，确定继续吗？')) return;
         scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
         if (!id) {
+            const carried = find('[data-writing-field="carryProgress"]')?.checked
+                ? latestEffectiveProgress(writing.scenes)
+                : null;
             const scene = newScene(writing.scenes.length + 1);
+            if (carried) scene.progress = carried;
             writing.scenes.push(scene);
             writing.activeSceneId = scene.id;
         } else {
@@ -838,11 +957,14 @@ function createWorkspace(ctx, ownerDocument) {
         keepLegacyExtensions(draft.writing, remote.writing);
         research.refresh();
         matrix.refresh();
+        voice.refresh();
+        deslop.refresh();
         if (draft.savedConnectionId === draft.connectionId) draft.connectionId = remote.connectionId;
         draft.savedConnectionId = remote.connectionId;
         Object.assign(view, { conflict: false, remote: null, error: '' });
         picker.update(draft);
         review.showSettings();
+        showScene();
         showConnections();
         updateFeedback();
     }
@@ -864,6 +986,14 @@ function createWorkspace(ctx, ownerDocument) {
             await extract.handleAction(target.dataset.extractAction, target);
         } else if (target.dataset.matrixAction) {
             await matrix.handleAction(target.dataset.matrixAction, target);
+        } else if (target.dataset.voiceAction || target.dataset.voiceRemoveAllow !== undefined) {
+            voice.handleClick(target);
+        } else if (target.dataset.starterAction) {
+            starter.handleClick(target);
+        } else if (target.dataset.postQuirkAction) {
+            await postQuirk.handleClick(target);
+        } else if (target.dataset.deslopAction) {
+            await deslop.handleAction(target.dataset.deslopAction, target);
         } else if (target.dataset.bridgeAction) {
             await bridge.handleAction(target.dataset.bridgeAction);
         } else if (target.dataset.transfer) {
@@ -945,6 +1075,8 @@ function createWorkspace(ctx, ownerDocument) {
 
     function handleInput({ target }) {
         if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
+        if (target.dataset.voiceField === 'anchor-text' || target.dataset.voiceQuirk) return voice.handleInput(target);
+        if (target.dataset.starterField === 'user-name') return starter.handleInput(target);
         const { writingSearch, writingField: name } = target.dataset;
         if (target.dataset.extractField) return extract.handleInput(target);
         if (target.dataset.flowField) return workflow.edit(target);
@@ -969,6 +1101,12 @@ function createWorkspace(ctx, ownerDocument) {
             activeScene.title = value;
             research.showScene();
             if (draft.id) find('[data-writing-scene][aria-current="true"] strong').textContent = value || '未命名场景';
+        } else if (name === 'chapterTitle') {
+            const clean = value.replace(/[\r\n]+/g, '');
+            if (clean !== value) target.value = clean;
+            if (!clean) delete activeScene.chapterTitle;
+            else activeScene.chapterTitle = clean;
+            if (draft.id) find('[data-writing-scenes]').innerHTML = renderScenes(draft.writing);
         } else if (name === 'text') {
             activeScene.text = value;
             if (draft.id) showLength();
@@ -986,6 +1124,11 @@ function createWorkspace(ctx, ownerDocument) {
         if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
+        if (target.dataset.voiceField === 'anchor-public') return voice.handleInput(target);
+        if (['greeting', 'fill-title', 'fill-brief'].includes(target.dataset.starterField) || target.dataset.starterSample !== undefined) {
+            return starter.handleInput(target);
+        }
+        if (writingField === 'carryProgress') return true;
         if (target.dataset.rebindField || target.dataset.rebindSync) return rebind.handleChange(target);
         if (target.dataset.extractField) return extract.handleChange(target);
         if (target.dataset.matrixField) return matrix.handleChange(target);
@@ -1043,6 +1186,10 @@ function createWorkspace(ctx, ownerDocument) {
         if (editorSize) window.removeEventListener('resize', revealManuscript);
         transfer.reset();
         bridge.dispose();
+        starter.dispose();
+        postQuirk.dispose();
+        deslop.dispose();
+        voice.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();

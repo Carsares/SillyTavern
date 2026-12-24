@@ -404,7 +404,12 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     function locate(id) {
         if (id === work.writing.activeSceneId) return find('[data-writing-field="text"]').focus();
         // 复用目录按钮，切换时的占用检查和提示保持一致。
-        Array.from(find('[data-writing-scenes]').children).find(item => item.dataset.writingScene === id)?.click();
+        const scenesHost = find('[data-writing-scenes]');
+        const queried = typeof scenesHost?.querySelectorAll === 'function'
+            ? Array.from(scenesHost.querySelectorAll('[data-writing-scene]'))
+            : [];
+        const buttons = queried.length ? queried : Array.from(scenesHost?.children || []);
+        buttons.find(item => item.dataset?.writingScene === id)?.click();
     }
 
     function collect(key) {

@@ -3,6 +3,7 @@ import { writingProblem } from '../actions/writing.js';
 import { appendDraft, directorContent, parseActorStepOutput } from '../actions/writing-director.js';
 import { planActions, planContent, readPlan } from '../actions/writing-plan.js';
 import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../actions/writing-rewrite.js';
+import { verifyRewriteTarget } from '../actions/writing-deslop.js';
 import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
 import { renderRewriteDiff, renderRewritePreview } from '../components/writing-rewrite.js';
@@ -19,6 +20,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     let work = null;
     let run = null;
     let undo = null;
+    let pendingTarget = null;
     let characters = null;
     let cast = [];
     let loading = false;
@@ -66,11 +68,87 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     function refreshRewrite() {
         if (!work) return;
         const { selectionStart, selectionEnd } = manuscript();
+        if (pendingTarget) {
+            const scene = currentScene();
+            if (!scene || scene.id !== pendingTarget.sceneId
+                || selectionStart !== pendingTarget.controlStart
+                || selectionEnd !== pendingTarget.controlEnd) {
+                pendingTarget = null;
+            }
+        }
         const rewriting = run?.mode === 'rewrite';
         const length = rewriting ? run.range.end - run.range.start : selectionEnd - selectionStart || 0;
         part('selection').textContent = length ? `${rewriting ? '已锁定' : '已选'} ${formatNumber(length)} 字符` : '未选择文字';
         button('rewrite').textContent = rewriting && run.steps.length ? '换一版' : '重写选区';
         button('rewrite').disabled = Boolean(active() || blockReason('rewrite') || staleReason() || (run ? !rewriting : !length));
+    }
+
+    function verifyPendingTarget(target) {
+        if (!target || !work) return { ok: true };
+        return verifyRewriteTarget({
+            scene: currentScene(),
+            expectedSceneId: target.sceneId,
+            expectedRevision: target.expectedRevision,
+            actualRevision: work.contentRevision,
+            expectedParagraph: target.expectedParagraph,
+            range: target.range,
+            expectedSlice: target.expectedSlice,
+        });
+    }
+
+    function prepareTargetedRewrite({ sceneId, start, end, expectedSlice, expectedRevision, instruction } = {}) {
+        if (!work) return false;
+        if (active()) {
+            showError('导演正在推进场景，请等待完成或先停止后再定位重写。');
+            return false;
+        }
+        const scene = currentScene();
+        if (!scene || scene.id !== sceneId) {
+            showError('目标场景已切换或不存在，请重新定位后再试。');
+            return false;
+        }
+        const range = { start, end };
+        const check = verifyRewriteTarget({
+            scene,
+            expectedSceneId: sceneId,
+            expectedRevision,
+            actualRevision: work.contentRevision,
+            expectedParagraph: expectedSlice,
+            range,
+            expectedSlice,
+        });
+        if (!check.ok) {
+            pendingTarget = null;
+            showError(check.reason);
+            return false;
+        }
+        const controlStart = toControl(scene.text, start);
+        const controlEnd = toControl(scene.text, end);
+        pendingTarget = {
+            sceneId,
+            expectedRevision,
+            range,
+            expectedSlice,
+            expectedParagraph: expectedSlice,
+            controlStart,
+            controlEnd,
+        };
+        const editor = manuscript();
+        editor?.setSelectionRange?.(controlStart, controlEnd);
+        const rewriteInput = field('rewrite');
+        if (rewriteInput) {
+            rewriteInput.value = typeof instruction === 'string' ? instruction : '';
+            const details = rewriteInput.closest?.('details');
+            if (details) details.open = true;
+        }
+        showError('');
+        refreshRewrite();
+        if (rewriteInput && typeof rewriteInput.focus === 'function') {
+            rewriteInput.focus({ preventScroll: false });
+        } else {
+            button('rewrite')?.focus?.({ preventScroll: false });
+        }
+        return true;
     }
 
     function actorHint() {
@@ -201,7 +279,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     function dispose() {
         // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
         run?.task?.stop();
-        run = undo = null;
+        run = undo = pendingTarget = null;
         pendingChanged();
     }
 
@@ -253,6 +331,10 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const selectedActorMode = field('actor').value;
         const knownCharacters = characters || work.characters || [];
         if (current.mode === 'rewrite') {
+            if (current.targeted) {
+                const check = verifyPendingTarget(current.targeted);
+                if (!check.ok) throw new Error(check.reason);
+            }
             current.label = '选区重写';
             const rewriteActor = writing.research?.strict && !['', 'rotate', 'auto'].includes(selectedActorMode)
                 ? knownCharacters.find(item => item.id === selectedActorMode) || null
@@ -433,9 +515,22 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             && [mode, run.mode].some(value => ['compose', 'rewrite'].includes(value))) return;
         let total = 1;
         let range = run?.range;
+        let targeted = run?.targeted || null;
         try {
             if (mode === 'continuous') total = readNumber('steps', '连续步数');
             if (mode === 'rewrite') {
+                if (!run && pendingTarget) {
+                    const check = verifyPendingTarget(pendingTarget);
+                    if (!check.ok) {
+                        pendingTarget = null;
+                        throw new Error(check.reason);
+                    }
+                    targeted = { ...pendingTarget };
+                    range = { ...pendingTarget.range };
+                } else if (targeted) {
+                    const check = verifyPendingTarget(targeted);
+                    if (!check.ok) throw new Error(check.reason);
+                }
                 range ||= readSelection(currentScene().text, manuscript());
                 if (!field('rewrite').value.trim()) {
                     field('rewrite').focus();
@@ -453,6 +548,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             scene: structuredClone(currentScene()), revision: work.contentRevision,
             firstTurn: sceneProgress(currentScene()).rotation, steps: [], live: '', task: null,
             ...range ? { range, original: text.slice(range.start, range.end) } : {},
+            ...targeted ? { targeted } : {},
         };
         run.draft = structuredClone(work);
         run.frozen = freezeWritingRun(work, view.connections);
@@ -483,6 +579,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
 
     function clear(message) {
         run = null;
+        pendingTarget = null;
         notice = message;
         showError('');
         showSteps();
@@ -523,6 +620,13 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     }
 
     function adoptRewrite() {
+        if (run.targeted) {
+            const check = verifyPendingTarget(run.targeted);
+            if (!check.ok) {
+                pendingTarget = null;
+                throw new Error(check.reason);
+            }
+        }
         const { scene, range, original, steps: [{ text }] } = run;
         const after = applyRewrite(scene.text, range, text);
         replaceSelection(after, '选区重写前', range.start, text.length);
@@ -572,7 +676,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     }
 
     return {
-        open, setWork, refresh, showConnections, handleAction, handleChange, dispose,
+        open, setWork, refresh, showConnections, handleAction, handleChange, dispose, prepareTargetedRewrite,
         /** 正在等待模型。此时服务器不接受保存，也不能切换场景。 */
         get generating() { return run?.phase === 'running'; },
         /** 还有未完成的步骤或未处理的结果。 */

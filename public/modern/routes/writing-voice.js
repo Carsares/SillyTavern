@@ -32,9 +32,34 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     let session = {};
     let error = '';
     let notice = '';
+    let boundPanel = null;
+    let panelToggleHandler = null;
 
     const panel = () => find('[data-voice="panel"]');
     const body = () => find('[data-voice="body"]');
+
+    function unbindPanel() {
+        if (boundPanel && panelToggleHandler && typeof boundPanel.removeEventListener === 'function') {
+            boundPanel.removeEventListener('toggle', panelToggleHandler);
+        }
+        boundPanel = null;
+        panelToggleHandler = null;
+    }
+
+    function bindPanel() {
+        unbindPanel();
+        const el = panel();
+        boundPanel = el || null;
+        if (boundPanel && typeof boundPanel.addEventListener === 'function') {
+            panelToggleHandler = () => {
+                if (boundPanel?.open) {
+                    renderBody();
+                    void ensureCharacters();
+                }
+            };
+            boundPanel.addEventListener('toggle', panelToggleHandler);
+        }
+    }
 
     function renderBody() {
         const host = body();
@@ -64,10 +89,11 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     }
 
     function open() {
-        const el = panel();
-        if (el) el.open = true;
-        renderBody();
-        void ensureCharacters();
+        bindPanel();
+        if (panel()?.open) {
+            renderBody();
+            void ensureCharacters();
+        }
     }
 
     function refresh() {
@@ -78,6 +104,7 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     }
 
     function reset() {
+        unbindPanel();
         session = {};
         error = '';
         notice = '';
@@ -548,11 +575,11 @@ export function createPostCreateQuirkController({ find, view, api, changed, onSa
             busy = false;
             pending = null;
             error = '';
-            view.draft = {
-                ...saved,
+            Object.assign(draft, saved, {
                 characters: draft.characters,
                 useWritingWorldInfo: draft.useWritingWorldInfo,
-            };
+            });
+            view.draft = draft;
             render();
             onSaved?.(view.draft);
             changed?.();

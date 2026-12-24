@@ -2,6 +2,7 @@ import { reviewChecks } from '../actions/writing-review.js';
 import { diffText, versionLimit } from '../actions/writing-versions.js';
 import { escapeHtml, formatDate, formatNumber } from '../core/utils.js';
 import { renderDirectorConnections } from './writing-director.js';
+import { renderDeslopPanel } from './writing-deslop.js';
 
 export const reviewModels = [['review', '审稿与复检'], ['revise', '局部返修'], ['polish', '润色']];
 const statuses = { pass: '通过', fail: '需修改', uncertain: '待作者确认' };
@@ -86,6 +87,7 @@ export function renderReview() {
                     <button type="button" class="secondary-button" data-review-action="discard"></button>
                 </div>
             </section>
+            ${renderDeslopPanel()}
             <details class="writing-audit-more" open>
                 <summary>历史版本 <span class="writing-muted" data-review="count"></span></summary>
                 <div class="writing-details">

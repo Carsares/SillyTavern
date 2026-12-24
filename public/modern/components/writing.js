@@ -11,6 +11,8 @@ import { renderBridgeLauncher } from './writing-bridge.js';
 import { renderMatrix } from './writing-matrix.js';
 import { renderBasicOption, renderWorldInfoOptions } from './writing-rebind.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
+import { renderBridgeStarterSlot, renderVoicePanel } from './writing-voice.js';
+import { groupScenesByChapter } from '../actions/writing-chapter.js';
 
 const backButton = `
     <button type="button" class="secondary-button" data-writing-action="back">
@@ -134,6 +136,7 @@ export function renderNewWork(work, { pageHead }) {
                     </div>
                 </details>
             </section>
+            ${renderBridgeStarterSlot()}
             ${renderSourcePickers()}
             <section class="panel writing-launch">
                 ${renderBasicOption('data-writing-field', Boolean(work.basicCharactersOnly))}
@@ -153,11 +156,24 @@ export function renderNewWork(work, { pageHead }) {
 }
 
 export function renderScenes({ scenes, activeSceneId }) {
-    return scenes.map((scene, index) => `
+    const renderSceneButton = (scene, index) => `
         <button type="button" data-writing-scene="${escapeHtml(scene.id)}" aria-current="${activeSceneId === scene.id}" class="resource-row">
             <span>${index + 1}</span>
             <strong>${escapeHtml(scene.title || '未命名场景')}</strong>
-        </button>`).join('');
+        </button>`;
+    const { hasChapters, groups } = groupScenesByChapter(scenes);
+    if (!hasChapters) {
+        return scenes.map((scene, index) => renderSceneButton(scene, index)).join('');
+    }
+    return groups.map(group => {
+        const buttons = group.scenes.map(({ scene, index }) => renderSceneButton(scene, index)).join('');
+        if (!group.chapterTitle) return buttons;
+        return `
+            <details class="writing-chapter-group" open>
+                <summary class="writing-chapter-summary">${escapeHtml(group.chapterTitle)}</summary>
+                <div class="writing-chapter-scenes">${buttons}</div>
+            </details>`;
+    }).join('');
 }
 
 export function renderEditor(work, notices) {
@@ -194,6 +210,7 @@ export function renderEditor(work, notices) {
                 <pre class="writing-context-text" data-writing-recovery></pre>
             </details>
         </div>
+        <div data-post-quirk="slot"></div>
         <div class="writing-editor">
             <section class="panel writing-toc">
                 <div class="panel-header">
@@ -202,11 +219,13 @@ export function renderEditor(work, notices) {
                         <i class="fa-solid fa-plus" aria-hidden="true"></i> 新增场景
                     </button>
                 </div>
+                <label class="writing-check writing-toc-carry"><input type="checkbox" data-writing-field="carryProgress"><span>承接上一场状态</span></label>
                 <div class="writing-scenes" data-writing-scenes></div>
             </section>
             <section class="panel writing-manuscript" aria-label="场景编辑">
                 <div class="writing-scene-head">
                     <input class="text-input" type="text" data-writing-field="sceneTitle" aria-label="场景标题" placeholder="场景标题">
+                    <input class="text-input writing-chapter-input" type="text" data-writing-field="chapterTitle" aria-label="章标题（可选）" placeholder="章标题（章首可选）" maxlength="128">
                     <span class="writing-muted" data-writing-length></span>
                 </div>
                 <textarea data-writing-field="text" aria-label="场景正文" placeholder="在这里写下这个场景…" spellcheck="false"></textarea>
@@ -258,6 +277,7 @@ export function renderEditor(work, notices) {
                         <div class="writing-details writing-context">${renderContextPanel()}</div>
                     </details>
                     ${renderExtract()}
+                    <div data-writing-voice-slot>${renderVoicePanel()}</div>
                     <div data-writing-bridge-slot>${renderBridgeLauncher({ collapsible: true })}</div>
                     <div data-writing-matrix-slot>${renderMatrix()}</div>
                 </div>

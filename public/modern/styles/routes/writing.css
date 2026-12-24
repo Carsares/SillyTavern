@@ -179,7 +179,7 @@
 }
 
 .writing-pickers {
-    grid-row: 1 / 3;
+    grid-row: 1 / span 3;
     grid-column: 2;
 }
 
@@ -454,9 +454,9 @@ html:has(.writing-editor) {
 
 .writing-scene-head {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(130px, 0.55fr) auto;
     align-items: center;
-    gap: 12px;
+    gap: 8px 12px;
     margin: 0 18px;
     padding: 10px 0;
     border-bottom: 1px solid var(--border);
@@ -466,6 +466,17 @@ html:has(.writing-editor) {
     border-color: transparent;
     font-weight: 700;
     font-size: 18px;
+}
+
+.writing-scene-head .writing-chapter-input {
+    font-weight: 500;
+    font-size: 13px;
+    color: var(--text-muted);
+    padding-block: 6px;
+}
+
+.writing-scene-head .writing-chapter-input:focus {
+    color: var(--text);
 }
 
 .writing-scene-head .text-input:hover {
@@ -837,10 +848,21 @@ html:has(.writing-editor) {
         max-height: none;
     }
 
+    .writing-scenes:has(.writing-chapter-group) {
+        display: grid;
+        max-height: 220px;
+        overflow: auto;
+    }
+
     .writing-scenes .resource-row {
         flex: none;
         width: auto;
         max-width: 190px;
+    }
+
+    .writing-scenes:has(.writing-chapter-group) .resource-row {
+        width: 100%;
+        max-width: none;
     }
 
     .writing-manuscript {
@@ -848,8 +870,15 @@ html:has(.writing-editor) {
     }
 
     .writing-scene-head {
+        grid-template-columns: minmax(0, 1fr) auto;
         margin: 0 10px;
         padding: 6px 0;
+        gap: 6px 8px;
+    }
+
+    .writing-scene-head .writing-chapter-input {
+        grid-column: 1 / -1;
+        order: 3;
     }
 
     .writing-manuscript textarea {
@@ -1493,4 +1522,220 @@ html:has(.writing-editor) {
 [data-research="wiki-lang-wrap"] {
     min-width: 0;
     max-width: 100%;
+}
+
+/* Wave 4 Stage 3A: Chapter TOC, Voice, Bridge Starter, Post-Create Quirk, Deslop & Branch Compare */
+.writing-toc-carry {
+    margin: 0 0 8px;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.writing-chapter-group {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-chapter-group[open] > .writing-chapter-summary {
+    margin-bottom: 4px;
+}
+
+.writing-chapter-summary {
+    padding: 4px 6px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 640;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.writing-chapter-summary:hover {
+    background: var(--surface-muted);
+    color: var(--text);
+}
+
+.writing-chapter-scenes {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding-left: 8px;
+    border-left: 2px solid var(--border);
+}
+
+.writing-workspace .checkbox-label {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+    min-width: 0;
+}
+
+.writing-workspace .checkbox-label input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 2px 0 0;
+    accent-color: var(--accent);
+}
+
+[data-writing-voice-slot] {
+    min-width: 0;
+    max-width: 100%;
+    margin-top: 14px;
+}
+
+.writing-voice-chips,
+.writing-allow-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.writing-voice-chips .writing-kind,
+.writing-allow-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-voice-chips .writing-link,
+.writing-allow-chip button {
+    padding: 0 2px;
+    line-height: 1;
+    font-size: 14px;
+}
+
+[data-starter="panel"] {
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-starter="panel"][hidden],
+[data-post-quirk="slot"]:empty {
+    display: none;
+}
+
+.writing-starter-preview,
+[data-starter="preview"] {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-banner,
+.writing-post-quirk-banner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 12px 14px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-banner p,
+.writing-post-quirk-banner p {
+    margin: 0;
+}
+
+.writing-banner .row-actions,
+.writing-post-quirk-banner .row-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.writing-deslop-panel {
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-deslop-panel .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-deslop-preview,
+.writing-deslop-preview-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-deslop-preview[hidden] {
+    display: none;
+}
+
+.writing-deslop-preview mark,
+.writing-deslop-mark {
+    padding: 0 3px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--warning) 28%, var(--surface));
+    color: var(--text);
+    border-bottom: 2px solid var(--warning);
+}
+
+[data-theme="dark"] .writing-deslop-preview mark,
+[data-theme="dark"] .writing-deslop-mark {
+    background: color-mix(in srgb, var(--warning) 36%, var(--surface));
+    color: var(--text);
+    border-bottom: 2px solid var(--warning);
+}
+
+.writing-branch-compare {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-branch-compare-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-branch-compare-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+@media (min-width: 720px) {
+    .writing-branch-compare-list {
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    }
+}
+
+@media (max-width: 719px) {
+    .writing-branch-compare-list {
+        grid-template-columns: minmax(0, 1fr) !important;
+    }
 }
