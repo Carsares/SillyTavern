@@ -1062,6 +1062,17 @@ describe('RB2: strict receipt response validation', () => {
         ['notices contains >512 char string', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: ['x'.repeat(513)] })],
         ['notices contains control char', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: ['notice\0bad'] })],
         ['notices exceeds 64-item cap', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: Array.from({ length: 65 }, (_, i) => `Notice ${i}`) })],
+        ['importedCharacterId exceeds 255-char cap (256 chars)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 'c'.repeat(256) })],
+        ['importedWorldbookIds contains 256-char id', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['w'.repeat(256)] })],
+        ['skippedIds contains 256-char id', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: [`worldbook:${'s'.repeat(246)}`] })],
+        ['importedCharacterId has leading space', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: ' Astra.png' })],
+        ['importedCharacterId has trailing space', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 'Astra.png ' })],
+        ['importedWorldbookIds has leading space', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: [' Astra'] })],
+        ['importedWorldbookIds has trailing space', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['Astra '] })],
+        ['unknown top-level key on receipt', reqId => ({ ...makeReceiptPayload({ clientRequestId: reqId }), unexpectedTopLevel: true })],
+        ['unknown nested key on reusedIds', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: null, worldbooks: [], extra: 1 } })],
+        ['unknown nested key on createdIds', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: null, worldbooks: [], extra: 1 } })],
+        ['unknown nested key on recommendedWorkOptions', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: true, useWritingWorldInfo: false, basicCharactersOnly: false, extra: true } })],
     ];
 
     test('validateBridgeReceiptResponse accepts valid receipts matching exact backend schema', () => {
@@ -1071,6 +1082,18 @@ describe('RB2: strict receipt response validation', () => {
             clientRequestId: reqId,
         });
         assert.equal(validateBridgeReceiptResponse(validFull, reqId), validFull);
+
+        const maxLenId = 'x'.repeat(255);
+        const validMaxBoundary = makeReceiptPayload({
+            receiptId: 'rcpt_0123456789abcdef01234567',
+            clientRequestId: reqId,
+            importedCharacterId: maxLenId,
+            importedWorldbookIds: [maxLenId],
+            reusedIds: { character: null, worldbooks: [maxLenId] },
+            createdIds: { character: maxLenId, worldbooks: [] },
+            skippedIds: [`worldbook:${'s'.repeat(245)}`],
+        });
+        assert.equal(validateBridgeReceiptResponse(validMaxBoundary, reqId), validMaxBoundary);
 
         const validBooksOnly = makeReceiptPayload({
             receiptId: `rcpt_${'f'.repeat(24)}`,

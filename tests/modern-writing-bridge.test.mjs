@@ -25,6 +25,7 @@ import {
     createBridgeState,
     embedCharacterCardPng,
     ensureBridgeRecovered,
+    isSafeReceiptId,
     normalizeCollisionKey,
     parseBridgeOptionsHeader,
     parseStrictJson,
@@ -33,6 +34,7 @@ import {
     sanitizeBridgeName,
     validateAndCleanAvatar,
     validateBridgeBundle,
+    validateSanitizedReceiptRecord,
 } from '../src/conversation/workspace/bridge.js';
 
 const DEFAULT_WAVE3_MANIFEST_PATH = '/tmp/wave3-bridge-contract/manifest.json';
@@ -2706,5 +2708,206 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.equal(commitRes.status, 409);
         assert.equal(commitRes.json?.error?.code, 'bridge-recovery-pending');
         assert.deepEqual(fs.readdirSync(dirs.characters), []);
+    });
+
+    test('RB2 parity: isSafeReceiptId and validateSanitizedReceiptRecord enforce exact 1..255 length and reject surrounding whitespace', () => {
+        const id255 = 'a'.repeat(255);
+        const id256 = 'a'.repeat(256);
+
+        assert.equal(isSafeReceiptId(id255), true);
+        assert.equal(isSafeReceiptId(id256), false);
+        assert.equal(isSafeReceiptId(''), false);
+        assert.equal(isSafeReceiptId(' Astra'), false);
+        assert.equal(isSafeReceiptId('Astra '), false);
+        assert.equal(isSafeReceiptId(' Astra '), false);
+        assert.equal(isSafeReceiptId('\tAstra'), false);
+        assert.equal(isSafeReceiptId('Astra\n'), false);
+        assert.equal(isSafeReceiptId('Astra\u0000'), false);
+        assert.equal(isSafeReceiptId('../Astra'), false);
+        assert.equal(isSafeReceiptId('a/b'), false);
+        assert.equal(isSafeReceiptId('a\\b'), false);
+
+        const makeRecord = (responseOverrides = {}) => ({
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            receiptId: 'rcpt_0123456789abcdef01234567',
+            clientRequestId: 'req-rb2-parity-001',
+            committedAt: '2026-12-24T00:00:00.000Z',
+            sessionBinding: 'a'.repeat(64),
+            planDigest: 'b'.repeat(64),
+            tokenHash: 'c'.repeat(64),
+            submittedFingerprint: 'd'.repeat(64),
+            response: {
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                receiptId: 'rcpt_0123456789abcdef01234567',
+                clientRequestId: 'req-rb2-parity-001',
+                importedCharacterId: id255,
+                importedWorldbookIds: [id255],
+                reusedIds: { character: null, worldbooks: [] },
+                createdIds: { character: id255, worldbooks: [id255] },
+                skippedIds: [`worldbook:${'w'.repeat(245)}`],
+                recommendedWorkOptions: {
+                    useWritingTiming: false,
+                    useWritingWorldInfo: false,
+                    basicCharactersOnly: false,
+                },
+                notices: [],
+                ...responseOverrides,
+            },
+        });
+
+        // Exact 255-char identifiers pass
+        assert.notEqual(validateSanitizedReceiptRecord(makeRecord()), null);
+
+        // 256-char identifiers rejected across all receipt ID fields
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ importedCharacterId: id256 })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ importedWorldbookIds: [id256] })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ reusedIds: { character: id256, worldbooks: [] } })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ createdIds: { character: null, worldbooks: [id256] } })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ skippedIds: [`worldbook:${'w'.repeat(246)}`] })), null);
+
+        // Surrounding whitespace rejected across receipt ID fields
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ importedCharacterId: ' Astra.png' })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ importedCharacterId: 'Astra.png ' })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ importedWorldbookIds: [' Astra'] })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ reusedIds: { character: null, worldbooks: [' Astra'] } })), null);
+        assert.equal(validateSanitizedReceiptRecord(makeRecord({ skippedIds: [' character:Astra'] })), null);
+    });
+
+    test('RB2 parity: semantically identical existing local worldbook or character with leading space is treated as local-exists conflict and rename commits cleanly', async t => {
+        const dirs = makeTempUserDirs(t);
+        const bookBundle = makeMinimalLorebookBundle([makeEntry()], {
+            linkedLorebooks: [
+                {
+                    id: 'book-astra',
+                    name: 'Astra',
+                    scan_depth: 4,
+                    token_budget: 2048,
+                    recursive_scanning: false,
+                    entries: [makeEntry()],
+                },
+            ],
+        });
+        const rawBook = Buffer.from(JSON.stringify(bookBundle), 'utf8');
+
+        // Obtain the exact semantically identical ST worldbook bytes from a clean plan
+        const cleanBookPlan = planBridgeImport(rawBook, dirs);
+        assert.equal(cleanBookPlan.books[0].status, 'create');
+        const identicalWorldBytes = cleanBookPlan.plan.filesToWrite[0].bytes;
+
+        // Place semantically identical worldbook under an unsafe filename with leading space
+        fs.writeFileSync(path.join(dirs.worlds, ' Astra.json'), identicalWorldBytes);
+
+        // Planning must NOT allow identical reuse of ' Astra'
+        const conflictPlan = planBridgeImport(rawBook, dirs);
+        assert.equal(conflictPlan.canCommit, false);
+        assert.equal(conflictPlan.blockReason, 'unresolved-conflicts');
+        assert.equal(conflictPlan.books[0].status, 'conflict');
+        assert.equal(conflictPlan.books[0].conflictType, 'local-exists');
+        assert.equal(conflictPlan.books[0].existingName, ' Astra');
+        assert.equal(conflictPlan.conflicts.length, 1);
+        assert.deepEqual(conflictPlan.conflicts[0], {
+            kind: 'worldbook',
+            key: 'linked:0',
+            originalName: 'Astra',
+            targetName: 'Astra',
+            conflictType: 'local-exists',
+            existingName: ' Astra',
+        });
+
+        // Choosing rename commits cleanly through HTTP router with a strictly valid receipt
+        const app = express();
+        app.use((req, _res, next) => {
+            req.user = { profile: { handle: 'alice' }, directories: dirs };
+            req.session = { handle: 'alice', csrfToken: 'rb2-rename-csrf' };
+            next();
+        });
+        app.use('/bridge', createBridgeRouter({}, { bridgeState: createBridgeState() }));
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        t.after(() => new Promise(resolve => server.close(resolve)));
+        const port = server.address().port;
+
+        const reqJson = ({ urlPath, body, extraHeaders = {} }) => new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: '127.0.0.1',
+                port,
+                method: 'POST',
+                path: urlPath,
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(Buffer.byteLength(body)),
+                    ...extraHeaders,
+                },
+            }, res => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json = null;
+                    try { json = JSON.parse(text); } catch { /* ignore */ }
+                    resolve({ status: res.statusCode, json, text });
+                });
+            });
+            req.on('error', reject);
+            req.write(body);
+            req.end();
+        });
+
+        const renameDecisions = { books: { 'linked:0': { action: 'rename', targetName: 'Astra Renamed' } } };
+        const prev = await reqJson({
+            urlPath: '/bridge/preview',
+            body: rawBook,
+            extraHeaders: {
+                'X-Bridge-Options': Buffer.from(JSON.stringify({ decisions: renameDecisions }), 'utf8').toString('base64'),
+            },
+        });
+        assert.equal(prev.status, 200);
+        assert.equal(prev.json.canCommit, true);
+        assert.equal(prev.json.books[0].status, 'create');
+        assert.equal(prev.json.books[0].finalName, 'Astra Renamed');
+
+        const commitRes = await reqJson({
+            urlPath: '/bridge/commit',
+            body: JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: 'rb2-rename-commit-1',
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            }),
+        });
+        assert.equal(commitRes.status, 200);
+        assert.deepEqual(commitRes.json.importedWorldbookIds, ['Astra Renamed']);
+        assert.deepEqual(commitRes.json.createdIds, { character: null, worldbooks: ['Astra Renamed'] });
+        assert.deepEqual(commitRes.json.reusedIds, { character: null, worldbooks: [] });
+        assert.equal(fs.existsSync(path.join(dirs.worlds, ' Astra.json')), true);
+        assert.equal(fs.existsSync(path.join(dirs.worlds, 'Astra Renamed.json')), true);
+
+        // Same check for character card with leading space (' Astra.png')
+        const charDirs = makeTempUserDirs(t);
+        const charBundle = makeMinimalCharacterBundle();
+        charBundle.character.data.name = 'Astra';
+        const rawChar = Buffer.from(JSON.stringify(charBundle), 'utf8');
+        const cleanCharPlan = planBridgeImport(rawChar, charDirs);
+        assert.equal(cleanCharPlan.character.status, 'create');
+        fs.writeFileSync(path.join(charDirs.characters, ' Astra.png'), cleanCharPlan.plan.filesToWrite[0].bytes);
+
+        const charConflictPlan = planBridgeImport(rawChar, charDirs);
+        assert.equal(charConflictPlan.canCommit, false);
+        assert.equal(charConflictPlan.blockReason, 'unresolved-conflicts');
+        assert.equal(charConflictPlan.character.status, 'conflict');
+        assert.equal(charConflictPlan.character.conflictType, 'local-exists');
+        assert.equal(charConflictPlan.character.existingFilename, ' Astra.png');
+        assert.deepEqual(charConflictPlan.conflicts[0], {
+            kind: 'character',
+            key: 'character',
+            originalName: 'Astra',
+            targetName: 'Astra',
+            conflictType: 'local-exists',
+            existingName: ' Astra',
+        });
     });
 });

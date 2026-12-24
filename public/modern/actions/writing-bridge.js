@@ -306,10 +306,34 @@ const MAX_RECEIPT_BOOKS = 32;
 const MAX_RECEIPT_SKIPPED_IDS = MAX_RECEIPT_BOOKS + 1;
 const MAX_RECEIPT_NOTICES = 64;
 const MAX_RECEIPT_NOTICE_LENGTH = 512;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_RECEIPT_RESPONSE_KEYS = new Set([
+    'schemaVersion',
+    'receiptId',
+    'clientRequestId',
+    'importedCharacterId',
+    'importedWorldbookIds',
+    'reusedIds',
+    'createdIds',
+    'skippedIds',
+    'recommendedWorkOptions',
+    'notices',
+]);
+const ALLOWED_RECEIPT_ID_GROUP_KEYS = new Set(['character', 'worldbooks']);
+const ALLOWED_RECOMMENDED_OPTIONS_KEYS = new Set(['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly']);
 const RECOMMENDED_WORK_OPTION_FLAGS = ['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly'];
 
 function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+        && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+function hasOnlyAllowedKeys(obj, allowedSet) {
+    if (!isPlainObject(obj)) return false;
+    for (const key of Object.keys(obj)) {
+        if (FORBIDDEN_KEYS.has(key) || !allowedSet.has(key)) return false;
+    }
+    return true;
 }
 
 function isSafeReceiptIdValue(value) {
@@ -329,13 +353,15 @@ function isSafeReceiptIdArray(value, maxLength) {
 }
 
 function isReceiptIdSummary(value) {
-    return isPlainObject(value)
+    return hasOnlyAllowedKeys(value, ALLOWED_RECEIPT_ID_GROUP_KEYS)
+        && Object.hasOwn(value, 'character')
+        && Object.hasOwn(value, 'worldbooks')
         && (value.character === null || isSafeReceiptIdValue(value.character))
         && isSafeReceiptIdArray(value.worldbooks, MAX_RECEIPT_BOOKS);
 }
 
 function isValidRecommendedWorkOptions(value) {
-    if (!isPlainObject(value)) return false;
+    if (!hasOnlyAllowedKeys(value, ALLOWED_RECOMMENDED_OPTIONS_KEYS)) return false;
     for (const key of RECOMMENDED_WORK_OPTION_FLAGS) {
         if (!Object.hasOwn(value, key) || typeof value[key] !== 'boolean') {
             return false;
@@ -364,8 +390,7 @@ function isValidReceiptNotices(value) {
  * @param {string} expectedClientRequestId
  */
 export function validateBridgeReceiptResponse(payload, expectedClientRequestId) {
-    const valid = isPlainObject(payload)
-        && !Object.hasOwn(payload, 'error')
+    const valid = hasOnlyAllowedKeys(payload, ALLOWED_RECEIPT_RESPONSE_KEYS)
         && payload.schemaVersion === 1
         && typeof payload.receiptId === 'string'
         && RECEIPT_ID_PATTERN.test(payload.receiptId)

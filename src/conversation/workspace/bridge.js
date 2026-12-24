@@ -1942,7 +1942,7 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
                     conflictType,
                     existingName,
                 });
-            } else if (existingLocal.digest && existingLocal.digest === book.semanticSha256) {
+            } else if (existingLocal.digest && existingLocal.digest === book.semanticSha256 && isSafeReceiptId(existingLocal.baseName)) {
                 status = 'identical';
                 finalName = existingLocal.baseName;
                 claimedBookKeys.set(ck, { bookKey: book.bookKey, semanticSha256: book.semanticSha256, finalName });
@@ -2137,7 +2137,7 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
                         conflictType,
                         existingName: existingChar.baseName,
                     });
-                } else if (existingChar.digest && existingChar.digest === charSemanticSha256) {
+                } else if (existingChar.digest && existingChar.digest === charSemanticSha256 && isSafeReceiptId(existingChar.filename)) {
                     status = 'identical';
                     finalFilename = existingChar.filename;
                 } else {
@@ -2503,12 +2503,17 @@ function hasOnlyAllowedKeys(obj, allowedSet) {
     return true;
 }
 
-function isSafeReceiptIdValue(value) {
-    if (typeof value !== 'string' || !value || value.length > 256) return false;
+export const MAX_RECEIPT_ID_LEN = 255;
+
+export function isSafeReceiptId(value) {
+    if (typeof value !== 'string' || value.length < 1 || value.length > MAX_RECEIPT_ID_LEN) return false;
+    if (value.trim() !== value) return false;
     if (CONTROL_CHAR_RE.test(value)) return false;
     if (value.includes('/') || value.includes('\\') || value.includes('..')) return false;
     return true;
 }
+
+const isSafeReceiptIdValue = isSafeReceiptId;
 
 function isAllowedReceiptNotice(value) {
     if (typeof value !== 'string' || !value || value.length > 512) return false;
@@ -2561,7 +2566,7 @@ function computePlanDigest(tokenRecord) {
     }));
 }
 
-function validateSanitizedReceiptRecord(raw) {
+export function validateSanitizedReceiptRecord(raw) {
     if (!hasOnlyAllowedKeys(raw, ALLOWED_RECEIPT_RECORD_KEYS)) return null;
     if (raw.schemaVersion !== BRIDGE_SCHEMA_VERSION) return null;
     if (typeof raw.receiptId !== 'string' || !RECEIPT_ID_RE.test(raw.receiptId)) return null;
