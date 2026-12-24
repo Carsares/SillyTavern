@@ -1,4 +1,4 @@
-import { searchProviders, sourceUrl } from '../actions/writing.js';
+import { keyedSearchProviders, searchProviders, sourceUrl } from '../actions/writing.js';
 import { disclosureWarning, factLimit, groupFacts, progressEntries, sceneLabel, sceneSource } from '../actions/writing-ledger.js';
 import { privateHints } from '../actions/writing-questions.js';
 import {
@@ -8,6 +8,20 @@ import { createHints } from './writing-hints.js';
 import { createQuestions } from './writing-questions.js';
 
 const fullMessage = `条目已达 ${factLimit} 条，请整理后再添加。`;
+
+function wikiErrorMessage(error) {
+    let problem;
+    try { problem = JSON.parse(error?.body)?.error; } catch { /* 非 JSON 或网络错误。 */ }
+    if (problem?.code === 'wiki-disabled-without-csrf') return '未开启 CSRF 保护时禁用公开百科搜索，可手填待确认条目。';
+    if (error?.status === 403) return '当前请求未通过同源或安全校验，公开百科搜索已拒绝。';
+    if (error?.status === 400) return '公开问题格式无效或过长（最多 200 字，不能含控制字符），请修改后重试。';
+    if (error?.status === 413) return '请求体超过大小限制，请精简问题后重试。';
+    if (error?.status === 415) return '请求格式不受支持，请刷新页面后重试。';
+    if (error?.status === 429) return '公开百科搜索过于频繁或并发已满，请稍后再试。';
+    if (error?.status === 502) return '公开百科服务暂时不可用或返回异常，请稍后重试或手填待确认条目。';
+    if (error?.name === 'TimeoutError') return '公开百科搜索超时，请稍后重试或手填待确认条目。';
+    return '公开百科搜索失败，请检查网络或稍后重试，也可手填待确认条目。';
+}
 
 // 编辑中的单条资料先留在表单里。加入作品后才和正文共用保存、冲突保护和审修过期检查。
 export function createResearch({ find, api, view, changed, pendingChanged, locked = () => '' }) {
@@ -21,6 +35,10 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     let results = [];
     let loading = false;
     let undo = null;
+    let searchAbort = null;
+    let searchSeq = 0;
+    let keySaving = false;
+    let branchId = '';
     const hints = createHints({ find, view, listed: id => questions.listed(id) });
     const questions = createQuestions({ find, api, view, locked, pendingChanged, fillQuery, record: recordQuestion, ignore: hints.ignore });
     const facts = () => work.writing.research?.facts || [];
@@ -37,9 +55,39 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         pendingChanged();
     }
 
+    function showSearchProvider() {
+        const isWiki = field('provider').value === 'wiki';
+        const langWrap = part('wiki-lang-wrap');
+        if (langWrap) langWrap.hidden = !isWiki;
+        button('key').hidden = isWiki;
+        const note = part('search-key-note');
+        if (note) {
+            note.textContent = isWiki
+                ? '公开百科免密钥，仅发送手工确认的公开问题；命中作品隐私词时直接阻断。'
+                : '使用当前账号已激活的搜索密钥。没有密钥也可手填条目。';
+        }
+    }
+
+    function abortSearch(clear = true) {
+        searchSeq++;
+        if (searchAbort) {
+            searchAbort.abort();
+            searchAbort = null;
+        }
+        if (work && !keySaving) {
+            button('search').disabled = false;
+            button('key').disabled = false;
+        }
+        if (clear) clearResults();
+    }
+
     function reset() {
+        const hadWork = Boolean(work);
         if (work) field('secret').value = '';
+        keySaving = false;
+        abortSearch(hadWork);
         work = null;
+        branchId = '';
         results = [];
         editing = '';
         loading = false;
@@ -158,7 +206,13 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
 
     function refresh() {
         if (!work) return;
+        const nextBranchId = work.writing.timeline?.id || '';
+        if (nextBranchId !== branchId) {
+            branchId = nextBranchId;
+            abortSearch(true);
+        }
         showMode();
+        showSearchProvider();
         field('brief').value = work.writing.research?.publicBrief || '';
         showOriginals(field('overrides').value);
         showScene();
@@ -166,15 +220,28 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     }
 
     function open() {
+        if (work && work !== view.draft) {
+            abortSearch(true);
+            work = null;
+        }
         if (!work) {
+            abortSearch(false);
             work = view.draft;
+            branchId = work.writing.timeline?.id || '';
             const secret = field('secret');
             dialog().addEventListener('close', () => { secret.value = ''; });
             showAccessFilter();
+            showSearchProvider();
             questions.setWork(work);
             refresh();
             showChoices();
         } else {
+            const nextBranchId = work.writing.timeline?.id || '';
+            if (nextBranchId !== branchId) {
+                branchId = nextBranchId;
+                abortSearch(true);
+            }
+            showSearchProvider();
             showScene();
             questions.showConnections();
         }
@@ -276,9 +343,9 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     // 只填入，不搜索。是否发送始终由作者点「搜索」决定。
     function fillQuery(question) {
         const input = field('query');
-        if (input.disabled) return false;
+        if (keySaving || Boolean(searchAbort) || input.disabled) return false;
         input.value = question;
-        clearResults();
+        abortSearch(true);
         input.closest('details').open = true;
         input.focus();
         return true;
@@ -286,8 +353,9 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
 
     function clearResults() {
         results = [];
-        part('results').replaceChildren();
-        part('search-status').textContent = '';
+        part('results')?.replaceChildren();
+        const status = part('search-status');
+        if (status) status.textContent = '';
     }
 
     function locate(id) {
@@ -323,8 +391,12 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
             const data = ensureResearch();
             if (name === 'brief') data.publicBrief = target.value;
             else data.strict = target.checked;
-        } else if (name === 'provider' || name === 'query') {
-            clearResults();
+        } else if (name === 'provider') {
+            showSearchProvider();
+            abortSearch(true);
+            return;
+        } else if (name === 'wiki-lang' || name === 'query') {
+            abortSearch(true);
             return;
         } else if (name !== 'secret') {
             // 改成秘密时先收回公开范围，需要公开时由作者重新选择并确认。
@@ -340,8 +412,10 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     async function request(action) {
         const target = work;
         const provider = field('provider').value;
+        const isWiki = provider === 'wiki';
         const status = part('search-status');
         const writingKey = action === 'write';
+        if (writingKey && !keyedSearchProviders.has(provider)) return;
         const input = field(writingKey ? 'secret' : 'query');
         const value = input.value.trim();
         if (!value) {
@@ -353,35 +427,77 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         if (writingKey) {
             input.value = '';
             dialog().close();
+            abortSearch(false);
+            keySaving = true;
+            const controls = [button('key'), button('search'), field('provider'), field('wiki-lang'), field('query')];
+            for (const control of controls) control.disabled = true;
+            status.textContent = '正在保存密钥…';
+            try {
+                await api.writeSearchKey(provider, value);
+                if (target === work) status.textContent = `已激活当前账号的 ${searchProviders.get(provider)} 搜索密钥。`;
+            } catch {
+                if (target === work) status.textContent = '未确认密钥是否保存，请先核对当前账号设置。';
+            } finally {
+                if (target === work) {
+                    keySaving = false;
+                    for (const control of controls) control.disabled = false;
+                }
+            }
+            return;
+        }
+
+        if (isWiki) {
+            const hasSourceCharacters = (target.writing.sources?.characterIds?.length || 0) > 0;
+            if (hasSourceCharacters && !Array.isArray(target.characters)) {
+                status.textContent = '角色名称尚未加载，无法安全核对隐私，请先重试读取角色。';
+                return;
+            }
+            const hints = privateHints(value, target, { includeLinkedFacts: true });
+            if (hints.length) {
+                status.textContent = `已阻断公开百科搜索：问题含有${hints.join('、')}，请改写为不含作品隐私的通用问题。`;
+                return;
+            }
         } else {
             const hints = privateHints(value, target);
             if (hints.length && !window.confirm(`问题含有${hints.join('、')}，将发送给 ${searchProviders.get(provider)}。确定公开搜索吗？`)) {
                 status.textContent = '尚未搜索，可先改写问题。';
                 return;
             }
-            clearResults();
         }
-        const controls = [button('key'), button('search'), field('provider'), field('query')];
-        for (const control of controls) control.disabled = true;
-        status.textContent = writingKey ? '正在保存密钥…' : '正在搜索…';
+
+        abortSearch(true);
+        const seq = ++searchSeq;
+        const controller = new AbortController();
+        searchAbort = controller;
+        button('search').disabled = true;
+        button('key').disabled = true;
+        status.textContent = '正在搜索…';
         try {
-            if (writingKey) {
-                await api.writeSearchKey(provider, value);
-                if (target === work) status.textContent = `已激活当前账号的 ${searchProviders.get(provider)} 搜索密钥。`;
-            } else {
-                const items = await api.searchResearch(provider, value);
-                if (target !== work) return;
-                results = items;
-                part('results').innerHTML = renderResults(items);
-                status.textContent = items.length ? '摘录未经核实。日期为检索时间，记录后仍需确认。' : '未找到可核实的结果，可手填待确认条目。';
-            }
+            const lang = isWiki ? (field('wiki-lang').value || 'zh') : undefined;
+            const items = await api.searchResearch(
+                provider,
+                value,
+                isWiki ? { lang, signal: controller.signal } : { signal: controller.signal },
+            );
+            if (target !== work || seq !== searchSeq || controller.signal.aborted) return;
+            results = items;
+            part('results').innerHTML = renderResults(items);
+            status.textContent = items.length ? '摘录未经核实。日期为检索时间，记录后仍需确认。' : '未找到可核实的结果，可手填待确认条目。';
         } catch (error) {
-            if (target !== work) return;
-            status.textContent = writingKey ? '未确认密钥是否保存，请先核对当前账号设置。'
-                : error.status === 400 ? `未找到 ${searchProviders.get(provider)} 密钥，请点「配置搜索密钥」或手填条目。`
+            if (target !== work || seq !== searchSeq || controller.signal.aborted || error?.name === 'AbortError') return;
+            status.textContent = isWiki
+                ? wikiErrorMessage(error)
+                : error?.status === 400
+                    ? `未找到 ${searchProviders.get(provider)} 密钥，请点「配置搜索密钥」或手填条目。`
                     : '搜索失败，请检查网络与账号密钥，或手填待确认条目。';
         } finally {
-            if (target === work) for (const control of controls) control.disabled = false;
+            if (target === work && seq === searchSeq) {
+                searchAbort = null;
+                if (!keySaving) {
+                    button('search').disabled = false;
+                    button('key').disabled = false;
+                }
+            }
         }
     }
 
@@ -420,6 +536,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
             if (action === 'undo') restore();
             else collect(id);
         } else if (action === 'key') {
+            if (!keyedSearchProviders.has(field('provider').value)) return;
             field('secret').value = '';
             part('key-title').textContent = `${searchProviders.get(field('provider').value)} 搜索密钥`;
             dialog().showModal();
@@ -429,6 +546,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         } else if (action === 'search' || action === 'write') {
             return request(action);
         } else if (action === 'record' && results[id]) {
+            if (target.disabled) return;
             if (facts().length >= factLimit) {
                 part('search-status').textContent = fullMessage;
                 return;

@@ -15,7 +15,18 @@ export const writingKinds = new Map([
     ['continuation', '续写'],
 ]);
 
-export const searchProviders = new Map([['tavily', 'Tavily'], ['serpapi', 'SerpApi']]);
+export const searchProviders = new Map([
+    ['tavily', 'Tavily'],
+    ['serpapi', 'SerpApi'],
+    ['wiki', '公开百科（免密钥）'],
+]);
+
+export const keyedSearchProviders = new Set(['tavily', 'serpapi']);
+
+export const wikiLanguages = new Map([
+    ['zh', '中文'],
+    ['en', '英文'],
+]);
 
 export function sourceUrl(value) {
     if (typeof value !== 'string' || value.length > 2048 || !/^https?:\/\/[^\s/]+\S*$/i.test(value)) return '';
@@ -255,14 +266,19 @@ export function createWritingActions({ apiFetch }) {
     }
 
     // 搜索独立于作品和模型请求，始终只发送作者手填的问题。
-    async function searchResearch(provider, question) {
-        const query = question.trim();
+    async function searchResearch(provider, question, { lang = 'zh', signal = undefined } = {}) {
+        const query = String(question ?? '').trim();
         if (!query || !searchProviders.has(provider)) throw new Error('请选择来源并填写公开问题。');
+        const isWiki = provider === 'wiki';
+        if (isWiki && !wikiLanguages.has(lang)) throw new Error('请选择有效的百科语言。');
         const tavily = provider === 'tavily';
+        const timeoutSignal = AbortSignal.timeout(30000);
+        const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+        const body = isWiki ? { query, lang } : { query };
         const data = await apiFetch(`/api/search/${provider}`, {
-            method: 'POST', body: { query }, signal: AbortSignal.timeout(30000),
+            method: 'POST', body, signal: requestSignal,
         });
-        const results = tavily ? data?.results : data?.organic_results;
+        const results = isWiki || tavily ? data?.results : data?.organic_results;
         const at = new Date().toISOString();
         const clean = (value, limit) => {
             const text = typeof value === 'string' ? value.trim() : '';
@@ -270,15 +286,16 @@ export function createWritingActions({ apiFetch }) {
         };
         return Array.isArray(results) ? results.flatMap(item => {
             const source = clean(item?.title, 512);
-            const quote = clean(tavily ? item?.content : item?.snippet, 8000);
-            const url = sourceUrl(tavily ? item?.url : item?.link);
+            const quote = clean(isWiki ? item?.snippet : tavily ? item?.content : item?.snippet, 8000);
+            const url = sourceUrl(isWiki || tavily ? item?.url : item?.link);
             return source || quote ? [{ source, quote, url, at }] : [];
         }) : [];
     }
 
     async function writeSearchKey(provider, secret) {
-        const value = secret.trim();
-        if (!value || !searchProviders.has(provider)) throw new Error('请选择来源并填写密钥。');
+        if (!keyedSearchProviders.has(provider)) throw new Error('该搜索来源无需配置密钥。');
+        const value = String(secret ?? '').trim();
+        if (!value) throw new Error('请选择来源并填写密钥。');
         const result = await apiFetch('/api/secrets/write', {
             method: 'POST', body: { key: `api_key_${provider}`, value, activate: true }, signal: AbortSignal.timeout(30000),
         });

@@ -1,4 +1,4 @@
-import { searchProviders, sourceUrl } from '../actions/writing.js';
+import { searchProviders, sourceUrl, wikiLanguages } from '../actions/writing.js';
 import { factCategories, factTiming, groupFacts, sceneLabel } from '../actions/writing-ledger.js';
 import { escapeHtml } from '../core/utils.js';
 import { renderQuestions } from './writing-questions.js';
@@ -8,12 +8,12 @@ const kinds = new Map([['pending', '待确认'], ['canon', '原作'], ['adaptati
 const option = ([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`;
 const button = (action, label, id = '') => `<button type="button" class="secondary-button compact-button" data-research-action="${action}" data-research-id="${escapeHtml(id)}">${label}</button>`;
 
-function field(name, label, type, extra = '') {
+function field(name, label, type, extra = '', wrapAttr = '') {
     const attr = `data-research-field="${name}"`;
     const control = type === 'select' ? `<select class="select-input" ${attr}>${extra}</select>`
         : type === 'textarea' ? `<textarea class="text-input" ${attr} ${extra}></textarea>`
             : `<input class="text-input" type="${type}" ${attr} ${extra}>`;
-    return `<label class="field-label"><span>${label}</span>${control}</label>`;
+    return `<label class="field-label"${wrapAttr ? ` ${wrapAttr}` : ''}><span>${label}</span>${control}</label>`;
 }
 
 export function renderResearch() {
@@ -25,10 +25,11 @@ export function renderResearch() {
             <summary>搜索公开资料</summary>
             <div class="writing-details">
                 ${field('provider', '搜索来源', 'select', [...searchProviders].map(option).join(''))}
+                ${field('wiki-lang', '百科语言', 'select', [...wikiLanguages].map(option).join(''), 'data-research="wiki-lang-wrap" hidden')}
                 ${field('query', '公开问题', 'search', 'autocomplete="off" placeholder="仅手填可公开的问题"')}
                 <small>只向所选服务发送这里的问题，服务可能记录查询。请勿填写私密资料、文稿或密钥。</small>
                 <div class="row-actions">${button('search', '搜索')}${button('key', '配置搜索密钥')}</div>
-                <small>使用当前账号已激活的搜索密钥。没有密钥也可手填条目。</small>
+                <small data-research="search-key-note">使用当前账号已激活的搜索密钥。没有密钥也可手填条目。</small>
                 <p class="writing-director-hint" data-research="search-status" role="status"></p>
                 <ul class="writing-audit-issues" data-research="results"></ul>
             </div>

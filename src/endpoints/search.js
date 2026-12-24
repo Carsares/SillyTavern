@@ -8,6 +8,8 @@ import { trimV1 } from '../util.js';
 import { setAdditionalHeaders } from '../additional-headers.js';
 
 export const router = express.Router();
+// Note: `/api/search/wiki` is intentionally NOT mounted here; it is mounted once in
+// `src/server-main.js` before the global 500mb body parser via `createWikiRouter` (`./writing-wiki.js`).
 
 // Cosplay as Chrome
 const visitHeaders = {

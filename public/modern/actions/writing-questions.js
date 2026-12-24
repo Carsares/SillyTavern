@@ -134,7 +134,7 @@ export function localQuestions(writing) {
 const plain = value => String(value ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 
 /** 检查将要公开的问题是否带有作品信息，返回原因列表。只作提醒，不保证识别所有改写。 */
-export function privateHints(question, { title, writing, characters = [] }) {
+export function privateHints(question, { title, writing, characters = [] }, { includeLinkedFacts = false } = {}) {
     const text = plain(question);
     const mentions = value => {
         const name = plain(value);
@@ -143,9 +143,12 @@ export function privateHints(question, { title, writing, characters = [] }) {
     const { brief, research, scenes } = writing;
     const hints = [];
     if (mentions(title)) hints.push('作品标题');
-    if (characters.some(item => mentions(item.name)) || research?.aliases?.some(item => mentions(item.label))) hints.push('人物名称或称呼');
-    // 有链接的条目来自公开网页，其余设定对角色公开也不等于可以外传。
-    const facts = (research?.facts || []).filter(item => !item.url).flatMap(item => [item.text, item.quote]).map(plain);
+    if ((characters || []).some(item => mentions(item.name)) || research?.aliases?.some(item => mentions(item.label))) hints.push('人物名称或称呼');
+    // 有链接的条目来自公开网页，其余设定对角色公开也不等于可以外传；严格核对（如公开百科）可包含全部条目。
+    const facts = (research?.facts || [])
+        .filter(item => includeLinkedFacts || !item.url)
+        .flatMap(item => [item.text, item.quote])
+        .map(plain);
     const manuscript = [brief, research?.publicBrief, ...scenes.flatMap(scene => [
         scene.text, scene.memory?.text, ...Object.values(scene.progress || {}).filter(value => typeof value === 'string'),
     ])].map(plain);
