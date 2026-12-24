@@ -9,6 +9,7 @@ const MAX_TEXT = 65536;
 function source(id) {
     if (id === 'draft') return 'draft';
     if (id === 'writing:cast') return 'cast';
+    if (id === 'writing:voice') return 'voice';
     if (id === 'writing:research') return 'research';
     if (id.startsWith('writing:memory:')) return 'memory';
     if (id.startsWith('character:')) return 'character';
