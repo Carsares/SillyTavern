@@ -1,4 +1,5 @@
 import { portableWorkflow, normalizeWorkflow } from '../../../public/shared/conversation/writing-workflow.js';
+import { portableVoice } from '../../../public/shared/conversation/writing-voice.js';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { validateResource } from '../resources/index.js';
 import { CARD_MATCH_FIELDS } from '../../../public/shared/conversation/world-info/index.js';
@@ -7,6 +8,8 @@ import { check, checkWriting, checkWritingTitle, object, writingCharacters } fro
 
 const MAX_BYTES = 16 * 1024 * 1024;
 const safeId = id => typeof id === 'string' && id.trim() && !['__proto__', 'prototype', 'constructor'].includes(id);
+const factFields = ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at', 'fromSceneId', 'visibleTo', 'overrides', 'thread'];
+const sceneFields = ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions', 'publicProjections', 'chapterTitle'];
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 
 function fields(value, keys, field) {
@@ -85,7 +88,14 @@ function lines(writing) {
 // including historical lines, even when a particular field is currently inactive.
 function checkPortable(writing, exporting, books) {
     fields(writing, ['version', 'kind', 'brief', 'sources', 'scenes', 'activeSceneId', 'worldInfo',
-        'research', 'review', 'timeline', 'workflow'], 'writing');
+        'research', 'review', 'timeline', 'workflow', 'voice'], 'writing');
+    if (writing.voice !== undefined) {
+        const { voice } = writing;
+        fields(voice, ['anchor', 'quirks', 'allow'], 'writing.voice');
+        fields(voice.anchor, ['text', 'public'], 'writing.voice.anchor');
+        for (const quirk of voice.quirks) fields(quirk, ['actorId', 'text'], 'writing.voice.quirks');
+        check(voice.allow.every(item => typeof item === 'string'), 'writing.voice.allow');
+    }
     fields(writing.sources, ['characterIds', 'worldbookIds'], 'writing.sources');
     for (const key of ['characterIds', 'worldbookIds']) {
         const values = writing.sources[key];
@@ -116,12 +126,14 @@ function checkPortable(writing, exporting, books) {
         if (research !== undefined) {
             fields(research, ['aliases', 'facts', 'strict', 'publicBrief'], 'writing.research');
             for (const alias of research.aliases) fields(alias, ['actorId', 'label'], 'writing.research.aliases');
-            for (const fact of research.facts) fields(fact, ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at',
-                'fromSceneId', 'visibleTo', 'overrides'], 'writing.research.facts');
+            for (const fact of research.facts) {
+                fields(fact, factFields, 'writing.research.facts');
+                if (fact.thread !== undefined) fields(fact.thread, ['state', 'resolvedSceneId'], 'writing.research.facts.thread');
+            }
         }
         for (const scene of line.scenes) {
             checkDelay(scene.worldInfo);
-            fields(scene, ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions', 'publicProjections'], 'writing.scenes');
+            fields(scene, sceneFields, 'writing.scenes');
             for (const version of scene.versions ?? []) fields(version, ['id', 'at', 'label', 'text'], 'writing.scenes.versions');
             for (const projection of scene.publicProjections ?? []) fields(projection, ['actorId', 'text', 'publicText'], 'writing.scenes.publicProjections');
         }
@@ -143,6 +155,11 @@ function remap(writing, actors, books) {
             return [book.id + key.slice(split), { ...value, bookRevision: book.revision }];
         }));
     };
+    // A quirk is an instruction about one actor. Dropping or guessing its target would change the work silently.
+    for (const quirk of writing.voice?.quirks ?? []) {
+        check(actors.has(quirk.actorId), 'writing.voice.quirks.actorId');
+        quirk.actorId = actors.get(quirk.actorId);
+    }
     for (const line of lines(writing)) {
         clock(line.worldInfo);
         for (const alias of line.research?.aliases ?? []) alias.actorId = actors.get(alias.actorId);
@@ -184,11 +201,32 @@ function restoreLocalSlots(writing) {
     }
 }
 
+// Absent optional fields stay absent.
+function pick(value, keys) {
+    return Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+}
+
+function portableScene(scene) {
+    const data = pick(scene, sceneFields);
+    if (data.versions) data.versions = data.versions.map(item => pick(item, ['id', 'at', 'label', 'text']));
+    if (data.publicProjections) data.publicProjections = data.publicProjections.map(item => pick(item, ['actorId', 'text', 'publicText']));
+    return data;
+}
+
+function portableFact(fact) {
+    const data = pick(fact, factFields);
+    if (data.thread) data.thread = pick(data.thread, ['state', 'resolvedSceneId']);
+    return data;
+}
+
 function portableLine(line) {
     const { kind, brief, scenes, activeSceneId, worldInfo, research, review } = line;
-    const data = { kind, brief, scenes, activeSceneId };
+    const data = { kind, brief, scenes: scenes.map(portableScene), activeSceneId };
     if (worldInfo) data.worldInfo = worldInfo;
-    if (research) data.research = research;
+    if (research) {
+        const { aliases, facts, strict, publicBrief } = research;
+        data.research = { aliases: aliases.map(item => pick(item, ['actorId', 'label'])), facts: facts.map(portableFact), strict, publicBrief };
+    }
     if (review) {
         const { checks, instructions, maxRounds, polish, reviewers } = review;
         data.review = { checks, instructions, maxRounds, polish };
@@ -198,9 +236,10 @@ function portableLine(line) {
 }
 
 function portableWriting(writing) {
-    const { version, sources, timeline, workflow } = writing;
+    const { version, sources, timeline, workflow, voice } = writing;
     const result = { version, sources, ...portableLine(writing) };
     if (workflow) result.workflow = portableWorkflow(workflow);
+    if (voice) result.voice = portableVoice(voice);
     if (timeline) {
         const project = ({ data, ...metadata }) => ({ ...metadata, data: portableLine(data) });
         result.timeline = { id: timeline.id, name: timeline.name, branches: timeline.branches.map(project), checkpoints: timeline.checkpoints.map(project) };
@@ -265,6 +304,7 @@ export function importWriting(store, body) {
     validate(bundle, undefined, notices);
     const { title, writing, characters, worldbooks } = bundle;
     if (writing.workflow?.skills.length || writing.workflow?.steps.length) notices.push('含自定义技能或流程文本指令，请阅读并确认可信后再导入。');
+    if (writing.voice?.anchor.text || writing.voice?.quirks.length) notices.push('含作品文风样段或角色语癖指令，请阅读并确认可信后再导入。');
     if (body.preview) return { title, scenes: writing.scenes.length, characters: characters.length, worldbooks: worldbooks.length, notices };
     const conversation = store.createConversationWithResources(add => {
         const actors = new Map(characters.map(({ id, name, data }) => [id, add({ kind: 'character', name, data }).id]));

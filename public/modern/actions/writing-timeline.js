@@ -1,3 +1,5 @@
+import { isLegacyThread } from '../../shared/conversation/writing-voice.js';
+
 export function timelineOf(writing) {
     return writing.timeline || { id: 'main', name: '主线', branches: [], checkpoints: [] };
 }
@@ -31,7 +33,7 @@ const reservedFields = new Set([
     'version', 'sources', 'timeline', 'id', 'workId', 'conversationId', 'title', 'identity',
     'characterId', 'characterIds', 'groupId', 'worldbookIds', 'persona', 'personaId',
     'model', 'models', 'modelId', 'connection', 'connectionId', 'useWorkspaceConnection',
-    'workflow', 'workflows', 'tiers', '__proto__', 'prototype', 'constructor',
+    'workflow', 'workflows', 'tiers', 'voice', '__proto__', 'prototype', 'constructor',
 ]);
 
 // 旧作品可补齐缺失的普通扩展。身份、模型和自动化配置必须由本地稿决定。
@@ -43,8 +45,17 @@ export function keepLegacyExtensions(local, remote) {
     }
 }
 
-function snapshot(writing) {
-    return structuredClone(Object.fromEntries(Object.entries(writing).filter(([key, value]) => lineFields.has(key) && value !== undefined)));
+// 轻快照只在副本中略去场景历史版本，正文和当前稿的版本都不受影响。
+function snapshot(writing, { light = false } = {}) {
+    const data = Object.fromEntries(Object.entries(writing).filter(([key, value]) => lineFields.has(key) && value !== undefined));
+    if (light) {
+        data.scenes = data.scenes.map(scene => {
+            const copy = { ...scene };
+            delete copy.versions;
+            return copy;
+        });
+    }
+    return structuredClone(data);
 }
 
 function throughScene(writing) {
@@ -58,6 +69,10 @@ function throughScene(writing) {
         const ids = new Set(facts.map(item => item.id));
         for (const item of facts) {
             if (item.overrides && !ids.has(item.overrides)) item.overrides = '';
+            // 回收场景被截掉后，这条伏笔在新线里尚未回收。原线和旧扩展保持原样。
+            if (item.thread?.state === 'resolved' && !isLegacyThread(item.thread) && !scenes.has(item.thread.resolvedSceneId)) {
+                item.thread = { state: 'open', resolvedSceneId: '' };
+            }
         }
         data.research.facts = facts;
     }
@@ -65,7 +80,7 @@ function throughScene(writing) {
 }
 
 // 先构造并校验结果，失败时不改变原稿。非活动快照只读，重新启用时再复制。
-export function editTimeline(writing, { action, name, selected, id, at }) {
+export function editTimeline(writing, { action, name, selected, id, at, light = false }) {
     const current = timelineOf(writing);
     const { branches, checkpoints } = current;
     const timeline = { ...current };
@@ -89,7 +104,7 @@ export function editTimeline(writing, { action, name, selected, id, at }) {
         timeline.name = name;
     } else if (action === 'checkpoint') {
         if (checkpoints.length >= 24) throw new Error('最多保存 24 个检查点，请先删除不再需要的检查点。');
-        timeline.checkpoints = [...checkpoints, { id, name, at, branchId: current.id, data: snapshot(writing) }];
+        timeline.checkpoints = [...checkpoints, { id, name, at, branchId: current.id, data: snapshot(writing, { light }) }];
     } else {
         if (action !== 'switch' && branches.length >= 11) throw new Error('最多同时保留 12 条故事线，请先删除不再需要的分支。');
         const target = action === 'switch' ? branch : { id, name };

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { WRITING_TASK_TIERS } from '../../../public/shared/conversation/writing-tiers.js';
 import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
+import { isLegacyChapterTitle, isLegacyThread, isLegacyVoice, validChapterTitle, validThread, validVoice } from '../../../public/shared/conversation/writing-voice.js';
 import { FACT_CATEGORIES, reviewersError, validReviewChecks } from '../../../public/shared/conversation/writing-panel.js';
 
 export function unsupported(...fields) { throw new ProtocolError('workspace-unsupported', 'Selected workspace settings cannot be represented by this Agent adapter', 422, { fields }); }
@@ -42,7 +43,7 @@ function checkVisibility(ids, members, field) {
         && ids.every(id => members.has(id)), field);
 }
 
-function checkResearch(research, scenes, characters) {
+function checkResearch(research, sceneOrder, characters, unchanged) {
     check(object(research), 'writing.research');
     const { aliases, facts, strict, publicBrief } = research;
     check(typeof strict === 'boolean', 'writing.research.strict');
@@ -67,7 +68,10 @@ function checkResearch(research, scenes, characters) {
         const url = text(fact.url, 2048) && /^https?:\/\/[^\s/]\S*$/i.test(fact.url) && URL.parse(fact.url);
         check(fact.url === '' || url && !url.username && !url.password, 'writing.research.facts.url');
         check(timestamp(fact.at), 'writing.research.facts.at');
-        check(fact.fromSceneId === '' || scenes.has(fact.fromSceneId), 'writing.research.facts.fromSceneId');
+        check(fact.fromSceneId === '' || sceneOrder.has(fact.fromSceneId), 'writing.research.facts.fromSceneId');
+        if (fact.thread !== undefined && !(isLegacyThread(fact.thread) && unchanged(line => line.research?.facts, fact, 'thread'))) {
+            check(validThread(fact.thread, { sceneOrder, fromSceneId: fact.fromSceneId }), 'writing.research.facts.thread');
+        }
         checkVisibility(fact.visibleTo, members, 'writing.research.facts.visibleTo');
     }
     for (const fact of facts) {
@@ -148,7 +152,7 @@ function checkClock(clock, entries) {
     }
 }
 
-function checkLine(writing, { creating, characters, entries, lookup, previous, portable }) {
+function checkLine(writing, { creating, characters, entries, lookup, previous, portable, unchanged }) {
     check(object(writing), 'writing');
     checkClock(writing.worldInfo, entries);
     const members = new Set(characters.map(card => card.id));
@@ -168,6 +172,9 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
         check(typeof scene.title === 'string', 'writing.scenes.title');
         check(typeof scene.text === 'string', 'writing.scenes.text');
         ids.add(scene.id);
+        if (scene.chapterTitle !== undefined && !(isLegacyChapterTitle(scene.chapterTitle) && unchanged(line => line.scenes, scene, 'chapterTitle'))) {
+            check(validChapterTitle(scene.chapterTitle), 'writing.scenes.chapterTitle');
+        }
         checkClock(scene.worldInfo, entries);
         const { progress, memory, versions, publicProjections } = scene;
         if (progress !== undefined) {
@@ -183,7 +190,10 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
         if ((lookup || portable) && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
     }
     check(ids.has(activeSceneId), 'writing.activeSceneId');
-    if (writing.research !== undefined) checkResearch(writing.research, ids, characters);
+    if (writing.research !== undefined) {
+        const sceneOrder = new Map(scenes.map((scene, index) => [scene.id, index]));
+        checkResearch(writing.research, sceneOrder, characters, unchanged);
+    }
 }
 
 // Reject nested timelines even inside opaque extension fields. Keep ordinary legacy extensions intact.
@@ -217,6 +227,10 @@ export function checkWriting(writing, { creating = false, characters = [], books
         const unchanged = !portable && isLegacyWorkflow(writing.workflow) && isDeepStrictEqual(writing.workflow, previous?.workflow);
         if (!unchanged) checkWorkflow(writing.workflow, lookup);
     }
+    if (writing.voice !== undefined) {
+        const unchanged = !portable && isLegacyVoice(writing.voice) && isDeepStrictEqual(writing.voice, previous?.voice);
+        check(unchanged || validVoice(writing.voice, new Set(characters.map(card => card.id))), 'writing.voice');
+    }
     const entries = new Map();
     for (const book of books) {
         if (book?.kind !== 'worldbook' || book.missing) continue;
@@ -224,7 +238,13 @@ export function checkWriting(writing, { creating = false, characters = [], books
             if (entry?.id && safeKey(entry.id)) entries.set(book.id + ':' + entry.id, { revision: book.revision, entry });
         }
     }
-    const options = { creating, characters, entries, lookup, portable };
+    // Forks, checkpoints and switches move a line's data between slots. An opaque legacy value
+    // is untouched when the same item already carried it on any stored line.
+    const { branches: oldBranches = [], checkpoints: oldCheckpoints = [] } = previous?.timeline ?? {};
+    const oldLines = previous && !portable ? [previous, ...oldBranches.map(item => item.data), ...oldCheckpoints.map(item => item.data)] : [];
+    const unchanged = (list, current, key) => oldLines.some(line =>
+        (list(line) ?? []).some(item => item.id === current.id && Object.hasOwn(item, key) && isDeepStrictEqual(item[key], current[key])));
+    const options = { creating, characters, entries, lookup, portable, unchanged };
     checkLine(writing, { ...options, previous: writing.timeline === undefined ? previous : undefined });
     const { timeline } = writing;
     if (timeline === undefined) return;

@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError, invariant } from '../../../public/shared/conversation/schemas/index.js';
+import { isLegacyVoice } from '../../../public/shared/conversation/writing-voice.js';
 import { createRedactor } from '../providers/core/index.js';
 import { projectWriting, sourceIds } from './projection.js';
 import { check, object, writingCharacters } from './validation.js';
@@ -121,6 +122,14 @@ function remap(writing, worldInfo, actors, reset, notices) {
         aliases += research.aliases.length - kept.length;
         research.aliases = kept.map(alias => ({ ...alias, actorId: actors.get(alias.actorId) }));
         for (const fact of research.facts) visibility(fact);
+    }
+    // Voice belongs to the whole work. An opaque legacy extension has no known actor references.
+    if (writing.voice && !isLegacyVoice(writing.voice)) {
+        const { quirks } = writing.voice;
+        const kept = quirks.filter(item => actors.has(item.actorId));
+        const removedQuirks = quirks.length - kept.length;
+        writing.voice.quirks = kept.map(item => ({ ...item, actorId: actors.get(item.actorId) }));
+        if (removedQuirks) notices.push(`移除角色会删除作品文风设置中的 ${removedQuirks} 条对应角色语癖。`);
     }
     if (aliases || permissions) notices.push(`移除角色会在各分线和检查点删除 ${aliases} 个别名、撤销 ${permissions} 项事实或记忆知情授权。无人知情的内容仅作者和叙述者可见。`);
     if (timers) notices.push(`变更或移除世界书会清除各分线、场景和检查点中该书的 ${timers} 条计时记录，保留已采纳步数。`);
