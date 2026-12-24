@@ -7,6 +7,7 @@ import { renderFacts, renderResearch } from './writing-research.js';
 import { renderReview } from './writing-review.js';
 import { renderContextPanel } from './writing-context.js';
 import { renderExtract } from './writing-extract.js';
+import { renderBridgeLauncher } from './writing-bridge.js';
 import { renderMatrix } from './writing-matrix.js';
 import { renderBasicOption, renderWorldInfoOptions } from './writing-rebind.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
@@ -85,6 +86,7 @@ export function renderWritingList({ pageHead }) {
             <div data-writing-feedback role="status"></div>
             <input type="file" hidden data-writing-file="work" accept=".json" aria-label="作品 JSON">
             <div data-writing-import></div>
+            ${renderBridgeLauncher()}
             <div class="writing-library" data-writing-works></div>
         </section>`;
 }
@@ -134,8 +136,8 @@ export function renderNewWork(work, { pageHead }) {
             </section>
             ${renderSourcePickers()}
             <section class="panel writing-launch">
-                ${renderBasicOption('data-writing-field')}
-                ${renderWorldInfoOptions('data-writing-field')}
+                ${renderBasicOption('data-writing-field', Boolean(work.basicCharactersOnly))}
+                ${renderWorldInfoOptions('data-writing-field', Boolean(work.useWritingTiming), Boolean(work.useWritingWorldInfo))}
                 <div class="row-actions">
                     <button class="secondary-button" type="button" data-writing-action="preview">
                         <i class="fa-solid fa-list-check" aria-hidden="true"></i> 预检素材
@@ -256,7 +258,7 @@ export function renderEditor(work, notices) {
                         <div class="writing-details writing-context">${renderContextPanel()}</div>
                     </details>
                     ${renderExtract()}
-                    <div data-writing-bridge-slot></div>
+                    <div data-writing-bridge-slot>${renderBridgeLauncher({ collapsible: true })}</div>
                     <div data-writing-matrix-slot>${renderMatrix()}</div>
                 </div>
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>

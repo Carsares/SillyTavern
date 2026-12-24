@@ -780,9 +780,9 @@ html:has(.writing-editor) {
     }
 }
 
-/* 素材工坊、调整素材和知情矩阵需要核对长文本，展开时与正文各占一半。 */
+/* 素材工坊、调整素材、知情矩阵和跨站桥接需要核对长文本，展开时与正文各占一半。 */
 @container writing (min-width: 700.02px) {
-    .writing-editor:has(#writing-panel-sources:not([hidden]) :is([data-extract="panel"][open], [data-rebind="panel"], [data-matrix="panel"][open])) {
+    .writing-editor:has(#writing-panel-sources:not([hidden]) :is([data-extract="panel"][open], [data-rebind="panel"], [data-matrix="panel"][open], [data-bridge="details"][open])) {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
@@ -1155,7 +1155,190 @@ html:has(.writing-editor) {
     font-variant-numeric: tabular-nums;
 }
 
+[data-writing-bridge-slot] {
+    min-width: 0;
+    max-width: 100%;
+    margin-top: 14px;
+}
+
 [data-writing-bridge-slot]:empty {
+    display: none;
+}
+
+.writing-bridge-launcher {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    margin-block: 10px 14px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-writing-bridge-slot] .writing-bridge-launcher {
+    margin-block: 0;
+}
+
+.writing-bridge-trigger-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-bridge-panel-host:empty {
+    display: none;
+}
+
+.writing-bridge-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-bridge-panel p {
+    margin: 0;
+}
+
+.writing-bridge-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    min-width: 0;
+}
+
+.writing-bridge-section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-bridge-section h4 {
+    margin: 0;
+    font-size: 13px;
+}
+
+.writing-bridge-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-bridge-item-head,
+.writing-bridge-conflict-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    min-width: 0;
+}
+
+.writing-bridge-list {
+    max-height: 40dvh;
+    overflow: auto;
+}
+
+.writing-bridge-blocked-item.is-blocked {
+    border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+    background: var(--surface);
+}
+
+.writing-bridge-blocked-item.is-resolved {
+    border-color: color-mix(in srgb, var(--success) 40%, var(--border));
+    background: var(--surface);
+}
+
+.writing-bridge-conflicts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    min-width: 0;
+}
+
+.writing-bridge-conflict {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid color-mix(in srgb, var(--warning) 48%, var(--border));
+    border-radius: var(--radius);
+    background: var(--surface);
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-bridge-conflict :is(.text-input, .select-input) {
+    width: 100%;
+    max-width: 100%;
+}
+
+.writing-bridge-conflict [data-bridge-rename-wrap][hidden] {
+    display: none;
+}
+
+.writing-bridge-options {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.writing-bridge-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-bridge-receipt {
+    border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+    background: color-mix(in srgb, var(--success) 6%, var(--surface));
+}
+
+.writing-bridge-summary-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    margin: 0;
+    font-size: 13px;
+}
+
+.writing-bridge-summary-list > div {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-bridge-summary-list dt {
+    color: var(--text-muted);
+    font-weight: 600;
+}
+
+.writing-bridge-summary-list dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.writing-bridge-panel [data-bridge="error"][hidden] {
     display: none;
 }
 

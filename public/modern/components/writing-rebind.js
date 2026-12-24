@@ -32,10 +32,10 @@ export function renderRebind({ timing, advanced }) {
         </div>`;
 }
 
-// 每次打开都不勾选，只对本次读取的角色卡生效。
-export function renderBasicOption(attribute) {
+// 每次打开默认不勾选，仅对本次读取的角色卡生效；由桥接建稿带入时按推荐回显。
+export function renderBasicOption(attribute, checked = false) {
     return `
-        <label class="writing-check"><input type="checkbox" ${attribute}="basicCharactersOnly">只取角色基础资料</label>
+        <label class="writing-check"><input type="checkbox" ${attribute}="basicCharactersOnly"${checked ? ' checked' : ''}>只取角色基础资料</label>
         <p class="panel-subtitle">只带入名称、描述、性格和场景，跳过脚本、深度提示、内嵌书和自动关联的世界书。手选的世界书照常使用，原卡不变。</p>`;
 }
 

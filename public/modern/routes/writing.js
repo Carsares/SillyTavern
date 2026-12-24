@@ -7,6 +7,7 @@ import { renderConflict, renderConnections, renderEditor, renderNewWork, renderS
 import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
 import { createContextHistory } from './writing-context.js';
+import { createBridge } from './writing-bridge.js';
 import { createDirector } from './writing-director.js';
 import { createExtract } from './writing-extract.js';
 import { createMatrix } from './writing-matrix.js';
@@ -186,6 +187,13 @@ function createWorkspace(ctx, ownerDocument) {
     });
     const activePicker = () => view.draft?.id ? rebind.picker : picker;
     const transfer = createTransfer({ ctx, view, find, showWork, workflow });
+    const bridge = createBridge({
+        ctx,
+        find,
+        view,
+        startDraft: startDraftFromBridge,
+        pendingChanged: guardUnload,
+    });
     let unloadGuarded = false;
     let activeScene;
     let edits = 0;
@@ -256,7 +264,7 @@ function createWorkspace(ctx, ownerDocument) {
     function guardUnload() {
         rebind.status();
         showCandidate();
-        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending || matrix.pending;
+        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending || matrix.pending || bridge.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
@@ -491,6 +499,7 @@ function createWorkspace(ctx, ownerDocument) {
 
     function showList() {
         transfer.reset();
+        bridge.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();
@@ -644,8 +653,32 @@ function createWorkspace(ctx, ownerDocument) {
         return true;
     }
 
+    function startDraftFromBridge(draft) {
+        if (view.draft?.id) {
+            if (taskBlocks('新建作品')) return;
+            const losing = [
+                timeline.pending && '未确认的记忆',
+                view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
+                rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
+                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检',
+            ].filter(Boolean).join('、');
+            if (losing && !window.confirm(`当前作品还有${losing}，确定放弃并新建作品吗？`)) return;
+        }
+        const work = newWork();
+        work.title = typeof draft?.title === 'string' ? draft.title : '';
+        work.writing.sources = {
+            characterIds: Array.isArray(draft?.characterIds) ? [...draft.characterIds] : [],
+            worldbookIds: Array.isArray(draft?.worldbookIds) ? [...draft.worldbookIds] : [],
+        };
+        work.useWritingTiming = Boolean(draft?.useWritingTiming);
+        work.useWritingWorldInfo = Boolean(draft?.useWritingWorldInfo);
+        work.basicCharactersOnly = Boolean(draft?.basicCharactersOnly);
+        showWork(work);
+    }
+
     function showWork(work, notices = []) {
         transfer.reset();
+        bridge.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();
@@ -677,6 +710,12 @@ function createWorkspace(ctx, ownerDocument) {
             field('text').addEventListener?.('keyup', ({ key }) => key === 'Tab' && revealManuscript());
         }
         showScene();
+        if (!work.id) {
+            for (const key of ['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly']) {
+                const checkbox = field(key);
+                if (checkbox) checkbox.checked = Boolean(work[key]);
+            }
+        }
         review.setWork(work);
         director.setWork(work);
         workflow.render();
@@ -809,6 +848,8 @@ function createWorkspace(ctx, ownerDocument) {
             await extract.handleAction(target.dataset.extractAction, target);
         } else if (target.dataset.matrixAction) {
             await matrix.handleAction(target.dataset.matrixAction, target);
+        } else if (target.dataset.bridgeAction) {
+            await bridge.handleAction(target.dataset.bridgeAction);
         } else if (target.dataset.transfer) {
             await transfer.handle(target, run);
         } else if (target.dataset.flow === 'save') {
@@ -881,6 +922,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleInput({ target }) {
+        if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         const { writingSearch, writingField: name } = target.dataset;
         if (target.dataset.extractField) return extract.handleInput(target);
         if (target.dataset.flowField) return workflow.edit(target);
@@ -916,6 +958,10 @@ function createWorkspace(ctx, ownerDocument) {
 
     function handleChange({ target }) {
         if (target.dataset.writingFile) return transfer.readFile(target);
+        if (target.dataset?.bridgeFile !== undefined) return bridge.handleFile(target);
+        if (target.dataset?.bridgeOption) return bridge.handleOptionChange(target);
+        if (target.dataset?.bridgeDecisionAction !== undefined) return bridge.handleDecisionActionChange(target);
+        if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
         if (target.dataset.rebindField || target.dataset.rebindSync) return rebind.handleChange(target);
@@ -973,6 +1019,7 @@ function createWorkspace(ctx, ownerDocument) {
         editorSize?.disconnect();
         if (editorSize) window.removeEventListener('resize', revealManuscript);
         transfer.reset();
+        bridge.dispose();
         workflow.dispose();
         timeline.reset();
         research.reset();

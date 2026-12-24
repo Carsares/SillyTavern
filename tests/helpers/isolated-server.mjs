@@ -44,6 +44,7 @@ function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
     const allowFullDataBackup = overrides.allowFullDataBackup !== false;
     const enableUserAccounts = overrides.enableUserAccounts === true;
     const disableCsrfProtection = overrides.disableCsrfProtection === true;
+    const enableExtensions = overrides.enableExtensions === true;
     return [
         `dataRoot: ${yamlString(dataRoot)}`,
         'listen: false',
@@ -130,7 +131,7 @@ function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
         'allowKeysExposure: false',
         'skipContentCheck: false',
         'extensions:',
-        '  enabled: false',
+        `  enabled: ${enableExtensions ? 'true' : 'false'}`,
         '  autoUpdate: false',
         '  models:',
         '    autoDownload: false',
