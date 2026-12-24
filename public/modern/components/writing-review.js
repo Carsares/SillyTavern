@@ -158,12 +158,27 @@ function foldText(text, first, last) {
     return `${escapeHtml(head.join(''))}<span class="writing-audit-fold">…省略 ${formatNumber(skipped)} 字未变…</span>${escapeHtml(tail.join(''))}`;
 }
 
+export const MAX_DIFF_DOM_PARTS = 400;
+
+/** 片段过多时只显示前面的部分。omitted 为未显示的修改处数，相邻的删除和新增算一处。 */
+export function capDiffParts(parts, limit = MAX_DIFF_DOM_PARTS) {
+    if (parts.length <= limit) return { shown: parts, omitted: 0 };
+    // 不把同一处的删除和新增拆开。
+    const cut = limit > 1 && parts[limit - 1][0] < 0 && parts[limit][0] > 0 ? limit - 1 : limit;
+    const tail = parts.slice(cut);
+    const omitted = tail.filter(([type], index) => type && !tail[index - 1]?.[0]).length;
+    // 末尾只剩未变文字时没有可省略的修改。
+    return omitted ? { shown: parts.slice(0, cut), omitted } : { shown: parts, omitted };
+}
+
 export function renderDiff(before, after, label) {
     const parts = diffText(before, after);
-    const body = parts.map(([type, text], index) => type < 0 ? `<del>${escapeHtml(text)}</del>`
+    const { shown, omitted } = capDiffParts(parts);
+    const notice = omitted ? `<p class="writing-audit-fold">其余 ${formatNumber(omitted)} 处差异已省略，避免页面卡顿</p>` : '';
+    const body = shown.map(([type, text], index) => type < 0 ? `<del>${escapeHtml(text)}</del>`
         : type > 0 ? `<ins>${escapeHtml(text)}</ins>`
             : foldText(text, index === 0, index === parts.length - 1)).join('');
-    return `<div class="writing-result-text writing-audit-diff" tabindex="0" role="group" aria-label="${escapeHtml(label)}">${before === after ? '内容相同。' : body}</div>`;
+    return `<div class="writing-result-text writing-audit-diff" tabindex="0" role="group" aria-label="${escapeHtml(label)}">${before === after ? '内容相同。' : body + notice}</div>`;
 }
 
 export function renderCandidate(original, text) {
