@@ -5,6 +5,11 @@ import { after, before, describe, test } from 'node:test';
 import { startIsolatedServer } from './helpers/isolated-server.mjs';
 import { startOpenAiStubServer } from './helpers/openai-stub-server.mjs';
 import { runWorkflowStep } from '../public/modern/actions/writing-workflow.js';
+import { createWritingActions } from '../public/modern/actions/writing.js';
+import { newReviewSettings } from '../public/modern/actions/writing-review.js';
+import { PROSE_TRUNCATION_WARNING } from '../public/modern/actions/writing-task.js';
+import { writingProgress } from '../public/modern/routes/writing-progress.js';
+import { createReview } from '../public/modern/routes/writing-review.js';
 import { planContent } from '../public/modern/actions/writing-plan.js';
 import { createStack, connection } from './helpers/wave-stack.mjs';
 import { authorOnly, bookMarker, budget, constantBook, isolationRules, manuscript, memoryMarker, strictResearch } from './fixtures/wave1/fixture.mjs';
@@ -1316,5 +1321,201 @@ describe('Wave 1 · 真实出站和持久化状态', () => {
         assert.ok(delay > 0 && delay <= 10000);
         t.mock.timers.tick(601000);
         assert.equal(attempts, 1);
+    });
+
+    describe('M1 + M2 · 真实栈回归验收 (双 HTTP Stub + 真实 SSE)', () => {
+        test('M1 真实栈：删主连接后合法显式覆盖命中有且仅一次辅助 Stub，失效/错类型/版本漂移/删世界书均不触网且主连接绑定不变', async () => {
+            primary.clearQueue();
+            primary.clearRequests();
+            assistant.clearQueue();
+            assistant.clearRequests();
+
+            const book = constantBook(1, 200);
+            const stack = await createStack(server, { ...opts, actors: 1, book });
+            const aux = await connection(server.client, { ...opts, model: 'stub-assistant', baseUrl: assistant.baseUrl });
+            const deadAux = await connection(server.client, { ...opts, model: 'stub-dead', baseUrl: assistant.baseUrl });
+
+            // Delete primary connection and deadAux connection via real HTTP DELETE /resources/:id.
+            const delPrimary = await server.client.request('DELETE', `${AGENT_API}/resources/${stack.primary.id}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: stack.primary.revision },
+            });
+            assert.equal(delPrimary.status, 200, `Delete primary failed: ${delPrimary.text}`);
+            const delDead = await server.client.request('DELETE', `${AGENT_API}/resources/${deadAux.id}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: deadAux.revision },
+            });
+            assert.equal(delDead.status, 200, `Delete deadAux failed: ${delDead.text}`);
+
+            // 1. Deleted primary + valid explicit override -> hits assistant stub exactly once, primary stub 0 times.
+            assistant.enqueue({ mode: 'normal-sse', content: '显式覆盖连接真实出站成功。' });
+            const okTurn = await stack.run('direct', '验证显式覆盖出站', {
+                connectionId: aux.id,
+                connectionRevision: aux.revision,
+            });
+            assert.equal(okTurn.content, '显式覆盖连接真实出站成功。');
+            assert.equal(assistant.requests.length, 1);
+            assert.equal(primary.requests.length, 0);
+
+            // Persistent primary binding remains untouched and redacted/missing in snapshot.
+            const snapAfterOk = await stack.snapshot();
+            assert.equal(snapAfterOk.conversation.settings.connectionId, stack.primary.id);
+            assert.equal(snapAfterOk.resources.find(r => r.id === stack.primary.id)?.missing, true);
+
+            // 2. Deleted primary + no override / deleted override / wrong-kind (character) / revision-drifted -> hit neither stub!
+            primary.clearRequests();
+            assistant.clearRequests();
+            const rev = snapAfterOk.conversation.contentRevision;
+            const sceneId = snapAfterOk.conversation.settings.writing.activeSceneId;
+
+            const noOverride = await server.client.post(`${stack.url}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: rev,
+                content: '无覆盖应拒绝',
+                writingTask: { kind: 'direct', sceneId },
+            });
+            assert.equal(noOverride.status, 422);
+            assert.equal(noOverride.data?.error?.code, 'unsupported-connection');
+
+            const deadOverride = await server.client.post(`${stack.url}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: rev,
+                content: '已删覆盖应拒绝',
+                writingTask: { kind: 'direct', sceneId, connectionId: deadAux.id },
+            });
+            assert.equal(deadOverride.status, 422);
+            assert.equal(deadOverride.data?.error?.code, 'unsupported-connection');
+
+            const wrongKind = await server.client.post(`${stack.url}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: rev,
+                content: '错误类型应拒绝',
+                writingTask: { kind: 'direct', sceneId, connectionId: stack.ids[0] },
+            });
+            assert.equal(wrongKind.status, 422);
+            assert.equal(wrongKind.data?.error?.code, 'unsupported-connection');
+
+            // Drift aux revision from 1 -> 2, then submit with stale connectionRevision: 1 -> 409 revision-conflict.
+            const patchedAux = await server.client.patch(`${AGENT_API}/resources/${aux.id}`, {
+                schemaVersion: SCHEMA_VERSION,
+                expectedRevision: aux.revision,
+                name: 'stub-assistant-v2',
+                data: {
+                    provider: 'openai-compatible',
+                    executor: 'pi',
+                    type: 'chat',
+                    model: 'stub-assistant',
+                    baseUrl: assistant.baseUrl,
+                    ...budget,
+                    maxRetries: 2,
+                },
+            });
+            assert.equal(patchedAux.status, 200, `Patch aux failed: ${patchedAux.text}`);
+            assert.equal(patchedAux.data.revision, 2);
+
+            const drifted = await server.client.post(`${stack.url}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: rev,
+                content: '旧版本覆盖应拒绝',
+                writingTask: { kind: 'direct', sceneId, connectionId: aux.id, connectionRevision: 1 },
+            });
+            assert.equal(drifted.status, 409);
+            assert.equal(drifted.data?.error?.code, 'revision-conflict');
+
+            // 3. Delete bound worldbook -> valid explicit override MUST STILL fail (strict not disabled) and hit neither stub.
+            const bookId = snapAfterOk.conversation.settings.worldbookIds[0];
+            const bookResource = snapAfterOk.resources.find(r => r.id === bookId);
+            const delBook = await server.client.request('DELETE', `${AGENT_API}/resources/${bookId}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: bookResource.revision },
+            });
+            assert.equal(delBook.status, 200, `Delete worldbook failed: ${delBook.text}`);
+
+            const missingBook = await server.client.post(`${stack.url}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: rev,
+                content: '缺世界书仍须严格拒绝',
+                writingTask: { kind: 'direct', sceneId, connectionId: aux.id, connectionRevision: 2 },
+            });
+            assert.ok([404, 422].includes(missingBook.status), `Expected 404/422 on deleted worldbook, got ${missingBook.status}: ${missingBook.text}`);
+
+            assert.equal(primary.requests.length, 0);
+            assert.equal(assistant.requests.length, 0);
+            const snapEnd = await stack.snapshot();
+            assert.equal(snapEnd.conversation.settings.connectionId, stack.primary.id);
+        });
+
+        test('M2 真实栈：polish 在真实 SSE length 截断（有正文与空正文）下按区分提示中止且不触发复检', async t => {
+            primary.clearQueue();
+            primary.clearRequests();
+            const stack = await createStack(server, { ...opts, actors: 1, texts: ['雨敲着窗。林舟抬头看着柜台上的旧底片。'] });
+            const workId = stack.initial.conversation.id;
+
+            const previousWindow = globalThis.window;
+            globalThis.window = { confirm: () => true };
+            t.after(() => {
+                if (previousWindow === undefined) delete globalThis.window;
+                else globalThis.window = previousWindow;
+            });
+
+            const actions = createWritingActions({ apiFetch: (url, init) => server.client.apiFetch(url, init) });
+            const work = await actions.open(workId);
+            work.writing.review = newReviewSettings();
+            const liveConnections = await actions.connections();
+
+            const controls = new Map();
+            const find = selector => {
+                if (!controls.has(selector)) {
+                    controls.set(selector, {
+                        value: '', textContent: '', innerHTML: '', hidden: false, disabled: false, inert: false,
+                        dataset: {}, classList: { toggle() {} }, setAttribute() {},
+                    });
+                }
+                return controls.get(selector);
+            };
+            const view = { draft: work, connections: liveConnections, busy: '', dirty: false, conflict: false };
+            const progress = writingProgress({ find, view, api: actions });
+            t.after(() => progress.reset());
+            const page = createReview({
+                find,
+                view,
+                api: { createTask: progress.createTask },
+                locked: () => '',
+                changed() {},
+                stateChanged: () => page.refresh(),
+                replaceText: value => { work.writing.scenes[0].text = value; },
+            });
+            page.setWork(work);
+
+            // Case 1: polish truncated with recoverable prose text via real SSE stub
+            const partialText = '夜雨轻叩窗棂，林舟缓缓抬眸望向柜台上的旧底片，';
+            primary.enqueue({ mode: 'length-truncated', content: partialText });
+            await page.handleAction('polish', { dataset: {} });
+
+            assert.equal(primary.requests.length, 1, 'Truncated polish must stop before post-polish review recheck');
+            assert.ok(find('[data-review="error"]').innerHTML.includes(PROSE_TRUNCATION_WARNING), `Got: ${find('[data-review="error"]').innerHTML}`);
+            assert.equal(find('[data-writing-fragment]').hidden, false);
+            assert.equal(find('[data-writing-recovery]').textContent, partialText);
+            assert.equal(work.writing.scenes[0].text, '雨敲着窗。林舟抬头看着柜台上的旧底片。');
+
+            // Case 2: polish truncated with empty visible text via real SSE stub
+            primary.clearRequests();
+            primary.enqueue({ mode: 'length-truncated', content: '' });
+            await page.handleAction('polish', { dataset: {} });
+
+            assert.equal(primary.requests.length, 1, 'Empty truncated polish must stop before post-polish review recheck');
+            const emptyError = find('[data-review="error"]').innerHTML;
+            assert.ok(emptyError.includes('达到输出上限，润色输出被截断且没有可恢复的文字。'), `Got: ${emptyError}`);
+            assert.equal(emptyError.includes(PROSE_TRUNCATION_WARNING), false);
+            assert.equal(find('[data-writing-fragment]').hidden, true);
+            assert.equal(work.writing.scenes[0].text, '雨敲着窗。林舟抬头看着柜台上的旧底片。');
+        });
     });
 });

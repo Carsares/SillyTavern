@@ -9,6 +9,7 @@ import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, unlinkSync,
 import { resolve, basename, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SCHEMA_VERSION, RESOURCE_KINDS, TERMINAL_STATES, canonicalJson, validateTurnRequest, invariant, sourceRef } from '../../../public/shared/conversation/schemas/index.js';
+import { assertValidConnection, resolveWritingConnection } from '../../../public/shared/conversation/writing-tiers.js';
 
 const copy = value => structuredClone(value);
 const terminal = turn => TERMINAL_STATES.includes(turn.status);
@@ -85,8 +86,11 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
     const current = record => record.versions.find(v => v.revision === record.revision && v.candidateId === record.candidateId && v.candidateRevision === record.candidateRevision);
     const messages = (s, cid) => s[UNIT].values('messages', cid).filter(m => !m.deletedAt).map(m => ({ ...copy(current(m)), userHidden: m.userHidden ?? false }));
     const resource = (s, rid, revision) => { const r = get(s.resources, rid); invariant(revision || !r.deletedAt, 'not-found', 'Resource deleted', 404); return get(r.versions, revision ?? r.revision); };
-    const refs = (s, c, strict = true) => {
-        const ids = new Set((c.explicitResourceRefs ?? c.resourceRefs).map(r => r.id));
+    const refs = (s, c, strict = true, { skipPrimaryConnection = false, extraConnectionIds = [] } = {}) => {
+        const explicit = c.explicitResourceRefs;
+        const ids = new Set((explicit ?? c.resourceRefs).map(r => r.id));
+        if (skipPrimaryConnection && c.settings.connectionId && !explicit) ids.delete(c.settings.connectionId);
+        const skippedPrimaryId = skipPrimaryConnection && c.settings.connectionId && !ids.has(c.settings.connectionId) ? c.settings.connectionId : null;
         const resolveResource = rid => {
             const record = s.resources[rid];
             if (!record || record.deletedAt) {
@@ -100,7 +104,12 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             const r = resolveResource(rid);
             invariant(!strict || !kind || r?.kind === kind, 'invalid-resource', `Expected ${kind} resource`);
         };
-        for (const key of [...CONNECTION_SETTING_KEYS, 'characterId', 'personaId', 'presetId', 'groupId']) if (c.settings[key]) add(c.settings[key], CONNECTION_SETTING_KEYS.includes(key) ? 'connection' : undefined);
+        for (const key of [...CONNECTION_SETTING_KEYS, 'characterId', 'personaId', 'presetId', 'groupId']) {
+            if (!c.settings[key]) continue;
+            if (key === 'connectionId' && c.settings[key] === skippedPrimaryId) continue;
+            add(c.settings[key], CONNECTION_SETTING_KEYS.includes(key) ? 'connection' : undefined);
+        }
+        for (const rid of extraConnectionIds) if (rid) add(rid, 'connection');
         for (const rid of c.settings.worldbookIds ?? []) add(rid);
         for (const rid of ids) {
             const r = resolveResource(rid);
@@ -113,11 +122,11 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return r ? { id: rid, revision: r.revision } : { id: rid, revision: s.resources[rid]?.revision ?? null, missing: true, ...(s.resources[rid]?.deletedAt ? { deletedAt: s.resources[rid].deletedAt } : {}) };
         });
     };
-    const snapshot = (s, cid, strictResources = false) => {
+    const snapshot = (s, cid, strictResources = false, refOpts = undefined) => {
         const c = conv(s, cid);
         const active = c.activeTurnId && s.turns[c.activeTurnId];
         const frozen = !strictResources && active ? s.snapshots[active.snapshotId] : null;
-        const resolvedRefs = frozen ? frozen.conversation.resourceRefs : refs(s, c, strictResources || Boolean(c.activeTurnId));
+        const resolvedRefs = frozen ? frozen.conversation.resourceRefs : refs(s, c, strictResources || Boolean(c.activeTurnId), refOpts);
         const resolvedResources = frozen ? frozen.resources : resolvedRefs.map(ref => {
             if (!ref.missing) return resource(s, ref.id, ref.revision);
             const old = s.resources[ref.id]?.versions[ref.revision];
@@ -358,11 +367,26 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             check(c.contentRevision, request.expectedContentRevision); idle(c);
             if (request.media !== undefined) validateMedia(s, request.media);
             if (request.targetMessageId) { const target = get(s.messages, request.targetMessageId); invariant(target.conversationId === cid && !target.deletedAt && current(target).role === 'assistant', 'invalid-target', 'Expected current assistant message'); }
-            if (request.writingTask && c.settings.connectionId) {
-                const record = s.resources[c.settings.connectionId];
-                invariant(record && !record.deletedAt, 'unsupported-connection', '作品主力连接已失效，请重新选择', 422);
+            let refOpts;
+            if (request.writingTask) {
+                const resolvedConnectionId = resolveWritingConnection({
+                    settings: c.settings,
+                    kind: request.writingTask.kind,
+                    explicitConnectionId: request.writingTask.connectionId,
+                });
+                const liveConn = assertValidConnection(resolvedConnectionId, rid => {
+                    const record = s.resources[rid];
+                    return record && !record.deletedAt ? record.versions[record.revision] : null;
+                });
+                if (request.writingTask.connectionRevision !== undefined) {
+                    invariant(liveConn.revision === request.writingTask.connectionRevision, 'revision-conflict', '写作连接已更新，请重新开始生成', 409, { currentRevision: liveConn.revision });
+                }
+                refOpts = {
+                    extraConnectionIds: [resolvedConnectionId],
+                    skipPrimaryConnection: Boolean(c.settings.connectionId) && resolvedConnectionId !== c.settings.connectionId,
+                };
             }
-            const before = snapshot(s, cid, true);
+            const before = snapshot(s, cid, true, refOpts);
             let plannedMembers; let pendingEffects = [];
             const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
             if (preflight) { const value = preflight(copy(before), copy(request)); invariant(!value?.then, 'async-preflight', 'Preflight must be synchronous'); if (request.type === 'group' && !request.retryTurnId) plannedMembers = copy(value?.members); }
@@ -396,8 +420,8 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                 userMessageId = previous.userMessageId ?? s[UNIT].values('messages', cid).find(m => m.turnId === previous.id && current(m).role === 'user')?.id;
                 invariant(!['send', 'group'].includes(request.type) || userMessageId && !get(s.messages, userMessageId).deletedAt, 'invalid-retry', 'Original user message no longer available', 409);
             } else if (['send', 'group'].includes(request.type)) { userMessageId = newMessage(s, cid, tid, 'user', request.content, 'completed', request.media ?? []).id; c.contentRevision++; }
-            c.activeTurnId = tid; c.resourceRefs = refs(s, c);
-            const snap = snapshot(s, cid); s.snapshots[snap.id] = snap;
+            c.activeTurnId = tid; c.resourceRefs = refs(s, c, true, refOpts);
+            const snap = snapshot(s, cid, false, refOpts); s.snapshots[snap.id] = snap;
             const t = { id: tid, conversationId: cid, clientRequestId: request.clientRequestId, payloadHash: hash, type: request.type, targetMessageId: request.targetMessageId, status: 'queued', attemptEpoch: 1, snapshotId: snap.id, userMessageId, turnIndex, pendingEffects, ...(plannedMembers !== undefined ? { plannedMembers } : {}), content: '', reasoning: '', usage: null, request: copy(request), cancelRequested: false, messageId: request.targetMessageId ?? id(), candidateId: id() };
             s.turns[tid] = t; event(s, cid, 'turn.accepted', { turnId: tid }, tid); return { turn: t, snapshot: snap, replayed: false };
         }),

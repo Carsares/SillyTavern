@@ -3,7 +3,7 @@ import { reviewersError } from '../../shared/conversation/writing-panel.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
-import { freezeWritingRun, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
+import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
@@ -15,6 +15,7 @@ import { bindQuestions, carryQuestion, createReviewers, openReviewers, readRevie
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stepLabels = { review: '审稿', revise: '局部返修', polish: '润色' };
+const POLISH_EMPTY_TRUNCATION_MESSAGE = '达到输出上限，润色输出被截断且没有可恢复的文字。';
 
 // 旧作品没有设置，外部写入的值也可能无效，逐项退回默认值。
 function readSettings({ review }) {
@@ -305,13 +306,25 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                     const text = await task.run();
                     if (run !== current || current.stopping) throw stoppedError();
                     const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
-                    if (isTruncated) throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
+                    if (isTruncated) {
+                        if (kind === 'polish') {
+                            throw new Error(text && text.trim() ? PROSE_TRUNCATION_WARNING : POLISH_EMPTY_TRUNCATION_MESSAGE);
+                        }
+                        throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
+                    }
                     step.state = 'done';
                     return text;
                 } catch (problem) {
                     // 接口错误先转成中文说明，审稿流程不认识 HTTP 状态。
                     if (problem.stopped || run !== current) throw stoppedError();
-                    if (!problem.unresolved) throw new Error(writingProblem(problem).message, { cause: problem });
+                    if (!problem.unresolved) {
+                        const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
+                        if (kind === 'polish' && isTruncated && (task.turn?.error?.code === 'writing-truncated'
+                            || problem.message === '达到输出上限，正文被截断且没有可恢复的文字。')) {
+                            throw new Error(POLISH_EMPTY_TRUNCATION_MESSAGE, { cause: problem });
+                        }
+                        throw new Error(writingProblem(problem).message, { cause: problem });
+                    }
                     current.phase = 'unknown';
                     showError(`${writingProblem(problem).message} 本次结果尚未确认，请点「检查状态」，不会重复生成。`);
                     stateChanged();
