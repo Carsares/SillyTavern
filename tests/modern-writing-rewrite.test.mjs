@@ -237,3 +237,29 @@ test('没有选区或指令时不发起请求', async t => {
     assert.match(e.error(), /填写重写指令/);
     assert.equal(e.specs.length, 0);
 });
+
+for (const actor of [null, { id: 'a', name: '甲' }]) {
+    test(`严格重写在选区和上下文边界隔离私有片段 · ${actor?.name ?? '公开'}`, () => {
+        const render = (text, start, end) => rewriteContent({
+            work: { kind: 'short', research: { strict: true } }, actor, instructions: '改写',
+            scene: { text, publicProjections: [
+                { actorId: 'b', text: 'SEC', publicText: '短替换' },
+                { actorId: 'b', text: 'SECRET', publicText: '公开' },
+                { actorId: 'a', text: 'OWN', publicText: '本人' },
+            ] }, range: { start, end },
+        });
+        for (const [start, end] of [[0, 4], [4, 8], [2, 3], [1, 7]]) {
+            assert.throws(() => render('xSECRETy', start, end), /所选文字包含当前视角不可见/);
+        }
+        const text = 'SECRET' + '前'.repeat(5997) + '选' + '后'.repeat(2997) + 'SECRET';
+        const output = render(text, 6003, 6004);
+        assert.doesNotMatch(output, /SEC|RET|短替换/);
+        assert.equal(output.match(/公开(?=前|\n)/g)?.length, 2);
+        const clipped = render('SECRET' + '前'.repeat(5999) + '选' + '后'.repeat(2999) + 'SECRET', 6005, 6006);
+        assert.ok(clipped.includes('<前文>\n开前') && clipped.includes('后公\n</后文>'));
+        const adjacent = render('OWNSECRET选SECRETSECRET', 9, 10);
+        assert.doesNotMatch(adjacent, /SEC|RET/);
+        assert.ok(adjacent.includes(actor ? 'OWN公开' : '本人公开'));
+        assert.ok(adjacent.includes('公开公开'));
+    });
+}

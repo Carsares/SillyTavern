@@ -52,7 +52,7 @@ function matchLines(before, after) {
     const columns = after.length;
     const matches = [];
     if (!rows || !columns) return matches;
-    if (rows > MAX_LCS_LINES || columns > MAX_LCS_LINES || rows * columns > MAX_LCS_CELLS) {
+    if (rows > MAX_LCS_LINES || columns > MAX_LCS_LINES || (rows + 1) * (columns + 1) > MAX_LCS_CELLS) {
         // 超限时不建表。行数相同且多数行仍在原位，才逐行对照，否则整段视为一处修改。
         if (rows !== columns) return matches;
         before.forEach((line, index) => {
@@ -126,13 +126,6 @@ function diffLines(before, after) {
  * 去掉新增即为原文，去掉删除即为新文，逐字一致。
  */
 export function diffText(before, after) {
-    const Dmp = globalThis.diff_match_patch;
-    if (typeof Dmp === 'function') {
-        const dmp = new Dmp();
-        const parts = dmp.diff_main(before, after);
-        dmp.diff_cleanupSemantic(parts);
-        return parts.map(part => [part[0], part[1]]);
-    }
     const merged = [];
     for (const [type, text] of diffLines(before, after)) {
         if (!text) continue;

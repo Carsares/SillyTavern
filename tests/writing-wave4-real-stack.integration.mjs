@@ -1,3 +1,4 @@
+import { rewriteContent } from '../public/modern/actions/writing-rewrite.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -468,6 +469,18 @@ describe('Wave 4 L1 Isolated Real-Stack Integration Suite (Zero External Network
         } finally {
             await server?.close();
             await stub?.close();
+        }
+    });
+
+    test('strict rewrite sends projected context to the provider for both perspectives', async () => {
+        const work = (await getWritingSnapshot()).conversation.settings.writing;
+        const scene = { text: 'SECRET' + 'x'.repeat(5997) + '选' + 'y'.repeat(2997) + 'SECRET',
+            publicProjections: [{ actorId: actorBId, text: 'SECRET', publicText: '公开' }] };
+        for (const actor of [null, { id: actorAId, name: '来客' }]) {
+            const content = rewriteContent({ work, scene, actor, range: { start: 6003, end: 6004 }, instructions: '精简' });
+            const { wireText } = await runTurn({ kind: 'rewrite', actorId: actor?.id, content });
+            assert.ok(wireText.includes('公开x') && wireText.includes('y公开'));
+            assert.ok(!wireText.includes('RETx') && !wireText.includes('ySEC'));
         }
     });
 

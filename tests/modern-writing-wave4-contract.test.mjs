@@ -493,3 +493,64 @@ test('旧作品普通保存不生成新字段', async t => {
     const keys = keysOf(read(id));
     for (const key of ['voice', 'thread', 'chapterTitle']) assert.equal(keys.has(key), false, key);
 });
+
+test('preview and import reject unknown projection actors on every timeline line', async t => {
+    const { store, create } = await fixture(t);
+    const { id } = create(() => ({
+        timeline: { id: 'main', name: '主线', branches: [{ id: 'b', name: '支线', at, data: lineOf() }],
+            checkpoints: [{ id: 'c', branchId: 'main', name: '存档', at, data: lineOf() }] },
+    }));
+    for (const slot of ['active', 'branches', 'checkpoints']) {
+        const bundle = exportWriting(store, { conversationId: id, expectedContentRevision: 0 });
+        const line = slot === 'active' ? bundle.writing : bundle.writing.timeline[slot][0].data;
+        line.scenes[0].publicProjections = [{ actorId: 'gone', text: 'secret', publicText: 'safe' }];
+        for (const preview of [true, false]) {
+            assert.throws(() => importWriting(store, { bundle, preview }),
+                error => error.status === 422 && error.details.fields.includes('writing.scenes.publicProjections.actorId'));
+        }
+    }
+});
+
+test('reordered group export cannot transfer B permissions or quirks to A after import and rebind', async t => {
+    const { store, create, card, read, rebind } = await fixture(t);
+    await Promise.all([card('a.png', '甲'), card('b.png', '乙')]);
+    const { id, group, actors: [a, b] } = create(([, actorId]) => ({
+        voice: voiceOf({ quirks: [{ actorId, text: '乙癖' }] }),
+        research: researchOf(factOf({ visibleTo: [actorId] })),
+    }));
+    const bundleOf = () => exportWriting(store, { conversationId: id, expectedContentRevision: store.getConversation(id).conversation.contentRevision });
+    assert.deepEqual(bundleOf().writing.sources.characterIds, ['a.png', 'b.png']);
+    store.updateResource(group, { expectedRevision: 1, data: { members: [b, a] } });
+    const bundle = bundleOf();
+    assert.deepEqual(bundle.characters.map(item => item.id), [b, a]);
+    assert.deepEqual(bundle.writing.sources.characterIds, []);
+    assert.deepEqual(read(id).sources.characterIds, ['a.png', 'b.png']);
+    const { conversationId } = importWriting(store, { bundle });
+    const request = { conversationId, contentRevision: 0, characterIds: ['a.png', 'b.png'] };
+    const preview = await rebind(request, { preview: true });
+    assert.match(preview.notices.join(''), /无法核实/);
+    await rebind(request, { preview: false, token: preview.token });
+    assert.deepEqual(read(conversationId).voice.quirks, []);
+    assert.deepEqual(read(conversationId).research.facts[0].visibleTo, []);
+});
+
+test('opaque extensions follow line identity on switch, fork and checkpoint restore', () => {
+    const previous = writingOf({ research: researchOf(factOf()) });
+    const branch = lineOf({ research: researchOf(factOf({ thread: { note: '旧' } })) });
+    branch.scenes[0].chapterTitle = { vol: 2 };
+    previous.timeline = { id: 'main', name: '主线', branches: [{ id: 'b', name: '支线', at, data: branch }], checkpoints: [] };
+    const changed = structuredClone(previous);
+    changed.scenes[0].chapterTitle = branch.scenes[0].chapterTitle;
+    rejects('writing.scenes.chapterTitle', changed, { previous });
+    delete changed.scenes[0].chapterTitle;
+    changed.research.facts[0].thread = branch.research.facts[0].thread;
+    rejects('writing.research.facts.thread', changed, { previous });
+    const switched = editTimeline(previous, { action: 'switch', selected: 'b', at });
+    accepts(switched, { previous });
+    accepts(editTimeline(switched, { action: 'fork', id: 'f', name: '新线', at }), { previous: switched });
+    const saved = editTimeline(switched, { action: 'checkpoint', id: 'c', name: '存档', at });
+    accepts(saved, { previous: switched });
+    delete saved.scenes[0].chapterTitle;
+    delete saved.research.facts[0].thread;
+    accepts(editTimeline(saved, { action: 'restore', selected: 'c', id: 'r', name: '恢复', at }), { previous: saved });
+});

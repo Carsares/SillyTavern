@@ -1,6 +1,6 @@
 import { stripThinking } from '../../shared/conversation/writing-json.js';
 import { writingKinds } from './writing.js';
-import { projectSceneTextForActor, section } from './writing-director.js';
+import { section } from './writing-director.js';
 
 const rules = [
     '你是小说编辑，只按重写指令改写「选区」，其余正文保持不变。',
@@ -20,7 +20,7 @@ function boundary(text, offset, forward = false) {
         const { index, segment } = new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(text).containing(offset);
         return forward && index < offset ? index + segment.length : index;
     }
-    const split = /[\uD800-\uDBFF]/.test(text[offset - 1]) && /[\uDC00-\uDFFF]/.test(text[offset]);
+    const split = text.slice(offset - 1, offset + 1) === '\r\n' || /[\uD800-\uDBFF]/.test(text[offset - 1]) && /[\uDC00-\uDFFF]/.test(text[offset]);
     return split ? offset + (forward ? 1 : -1) : offset;
 }
 
@@ -60,16 +60,48 @@ export function surrounding(text, { start, end }, before = beforeLimit, after = 
     };
 }
 
+// Match against the original manuscript, including occurrences crossing either context limit.
+// Merge overlapping matches so even a partially covered secret leaves no raw tail.
+function projectContext({ text, publicProjections }, { start, end }, actor) {
+    const hidden = publicProjections.filter(item => (!actor || item.actorId !== actor.id)
+        && item.text && item.text !== item.publicText).sort((a, b) => b.text.length - a.text.length);
+    const matches = new Uint16Array(text.length);
+    for (const [index, item] of hidden.entries()) {
+        for (let pos = text.indexOf(item.text); pos !== -1; pos = text.indexOf(item.text, pos + 1)) {
+            if (pos < end && pos + item.text.length > start) {
+                throw new Error('所选文字包含当前视角不可见的私有片段，严格视角下不能直接重写。');
+            }
+            matches[pos] ||= index + 1;
+        }
+    }
+    function project(from, to) {
+        let output = '';
+        let cursor = from;
+        let pending;
+        for (let pos = from; pos < to; pos++) {
+            if (!matches[pos]) continue;
+            const item = hidden[matches[pos] - 1];
+            if (pos >= cursor) {
+                output += (pending?.publicText ?? '') + text.slice(cursor, pos);
+                pending = item;
+            } else if (item.text.length > pending.text.length) {
+                pending = item;
+            }
+            cursor = Math.max(cursor, pos + item.text.length);
+        }
+        return output + (pending?.publicText ?? '') + text.slice(cursor, to);
+    }
+    return [project(0, start), project(end, text.length)];
+}
+
 export function rewriteContent({ work, scene, range, instructions, actor = null }) {
     const strict = Boolean(work.research?.strict);
-    const { before: rawBefore, after: rawAfter } = surrounding(scene.text, range);
-    const clipped = rawBefore.length < range.start || rawAfter.length < scene.text.length - range.end;
-    const before = strict && actor
-        ? projectSceneTextForActor({ text: rawBefore, publicProjections: scene.publicProjections }, actor, true)
-        : rawBefore;
-    const after = strict && actor
-        ? projectSceneTextForActor({ text: rawAfter, publicProjections: scene.publicProjections }, actor, true)
-        : rawAfter;
+    const [prefix, suffix] = strict && scene.publicProjections?.length
+        ? projectContext(scene, range, actor)
+        : [scene.text.slice(0, range.start), scene.text.slice(range.end)];
+    const before = prefix.slice(boundary(prefix, prefix.length - beforeLimit, true));
+    const after = suffix.slice(0, boundary(suffix, afterLimit));
+    const clipped = before.length < prefix.length || after.length < suffix.length;
     const strictNote = strict
         ? (actor
             ? `当前处于严格角色视角（${actor.name}）：只可依据该角色已知信息改写，严禁泄露其他角色的私有秘密或未公开真名。`

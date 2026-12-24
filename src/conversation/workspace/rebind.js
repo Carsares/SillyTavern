@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError, invariant } from '../../../public/shared/conversation/schemas/index.js';
 import { isLegacyVoice } from '../../../public/shared/conversation/writing-voice.js';
 import { createRedactor } from '../providers/core/index.js';
-import { projectWriting, sourceIds } from './projection.js';
+import { projectWriting, sourceIds, writingFilenames } from './projection.js';
 import { check, object, writingCharacters } from './validation.js';
 import { prepareWriting } from './writing.js';
 import { describeChange, excerpt } from './rebind-diff.js';
@@ -46,10 +46,7 @@ function previousBindings(store, current, notices) {
     const { characterIds = [], worldbookIds = [] } = current.writing.sources ?? {};
     // A separately edited group may no longer follow the original filename order.
     // A display name is never sufficient evidence to transfer a character's secrets.
-    const group = lookup(current.groupId);
-    const reliable = Array.isArray(characterIds) && characterIds.length === cast.length
-        && new Set(characterIds).size === cast.length && (!group || group.revision === 1
-            || isDeepStrictEqual(group.data.members, store.getResource(group.id, 1).data.members));
+    const reliable = Boolean(writingFilenames(store, { settings: current, resources: current.resources }, cast));
     if (!reliable) notices.push('旧作品的角色来源或顺序无法核实。原角色将移除，新卡不继承别名和知情授权。');
     const characters = cast.map((resource, index) => ({ resource, sourceId: reliable ? characterIds[index] : undefined }));
     const worldbooks = books.map((resource, index) => {

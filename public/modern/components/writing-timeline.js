@@ -29,7 +29,7 @@ export function renderBranches(writing) {
         ${choices('branch', '其他分支', branches, button('compare-branch', '对比分支') + button('switch', '切换分支') + button('delete-branch', '删除分支'))}
         <div data-timeline="branch-diff" hidden></div>
         ${input('name', '新分支或检查点名称（可选）')}
-        <label class="writing-check"><input type="checkbox" data-timeline-field="light" checked> 轻快照（不含各场历史版本，节省空间）</label>
+        <label class="writing-check"><input type="checkbox" data-timeline-field="light"> 轻快照（不含各场历史版本，节省空间）</label>
         <div class="row-actions">${button('fork', '新建分支')}${button('checkpoint', '保存检查点')}</div>
         <p class="writing-muted">分支保留至本场。检查点保存整线，仅在原线上显示（本线 ${points.length} 个，全书 ${checkpoints.length}/24）。操作后请保存作品。</p>
         ${choices('point', '本线检查点', points, button('restore', '从检查点新建分支') + button('delete-point', '删除检查点'))}`;

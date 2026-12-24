@@ -152,8 +152,8 @@ const contextLength = 60;
 
 // 未变的长段只留修改处附近的文字，便于在侧栏里查看。
 function foldText(text, first, last) {
-    if (text.length <= contextLength * 2 + 20) return escapeHtml(text);
     const chars = Array.from(text);
+    if (chars.length <= contextLength * 2 + 20) return escapeHtml(text);
     const head = first ? [] : chars.slice(0, contextLength);
     const tail = last ? [] : chars.slice(-contextLength);
     const skipped = chars.length - head.length - tail.length;
@@ -170,7 +170,7 @@ export function capDiffParts(parts, limit = MAX_DIFF_DOM_PARTS) {
     const tail = parts.slice(cut);
     const omitted = tail.filter(([type], index) => type && !tail[index - 1]?.[0]).length;
     // 末尾只剩未变文字时没有可省略的修改。
-    return omitted ? { shown: parts.slice(0, cut), omitted } : { shown: parts, omitted };
+    return { shown: parts.slice(0, cut), omitted };
 }
 
 export function renderDiff(before, after, label) {

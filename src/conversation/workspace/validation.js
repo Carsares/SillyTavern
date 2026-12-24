@@ -121,7 +121,7 @@ function checkVersions(versions) {
     }
 }
 
-function checkPublicProjections(projections) {
+function checkPublicProjections(projections, members, portable) {
     const field = 'writing.scenes.publicProjections';
     check(Array.isArray(projections) && projections.length <= 200, field);
     for (const item of projections) {
@@ -130,6 +130,7 @@ function checkPublicProjections(projections) {
             && identifier(item.actorId)
             && text(item.text, 65536)
             && text(item.publicText, 65536), field);
+        if (portable) check(members.has(item.actorId), 'writing.scenes.publicProjections.actorId');
     }
 }
 
@@ -186,7 +187,7 @@ function checkLine(writing, { creating, characters, entries, lookup, previous, p
                 && text(memory.sourceText, 1000000), 'writing.scenes.memory');
             checkVisibility(memory.visibleTo, members, 'writing.scenes.memory.visibleTo');
         }
-        if (publicProjections !== undefined) checkPublicProjections(publicProjections);
+        if (publicProjections !== undefined) checkPublicProjections(publicProjections, members, portable);
         if ((lookup || portable) && versions !== undefined && !isDeepStrictEqual(versions, oldScenes.get(scene.id))) checkVersions(versions);
     }
     check(ids.has(activeSceneId), 'writing.activeSceneId');
@@ -238,14 +239,23 @@ export function checkWriting(writing, { creating = false, characters = [], books
             if (entry?.id && safeKey(entry.id)) entries.set(book.id + ':' + entry.id, { revision: book.revision, entry });
         }
     }
-    // Forks, checkpoints and switches move a line's data between slots. An opaque legacy value
-    // is untouched when the same item already carried it on any stored line.
-    const { branches: oldBranches = [], checkpoints: oldCheckpoints = [] } = previous?.timeline ?? {};
-    const oldLines = previous && !portable ? [previous, ...oldBranches.map(item => item.data), ...oldCheckpoints.map(item => item.data)] : [];
-    const unchanged = (list, current, key) => oldLines.some(line =>
-        (list(line) ?? []).some(item => item.id === current.id && Object.hasOwn(item, key) && isDeepStrictEqual(item[key], current[key])));
-    const options = { creating, characters, entries, lookup, portable, unchanged };
-    checkLine(writing, { ...options, previous: writing.timeline === undefined ? previous : undefined });
+    const activeId = previous?.timeline?.id ?? 'main';
+    const oldLines = new Map();
+    const points = previous?.timeline?.checkpoints ?? [];
+    if (previous && !portable) {
+        oldLines.set(activeId, previous);
+        for (const item of [...previous.timeline?.branches ?? [], ...points]) oldLines.set(item.id, item.data);
+    }
+    function lineOptions(id, sourceId = activeId, restoring = false) {
+        const sources = oldLines.has(id) ? [oldLines.get(id)] : [oldLines.get(sourceId)];
+        if (restoring && !portable && !oldLines.has(id)) {
+            for (const point of points) if (point.branchId === activeId) sources.push(point.data);
+        }
+        const unchanged = (list, current, key) => sources.some(line => line &&
+            (list(line) ?? []).some(item => item.id === current.id && Object.hasOwn(item, key) && isDeepStrictEqual(item[key], current[key])));
+        return { creating, characters, entries, lookup, portable, unchanged };
+    }
+    checkLine(writing, { ...lineOptions(writing.timeline?.id ?? 'main', activeId, true), previous: writing.timeline === undefined ? previous : undefined });
     const { timeline } = writing;
     if (timeline === undefined) return;
     const field = 'writing.timeline';
@@ -263,7 +273,7 @@ export function checkWriting(writing, { creating = false, characters = [], books
             if (checkpoint) check(lines.has(item.branchId), 'writing.timeline.branchId');
             else lines.add(item.id);
             check(only(item.data, ['kind', 'brief', 'scenes', 'activeSceneId', 'review', 'research', 'worldInfo']), 'writing.timeline.data');
-            checkLine(item.data, options);
+            checkLine(item.data, lineOptions(item.id, item.branchId));
         }
     }
 }

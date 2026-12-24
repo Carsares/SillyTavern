@@ -1,3 +1,4 @@
+import { createResearch } from '../public/modern/routes/writing-research.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareBranches } from '../public/modern/actions/writing-branch-diff.js';
@@ -184,7 +185,7 @@ test('timeline route compare-branch is strictly read-only and light checkpoint c
     const branchesHtml = renderBranches(writing);
     assert.match(branchesHtml, /data-timeline-action="compare-branch"/);
     assert.match(branchesHtml, /data-timeline="branch-diff" hidden/);
-    assert.match(branchesHtml, /data-timeline-field="light" checked/);
+    assert.match(branchesHtml, /data-timeline-field="light">/);
 
     const diffBox = { innerHTML: '', hidden: true };
     const noticeBox = { textContent: '' };
@@ -592,5 +593,39 @@ test('writing-transfer export gate warns on private voice anchor, aborts on canc
         else globalThis.document = prevDocument;
         URL.createObjectURL = prevCreateObjectURL;
         URL.revokeObjectURL = prevRevokeObjectURL;
+    }
+});
+
+test('editing fact text preserves opaque threads until the author edits the thread', () => {
+    for (const thread of [{ note: '旧' }, { state: 'open', note: '旧' }, { state: 'resolved', note: '旧' }, null]) {
+        const fact = makeFact('f', '原文', { thread });
+        const draft = { characters: [], writing: { scenes: [{ id: 's', title: '', text: '' }], activeSceneId: 's',
+            research: { strict: true, aliases: [], facts: [fact], publicBrief: '' } } };
+        const elements = new Map();
+        const find = selector => {
+            if (!elements.has(selector)) elements.set(selector, {
+                value: '', textContent: '', dataset: {}, children: [], validity: {}, classList: { toggle() {} },
+                addEventListener() {}, replaceChildren() {}, focus() {}, select() {}, close() {},
+                querySelectorAll: () => [], closest() { return this; },
+            });
+            return elements.get(selector);
+        };
+        const panel = createResearch({ find, view: { draft, connections: [] }, pendingChanged() {}, changed() {}, api: { characters: async () => [] } });
+        panel.open();
+        const update = (name, value) => {
+            panel.handleAction('edit', { dataset: { researchId: 'f' } });
+            const target = find(`[data-research-field="${name}"]`);
+            target.value = value;
+            target.dataset.researchField = name;
+            panel.handleInput(target);
+            panel.handleAction('apply', { dataset: {} });
+        };
+        update('text', '新文');
+        assert.equal(fact.text, '新文');
+        assert.deepEqual(fact.thread, thread);
+        update('threadState', 'abandoned');
+        assert.deepEqual(fact.thread, { state: 'abandoned', resolvedSceneId: '' });
+        update('threadState', '');
+        assert.ok(!Object.hasOwn(fact, 'thread'));
     }
 });

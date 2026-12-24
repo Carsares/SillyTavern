@@ -133,10 +133,11 @@ test('一万行全不相同也不建表，两侧仍可还原', () => {
 test('建表大小受行数和乘积两项上限约束，首尾相同的行不计入', () => {
     const make = (length, name) => Array.from({ length }, (_, index) => `${name}${index}\n`).join('');
     const cells = (rows, columns) => largestTable(() => check(make(rows, '旧'), make(columns, '新')));
-    assert.equal(cells(1000, 1000), 1001 * 1001);
+    assert.equal(cells(999, 999), 1_000_000);
+    assert.equal(cells(1000, 1000), 0);
     assert.equal(cells(1001, 1000), 0);
     assert.equal(cells(2001, 2), 0);
-    assert.equal(cells(2000, 500), 2001 * 501);
+    assert.equal(cells(2000, 498), 2001 * 499);
     const shared = make(20_000, '同');
     const parts = timed(() => check(shared + '甲\n' + shared, shared + '乙\n丙\n' + shared));
     assert.deepEqual(parts.map(([type]) => type), [0, -1, 1, 0]);
@@ -184,7 +185,27 @@ test('上限以内完整显示，末尾只剩未变文字时不提示省略', ()
     assert.match(renderDiff('甲', '甲', '对比'), /内容相同。/);
     const parts = [[-1, '甲'], [1, '乙'], [0, '丙']];
     assert.deepEqual(capDiffParts(parts, 3), { shown: parts, omitted: 0 });
-    assert.deepEqual(capDiffParts(parts, 2), { shown: parts, omitted: 0 });
+    assert.deepEqual(capDiffParts(parts, 2), { shown: parts.slice(0, 2), omitted: 0 });
     const longer = [...parts, [-1, '丁'], [1, '戊']];
     assert.deepEqual(capDiffParts(longer, 4), { shown: parts, omitted: 1 });
+});
+
+test('global diff library cannot split surrogate pairs or CRLF', t => {
+    const old = globalThis.diff_match_patch;
+    t.after(() => {
+        if (old === undefined) delete globalThis.diff_match_patch;
+        else globalThis.diff_match_patch = old;
+    });
+    globalThis.diff_match_patch = class { constructor() { assert.fail('unsafe diff path'); } };
+    check('😀', '😁');
+    check('\r\n', '\n');
+});
+
+test('80 emoji stay intact and unchanged trailing text respects the DOM limit', () => {
+    const middle = '😀'.repeat(80);
+    const html = renderDiff('甲\n' + middle + '\n乙', '丙\n' + middle + '\n丁', '对比');
+    assert.ok(html.includes(middle));
+    assert.doesNotMatch(html, /省略/);
+    const parts = Array.from({ length: 401 }, (_, i) => [i % 2, '文']);
+    assert.deepEqual(capDiffParts(parts), { shown: parts.slice(0, 400), omitted: 0 });
 });

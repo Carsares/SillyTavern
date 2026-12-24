@@ -1,4 +1,4 @@
-import { validThread } from '../../shared/conversation/writing-voice.js';
+import { isLegacyThread, validThread } from '../../shared/conversation/writing-voice.js';
 import { keyedSearchProviders, searchProviders, sourceUrl } from '../actions/writing.js';
 import { disclosureWarning, factLimit, groupFacts, progressEntries, sceneLabel, sceneSource } from '../actions/writing-ledger.js';
 import { privateHints } from '../actions/writing-questions.js';
@@ -32,6 +32,8 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     const dialog = () => find('.writing-key-dialog');
     let work;
     let editing = '';
+    let editingLegacyThread;
+    let threadTouched = false;
     let pending = false;
     let results = [];
     let loading = false;
@@ -274,6 +276,8 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     function edit(item = {}, adapt = false) {
         setPending(false);
         editing = adapt ? '' : item.id || '';
+        editingLegacyThread = editing && isLegacyThread(item.thread) ? structuredClone(item.thread) : undefined;
+        threadTouched = false;
         part('heading').textContent = adapt ? '另存为改编 · 保留原作' : editing ? '编辑条目' : '新增条目';
         button('apply').textContent = editing ? '更新条目' : '加入条目';
         part('error').textContent = '';
@@ -321,6 +325,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const url = value('url');
         const at = value('at') ? new Date(value('at')) : new Date();
         const visibleTo = value('visibility') === 'public' ? null : value('visibility') === 'selected' ? selectedActors() : [];
+        const preserveThread = editingLegacyThread !== undefined && !threadTouched;
         const threadState = field('threadState')?.value || '';
         const resolvedSceneId = field('resolvedScene')?.value || '';
         const error = part('error');
@@ -330,7 +335,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         else if (url && !sourceUrl(url)) error.textContent = '请使用不含账号密码的 HTTP 或 HTTPS 链接。';
         else if (!Number.isFinite(at.getTime()) || field('at').validity.badInput || at.getUTCFullYear() > 9999) error.textContent = '请填写有效的录入时间。';
         else if (value('visibility') === 'selected' && !visibleTo.length) error.textContent = '请勾选至少一名知情角色。';
-        else if (threadState === 'resolved' && !resolvedSceneId) error.textContent = '请选择回收场景。';
+        else if (!preserveThread && threadState === 'resolved' && !resolvedSceneId) error.textContent = '请选择回收场景。';
         else error.textContent = '';
         if (error.textContent) return;
         const original = facts().find(item => item.id === editing);
@@ -344,7 +349,9 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const sceneOrder = new Map(work.writing.scenes.map((scene, index) => [scene.id, index]));
         let thread;
         let reopenedNotice = '';
-        if (threadState === 'open' || threadState === 'abandoned') {
+        if (preserveThread) {
+            thread = structuredClone(editingLegacyThread);
+        } else if (threadState === 'open' || threadState === 'abandoned') {
             thread = { state: threadState, resolvedSceneId: '' };
         } else if (threadState === 'resolved') {
             if (validThread({ state: 'resolved', resolvedSceneId }, { sceneOrder, fromSceneId })) {
@@ -359,12 +366,12 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
             at: at.toISOString(), fromSceneId, visibleTo,
             overrides: kind === 'adaptation' ? field('overrides').value : '',
             ...(category ? { category } : {}),
-            ...(thread ? { thread } : {}),
+            ...(thread !== undefined ? { thread } : {}),
         };
         if (original) {
             Object.assign(original, fact);
             if (!category) delete original.category;
-            if (!thread) delete original.thread;
+            if (thread === undefined) delete original.thread;
         } else ensureResearch().facts.push(fact);
         edit();
         const hidden = !groupFacts(work.writing, readFilter(), work.characters || []).some(item => item.facts.some(({ id }) => id === fact.id));
@@ -426,6 +433,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
 
     function handleInput(target) {
         const { researchField: name, researchAlias: actorId } = target.dataset;
+        if (name === 'threadState' || name === 'resolvedScene') threadTouched = true;
         if (name?.startsWith('ask-')) return questions.handleInput(name.slice(4), target);
         if (name?.startsWith('filter-')) return showFacts();
         if (actorId) {

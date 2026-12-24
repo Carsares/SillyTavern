@@ -168,9 +168,10 @@ function remap(writing, actors, books) {
             clock(scene.worldInfo);
             if (scene.memory) visibility(scene.memory);
             if (Array.isArray(scene.publicProjections)) {
-                scene.publicProjections = scene.publicProjections
-                    .filter(item => actors.has(item.actorId))
-                    .map(item => ({ ...item, actorId: actors.get(item.actorId) }));
+                scene.publicProjections = scene.publicProjections.map(item => {
+                    check(actors.has(item.actorId), 'writing.scenes.publicProjections.actorId');
+                    return { ...item, actorId: actors.get(item.actorId) };
+                });
             }
         }
     }
@@ -287,8 +288,11 @@ export function exportWriting(store, body) {
         return book;
     });
     const snapshot = ({ id, name, data }) => ({ id, name, data });
-    if (hasFilters(books)) check(writingFilenames(store, { settings, resources }, characters), 'writing.sources');
+    const verified = writingFilenames(store, { settings, resources }, characters);
+    if (hasFilters(books)) check(verified, 'writing.sources');
     const writing = structuredClone(settings.writing);
+    // writingFilenames returns stems. Keep the full verified filenames for rebind.
+    if (characters.length && !verified && writing.sources) writing.sources.characterIds = [];
     delete writing.tiers;
     const bundle = { format: 'modern-writing', version: 1, title: conversation.title, writing,
         characters: characters.map(snapshot), worldbooks: books.map(snapshot) };
