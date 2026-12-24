@@ -276,6 +276,7 @@ export function buildKnowledgeMatrix(writing, actors = []) {
 
     const cells = [];
     const conflictSummaryMap = new Map();
+    const factIndexMap = new Map(facts.map((fact, index) => [fact, index]));
 
     for (let actorIndex = 0; actorIndex < actorList.length; actorIndex++) {
         const actor = actorList[actorIndex];
@@ -305,16 +306,17 @@ export function buildKnowledgeMatrix(writing, actors = []) {
 
             const suppressedCanonIds = [];
             const cellConflicts = [];
-            const conflictAdaptationIds = new Map();
+            const conflictPeersByFact = new Map();
 
             for (const [canonId, list] of overridesByCanon.entries()) {
                 if (list.length >= 2) {
                     const adaptationIds = list.map(item => String(item.id || ''));
                     cellConflicts.push({ canonId, adaptationIds });
-                    for (const id of adaptationIds) {
-                        conflictAdaptationIds.set(id, adaptationIds.filter(other => other !== id));
+                    for (const item of list) {
+                        conflictPeersByFact.set(item, list.filter(other => other !== item));
                     }
-                    const key = `${canonId}::${[...adaptationIds].sort().join(',')}`;
+                    const sortedRowIndices = list.map(item => factIndexMap.get(item)).sort((a, b) => a - b);
+                    const key = `${canonId}::${sortedRowIndices.join(',')}`;
                     let summary = conflictSummaryMap.get(key);
                     if (!summary) {
                         const canonFact = factById.get(canonId);
@@ -337,7 +339,8 @@ export function buildKnowledgeMatrix(writing, actors = []) {
                     suppressedCanonIds.push(factId);
                     continue;
                 }
-                const conflict = conflictAdaptationIds.has(factId);
+                const conflictPeers = conflictPeersByFact.get(fact);
+                const conflict = Boolean(conflictPeers);
                 effectiveFacts.push({
                     id: factId,
                     kind: fact.kind,
@@ -349,7 +352,13 @@ export function buildKnowledgeMatrix(writing, actors = []) {
                     fromSceneId: typeof fact.fromSceneId === 'string' ? fact.fromSceneId : '',
                     overrides: typeof fact.overrides === 'string' ? fact.overrides : '',
                     conflict,
-                    ...(conflict ? { conflictsWith: [...conflictAdaptationIds.get(factId)] } : {}),
+                    ...(conflict
+                        ? {
+                            conflictsWith: conflictPeers.map(peer => (
+                                typeof peer.id === 'string' && peer.id ? peer.id : `#${factIndexMap.get(peer)}`
+                            )),
+                        }
+                        : {}),
                 });
             }
 

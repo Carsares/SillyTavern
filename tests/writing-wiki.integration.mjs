@@ -614,4 +614,133 @@ describe('L1 /api/search/wiki real isolated stack + loopback MediaWiki stub', { 
             await badEnvServer.close();
         }
     });
+
+    test('i) M3: /api/search/wiki/* returns terminal 404 without body parse/stub hits, while root 4096/4097/405/415/403 and sibling /api/search/* stay intact', async () => {
+        stub.resetHits();
+        stub.setHandler((_req, res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+                query: {
+                    search: [{ pageid: 555, title: '灯塔', snippet: '测试摘录' }],
+                },
+            }));
+        });
+
+        const { token, cookie } = await fetchCsrfSession(mainServer.port);
+        const common = {
+            'Host': `127.0.0.1:${mainServer.port}`,
+            'Origin': `http://127.0.0.1:${mainServer.port}`,
+            'Sec-Fetch-Site': 'same-origin',
+            'Cookie': cookie,
+            'X-CSRF-Token': token,
+        };
+
+        // 1) Nested path GET & POST -> 404, 0 stub hits
+        const getNested = await rawHttpRequest({
+            port: mainServer.port,
+            method: 'GET',
+            path: '/api/search/wiki/extra/nested',
+            headers: common,
+        });
+        assert.equal(getNested.status, 404);
+        assert.equal(getNested.json?.error?.code, 'not-found');
+
+        const postNested = await rawHttpRequest({
+            port: mainServer.port,
+            method: 'POST',
+            path: '/api/search/wiki/extra/nested',
+            headers: { ...common, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: '灯塔', lang: 'zh' }),
+        });
+        assert.equal(postNested.status, 404);
+        assert.equal(postNested.json?.error?.code, 'not-found');
+
+        // 2) Malformed JSON sent to nested path -> 404 (not 400 from parser), 0 stub hits
+        const malformedNested = await rawHttpRequest({
+            port: mainServer.port,
+            method: 'POST',
+            path: '/api/search/wiki/extra/nested',
+            headers: { ...common, 'Content-Type': 'application/json' },
+            body: '{"malformed-json',
+        });
+        assert.equal(malformedNested.status, 404);
+        assert.equal(malformedNested.json?.error?.code, 'not-found');
+
+        // 3) Huge chunked requests (>4 KiB and >100 KiB) sent to nested path -> 404, 0 stub hits
+        for (const totalBytes of [8 * 1024, 128 * 1024]) {
+            const res = await new Promise((resolve, reject) => {
+                const req = http.request({
+                    hostname: '127.0.0.1',
+                    port: mainServer.port,
+                    method: 'POST',
+                    path: '/api/search/wiki/extra/nested',
+                    headers: {
+                        ...common,
+                        'Content-Type': 'application/json',
+                        'Transfer-Encoding': 'chunked',
+                    },
+                }, res => {
+                    const chunks = [];
+                    res.on('data', c => chunks.push(c));
+                    res.on('end', () => {
+                        const raw = Buffer.concat(chunks).toString('utf8');
+                        let json = null;
+                        try { json = JSON.parse(raw); } catch { /* ignore */ }
+                        resolve({ status: res.statusCode || 0, text: raw, json });
+                    });
+                });
+                req.on('error', err => {
+                    if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') reject(err);
+                });
+                const chunk = 'x'.repeat(4096);
+                let sent = 0;
+                while (sent < totalBytes && !req.destroyed) {
+                    req.write(chunk);
+                    sent += chunk.length;
+                }
+                req.end();
+            });
+            assert.equal(res.status, 404);
+            assert.equal(res.json?.error?.code, 'not-found');
+        }
+        assert.equal(stub.hits.length, 0);
+
+        // 4) Root path exact 4096 bytes valid JSON enters validation (200) & 4097 bytes returns 413
+        const baseJson = '{"query":"灯塔","lang":"zh"}';
+        const exact4096 = `${' '.repeat(4096 - Buffer.byteLength(baseJson, 'utf8'))}${baseJson}`;
+        assert.equal(Buffer.byteLength(exact4096, 'utf8'), 4096);
+        const res4096 = await rawHttpRequest({
+            port: mainServer.port,
+            path: '/api/search/wiki',
+            headers: { ...common, 'Content-Type': 'application/json', 'Content-Length': '4096' },
+            body: exact4096,
+        });
+        assert.equal(res4096.status, 200);
+        assert.equal(stub.hits.length, 1);
+
+        const over4097 = ` ${exact4096}`;
+        assert.equal(Buffer.byteLength(over4097, 'utf8'), 4097);
+        const res4097 = await rawHttpRequest({
+            port: mainServer.port,
+            path: '/api/search/wiki',
+            headers: { ...common, 'Content-Type': 'application/json', 'Content-Length': '4097' },
+            body: over4097,
+        });
+        assert.equal(res4097.status, 413);
+        assert.equal(stub.hits.length, 1);
+
+        // 5) Root 405, 415, 403 and sibling /api/search/tavily remain unchanged
+        assert.equal((await rawHttpRequest({ port: mainServer.port, method: 'GET', path: '/api/search/wiki', headers: common })).status, 405);
+        assert.equal((await rawHttpRequest({ port: mainServer.port, path: '/api/search/wiki', headers: { ...common, 'Content-Type': 'text/plain' }, body: '{}' })).status, 415);
+        assert.equal((await rawHttpRequest({ port: mainServer.port, path: '/api/search/wiki', headers: { ...common, 'Origin': 'https://evil.example', 'Content-Type': 'application/json' }, body: baseJson })).status, 403);
+
+        const siblingRes = await rawHttpRequest({
+            port: mainServer.port,
+            path: '/api/search/tavily',
+            headers: { ...common, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: '' }),
+        });
+        // Sibling /api/search/tavily reaches searchRouter (not shadowed by /api/search/wiki 404)
+        assert.notEqual(siblingRes.status, 404);
+    });
 });

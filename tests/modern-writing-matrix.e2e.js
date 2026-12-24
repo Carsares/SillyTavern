@@ -402,4 +402,50 @@ for (const viewport of [
         expect(nonLoopback).toEqual([]);
         expect(pageErrors).toEqual([]);
     });
+
+    test(`M1 collapsed matrix lazy rendering at ${viewport.width}x${viewport.height}`, async ({ page, writing }) => {
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+
+        const pageErrors = [];
+        page.on('pageerror', err => pageErrors.push(err.message));
+
+        const seeded = await seedThreeActorWork(page, writing);
+
+        // Matrix panel starts collapsed; grid MUST NOT be rendered yet
+        const matrixPanel = page.locator('[data-matrix="panel"]');
+        await expect(matrixPanel).not.toHaveAttribute('open', '');
+        await expect(matrixPanel.locator('[data-matrix="grid"]')).toBeEmpty();
+
+        // Perform multiple edits while collapsed
+        const editorTextarea = field(page, '场景正文');
+        for (let i = 1; i <= 5; i++) {
+            await editorTextarea.fill(`折叠编辑第${i}次：林舟开口问道：“沈遥，底片还在吗？”`);
+        }
+
+        // Still collapsed -> grid remains empty (lazy)
+        await expect(matrixPanel).not.toHaveAttribute('open', '');
+        await expect(matrixPanel.locator('[data-matrix="grid"]')).toBeEmpty();
+
+        // Expand panel -> immediately renders latest text & deterministic findings cleanly
+        await matrixPanel.locator('summary').click();
+        await expect(matrixPanel).toHaveAttribute('open', '');
+        await expect(matrixPanel.locator(`[data-matrix-cell="${seeded.lin}:scene-2"]`)).toContainText('改编A：林舟暗中把底片转移到暗房夹层');
+        await expect(matrixPanel.locator('[data-matrix="static"]')).toContainText('可能提前出现');
+        await expect(matrixPanel.locator('[data-matrix="static"]')).toContainText('沈遥');
+
+        for (const selector of ['html', '#content', '#writing-panel-sources']) {
+            const overflow = await page.locator(selector).evaluate(el => el.scrollWidth - el.clientWidth);
+            expect(overflow, `${selector} lazy overflow at ${viewport.width}x${viewport.height}`).toBe(0);
+        }
+
+        if (process.env.ITEM23_SHOTS_DIR) {
+            await fs.mkdir(process.env.ITEM23_SHOTS_DIR, { recursive: true });
+            await page.screenshot({
+                path: path.join(process.env.ITEM23_SHOTS_DIR, `matrix-lazy-${viewport.label}.png`),
+                fullPage: false,
+            });
+        }
+
+        expect(pageErrors).toEqual([]);
+    });
 }

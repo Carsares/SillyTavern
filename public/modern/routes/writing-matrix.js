@@ -42,6 +42,8 @@ export function createMatrix({
     maxDurationMs = DEFAULT_MAX_DURATION_MS,
     maxCharsPerWindow = DEFAULT_MAX_CHARS_PER_WINDOW,
     now = () => Date.now(),
+    buildMatrix = buildKnowledgeMatrix,
+    runStaticAudit = runDeterministicContinuityAudit,
 }) {
     const part = name => find(`[data-matrix="${name}"]`);
     const field = name => find(`[data-matrix-field="${name}"]`);
@@ -61,10 +63,66 @@ export function createMatrix({
     let errorMessage = '';
     let lastBranchKey = '';
     let sessionToken = 0;
+    let viewsDirty = false;
+    let boundPanel = null;
+    let panelToggleHandler = null;
+    let boundSourcesPanel = null;
+    let sourcesObserver = null;
 
     const active = () => Boolean(run && run.phase !== 'ready');
     const generating = () => Boolean(run && run.phase === 'running');
     const pending = () => active();
+
+    function isPanelVisible() {
+        const panel = part('panel');
+        if (!panel || !panel.open) return false;
+        if (panel.hidden) return false;
+        if (typeof panel.closest === 'function' && panel.closest('[hidden]')) return false;
+        const sourcesPanel = find('#writing-panel-sources');
+        if (sourcesPanel && sourcesPanel.hidden) return false;
+        return true;
+    }
+
+    function unbindPanel() {
+        if (boundPanel && panelToggleHandler && typeof boundPanel.removeEventListener === 'function') {
+            boundPanel.removeEventListener('toggle', panelToggleHandler);
+        }
+        boundPanel = null;
+        panelToggleHandler = null;
+        if (sourcesObserver) {
+            sourcesObserver.disconnect();
+            sourcesObserver = null;
+        }
+        boundSourcesPanel = null;
+    }
+
+    function flushIfVisible() {
+        if (!work || !viewsDirty || !isPanelVisible()) return;
+        renderMatrixViews();
+        showPreview();
+        updateControls();
+    }
+
+    function bindPanel() {
+        unbindPanel();
+        const panel = part('panel');
+        boundPanel = panel || null;
+        if (boundPanel && typeof boundPanel.addEventListener === 'function') {
+            panelToggleHandler = () => {
+                flushIfVisible();
+            };
+            boundPanel.addEventListener('toggle', panelToggleHandler);
+        }
+        const sourcesPanel = (typeof panel?.closest === 'function' ? panel.closest('#writing-panel-sources') : null)
+            || find('#writing-panel-sources');
+        boundSourcesPanel = sourcesPanel || null;
+        if (boundSourcesPanel && typeof MutationObserver === 'function' && typeof boundSourcesPanel.nodeType === 'number') {
+            sourcesObserver = new MutationObserver(() => {
+                flushIfVisible();
+            });
+            sourcesObserver.observe(boundSourcesPanel, { attributes: true, attributeFilter: ['hidden'] });
+        }
+    }
 
     function currentActors() {
         if (!work) return [];
@@ -191,9 +249,10 @@ export function createMatrix({
 
     function renderMatrixViews() {
         if (!work) return;
+        viewsDirty = false;
         const actors = currentActors();
-        matrix = buildKnowledgeMatrix(work.writing, actors);
-        staticFindings = runDeterministicContinuityAudit(work.writing, actors);
+        matrix = buildMatrix(work.writing, actors);
+        staticFindings = runStaticAudit(work.writing, actors);
 
         if (filter.actorId && !matrix.actors.some(item => item.id === filter.actorId)) {
             filter.actorId = '';
@@ -269,6 +328,11 @@ export function createMatrix({
             if (token !== sessionToken || !work || work.id !== targetId) return;
             loadedActorsForWorkId = targetId;
             loadedActors = Array.isArray(actors) ? actors : [];
+            if (!isPanelVisible()) {
+                viewsDirty = true;
+                updateControls();
+                return;
+            }
             renderMatrixViews();
             updateControls();
         } catch {
@@ -295,6 +359,7 @@ export function createMatrix({
             }
         }
         if (!work) {
+            viewsDirty = false;
             updateControls();
             return;
         }
@@ -304,6 +369,11 @@ export function createMatrix({
             showError('');
             showResults();
         }
+        if (!isPanelVisible()) {
+            viewsDirty = true;
+            updateControls();
+            return;
+        }
         renderMatrixViews();
         showPreview();
         updateControls();
@@ -312,7 +382,12 @@ export function createMatrix({
     function open() {
         work = view.draft?.id ? view.draft : null;
         lastBranchKey = branchKeyOf(work);
-        if (!work) return;
+        unbindPanel();
+        if (!work) {
+            viewsDirty = false;
+            return;
+        }
+        bindPanel();
         showConnections();
         refresh();
         void ensureActorsLoaded();
@@ -320,6 +395,7 @@ export function createMatrix({
 
     function reset() {
         sessionToken++;
+        unbindPanel();
         abortRun(true);
         work = null;
         loadedActorsForWorkId = '';
@@ -332,6 +408,7 @@ export function createMatrix({
         preview = null;
         notice = '';
         lastBranchKey = '';
+        viewsDirty = false;
         showError('');
         showPreview();
         showResults();
@@ -680,12 +757,28 @@ export function createMatrix({
         const key = target.dataset.matrixField;
         if (key === 'actor') {
             filter.actorId = target.value || '';
-            const gridEl = part('grid');
-            if (gridEl && matrix) gridEl.innerHTML = renderMatrixGrid(matrix, filter);
+            if (!isPanelVisible()) {
+                viewsDirty = true;
+                return;
+            }
+            if (viewsDirty || !matrix) {
+                renderMatrixViews();
+            } else {
+                const gridEl = part('grid');
+                if (gridEl) gridEl.innerHTML = renderMatrixGrid(matrix, filter);
+            }
         } else if (key === 'scene') {
             filter.sceneId = target.value || '';
-            const gridEl = part('grid');
-            if (gridEl && matrix) gridEl.innerHTML = renderMatrixGrid(matrix, filter);
+            if (!isPanelVisible()) {
+                viewsDirty = true;
+                return;
+            }
+            if (viewsDirty || !matrix) {
+                renderMatrixViews();
+            } else {
+                const gridEl = part('grid');
+                if (gridEl) gridEl.innerHTML = renderMatrixGrid(matrix, filter);
+            }
         } else if (key === 'connection') {
             if (active()) return;
             connectionId = target.value || '';

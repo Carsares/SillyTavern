@@ -612,6 +612,147 @@ test('createWikiRouter enforces per-user, global, and concurrent rate limits wit
     assert.equal(fetchCalls, 4);
 });
 
+test('M3: createWikiRouter returns terminal 404 for /api/search/wiki/* without reading body or falling through to 500mb parser, preserving root & sibling routes', async t => {
+    let fetchCalls = 0;
+    let genericParserHits = 0;
+
+    const app = express();
+    app.use((req, _res, next) => {
+        req.user = { handle: 'alice' };
+        next();
+    });
+    app.use('/api/search/wiki', createWikiRouter({
+        csrfEnabled: true,
+        env: { NODE_ENV: 'production' },
+        lookupImpl: async () => [{ address: '198.35.26.96', family: 4 }],
+        fetchImpl: async () => {
+            fetchCalls++;
+            return new Response(JSON.stringify({ query: { search: [{ pageid: 9, title: '灯塔', snippet: '光学' }] } }), {
+                status: 200,
+                headers: { 'content-type': 'application/json; charset=utf-8' },
+            });
+        },
+    }));
+
+    // Sentinel 500mb generic parser mounted AFTER /api/search/wiki (mirrors server-main.js)
+    const genericJson = express.json({ limit: '500mb' });
+    app.use((req, res, next) => {
+        genericParserHits++;
+        return genericJson(req, res, next);
+    });
+    app.post('/api/search/sibling', (req, res) => {
+        res.status(200).json({ ok: true, echo: req.body?.ping || '' });
+    });
+
+    const srv = await startServer(app, t);
+
+    // 1) Nested path GET & POST -> 404, 0 generic parser hits, 0 upstream hits
+    const getNested = await rawRequest({ port: srv.port, method: 'GET', path: '/api/search/wiki/extra/nested' });
+    assert.equal(getNested.status, 404);
+    assert.equal(getNested.json?.error?.code, 'not-found');
+
+    const postNested = await rawRequest({
+        port: srv.port,
+        method: 'POST',
+        path: '/api/search/wiki/extra/nested',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '灯塔' }),
+    });
+    assert.equal(postNested.status, 404);
+    assert.equal(postNested.json?.error?.code, 'not-found');
+
+    // 2) Malformed JSON sent to nested path -> 404 (body NOT parsed!), 0 generic parser hits
+    const malformedNested = await rawRequest({
+        port: srv.port,
+        method: 'POST',
+        path: '/api/search/wiki/extra/nested',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"broken-json',
+    });
+    assert.equal(malformedNested.status, 404);
+    assert.equal(malformedNested.json?.error?.code, 'not-found');
+
+    // 3) Huge chunked requests (>4 KiB and >100 KiB) sent to nested path -> 404, 0 generic parser hits, 0 upstream hits
+    for (const totalBytes of [8 * 1024, 128 * 1024]) {
+        const res = await new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: '127.0.0.1',
+                port: srv.port,
+                method: 'POST',
+                path: '/api/search/wiki/extra/nested',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Transfer-Encoding': 'chunked',
+                },
+            }, res => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json = null;
+                    try { json = JSON.parse(text); } catch { /* ignore */ }
+                    resolve({ status: res.statusCode, text, json });
+                });
+            });
+            req.on('error', err => {
+                // Server may close socket early once 404 is sent without reading huge body
+                if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') reject(err);
+            });
+            const chunk = 'a'.repeat(4096);
+            let sent = 0;
+            while (sent < totalBytes && !req.destroyed) {
+                req.write(chunk);
+                sent += chunk.length;
+            }
+            req.end();
+        });
+        assert.equal(res.status, 404);
+        assert.equal(res.json?.error?.code, 'not-found');
+    }
+
+    assert.equal(genericParserHits, 0);
+    assert.equal(fetchCalls, 0);
+
+    // 4) Root path exact 4096 bytes valid JSON enters validation (200), 4097 bytes returns 413
+    const baseJson = '{"query":"灯塔","lang":"zh"}';
+    const exact4096 = `${' '.repeat(4096 - Buffer.byteLength(baseJson))}${baseJson}`;
+    assert.equal(Buffer.byteLength(exact4096), 4096);
+    const res4096 = await rawRequest({
+        port: srv.port,
+        path: '/api/search/wiki',
+        headers: { 'Content-Type': 'application/json', 'Origin': srv.origin, 'Sec-Fetch-Site': 'same-origin' },
+        body: exact4096,
+    });
+    assert.equal(res4096.status, 200);
+    assert.equal(fetchCalls, 1);
+
+    const over4097 = ` ${exact4096}`;
+    assert.equal(Buffer.byteLength(over4097), 4097);
+    const res4097 = await rawRequest({
+        port: srv.port,
+        path: '/api/search/wiki',
+        headers: { 'Content-Type': 'application/json', 'Origin': srv.origin, 'Sec-Fetch-Site': 'same-origin' },
+        body: over4097,
+    });
+    assert.equal(res4097.status, 413);
+    assert.equal(genericParserHits, 0);
+
+    // 5) Root 405 / 415 / 403 and sibling /api/search/* route remain intact
+    assert.equal((await rawRequest({ port: srv.port, method: 'GET', path: '/api/search/wiki' })).status, 405);
+    assert.equal((await rawRequest({ port: srv.port, path: '/api/search/wiki', headers: { 'Content-Type': 'text/plain' }, body: '{}' })).status, 415);
+    assert.equal((await rawRequest({ port: srv.port, path: '/api/search/wiki', headers: { 'Content-Type': 'application/json', 'Origin': 'https://evil.example' }, body: baseJson })).status, 403);
+
+    const siblingRes = await rawRequest({
+        port: srv.port,
+        path: '/api/search/sibling',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ping: 'pong' }),
+    });
+    assert.equal(siblingRes.status, 200);
+    assert.deepEqual(siblingRes.json, { ok: true, echo: 'pong' });
+    assert.equal(genericParserHits, 1);
+});
+
 // ============================================================================
 // 6. Frontend actions, privateHints, and research panel regression tests
 // ============================================================================

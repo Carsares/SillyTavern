@@ -961,5 +961,15 @@ export function createWikiRouter(options = {}) {
         }
     });
 
+    // 8) Terminal 404 fallback for illegal subpaths under `/api/search/wiki/*` without reading body or calling next()
+    router.use((_req, res) => {
+        return res.status(404).json({
+            error: {
+                code: 'not-found',
+                message: '未找到对应的公开百科搜索接口路径。',
+            },
+        });
+    });
+
     return router;
 }

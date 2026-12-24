@@ -613,19 +613,45 @@ test('finalizeContinuityRun blocks pass on failure, truncation, budget block, fi
     }
 });
 
-function createRouteHarness(draftOverrides = {}, routeOptions = {}) {
+function createRouteHarness(draftOverrides = {}, routeOptions = {}, harnessOptions = {}) {
     const controls = new Map();
-    const makeEl = () => ({
-        value: '',
-        textContent: '',
-        innerHTML: '',
-        hidden: false,
-        disabled: false,
-        dataset: {},
-        classList: { toggle() {} },
-    });
+    const makeEl = (extra = {}) => {
+        const listeners = new Map();
+        return {
+            value: '',
+            textContent: '',
+            innerHTML: '',
+            hidden: false,
+            disabled: false,
+            open: false,
+            dataset: {},
+            classList: { toggle() {} },
+            addEventListener(type, fn) {
+                let set = listeners.get(type);
+                if (!set) {
+                    set = new Set();
+                    listeners.set(type, set);
+                }
+                set.add(fn);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            dispatchEvent(type) {
+                for (const fn of [...(listeners.get(type) || [])]) fn({ type, target: this });
+            },
+            listenerCount(type) {
+                return listeners.get(type)?.size || 0;
+            },
+            ...extra,
+        };
+    };
     const find = selector => {
-        if (!controls.has(selector)) controls.set(selector, makeEl());
+        if (!controls.has(selector)) {
+            controls.set(selector, makeEl(selector === '[data-matrix="panel"]'
+                ? { open: harnessOptions.panelOpen ?? true }
+                : {}));
+        }
         return controls.get(selector);
     };
 
@@ -1003,5 +1029,363 @@ test('route filters matrix via handleChange, passes selected connectionId, block
     h.matrixRoute.dispose();
     assert.equal(h.matrixRoute.active, false);
     assert.equal(h.matrixRoute.pending, false);
+});
+
+test('M2: empty-ID adaptations dedup by fact reference preserving peer info and never collide with unrelated empty-ID facts', () => {
+    const writing = {
+        scenes: [
+            { id: 's1', title: '一场', text: '场景一正文' },
+            { id: 's2', title: '二场', text: '场景二正文' },
+        ],
+        research: {
+            strict: false,
+            aliases: [],
+            facts: [
+                makeFact('canon-a', '原作A：钟声在子夜响起', { fromSceneId: 's1', visibleTo: null }),
+                makeFact('canon-b', '原作B：码头南门上锁', { fromSceneId: 's1', visibleTo: null }),
+                // Index 2 & 3: two empty-ID adaptations overriding canon-a (visible to lin at s1)
+                makeFact('', '空ID改编A1：钟声在黎明响起', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's1',
+                    visibleTo: ['lin'],
+                }),
+                makeFact('', '空ID改编A2：钟声在午后响起', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's1',
+                    visibleTo: ['lin'],
+                }),
+                // Index 4: unrelated empty-ID canon fact
+                makeFact('', '无关空ID原作：海雾很浓', {
+                    kind: 'canon',
+                    overrides: '',
+                    fromSceneId: 's1',
+                    visibleTo: null,
+                }),
+                // Index 5: unrelated empty-ID adaptation fact (not overriding anything)
+                makeFact('', '无关空ID改编：灯塔漆成白色', {
+                    kind: 'adaptation',
+                    overrides: '',
+                    fromSceneId: 's1',
+                    visibleTo: null,
+                }),
+                // Index 6: empty-ID adaptation overriding DIFFERENT canon (single override -> no conflict)
+                makeFact('', '空ID单条改编B1：码头南门敞开', {
+                    kind: 'adaptation',
+                    overrides: 'canon-b',
+                    fromSceneId: 's1',
+                    visibleTo: ['lin'],
+                }),
+                // Index 7: invisible empty-ID adaptation overriding canon-a (only visible to zhou)
+                makeFact('', '对林舟不可见的空ID改编A3', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's1',
+                    visibleTo: ['zhou'],
+                }),
+                // Index 8: not-yet-effective empty-ID adaptation overriding canon-a (starts at s2)
+                makeFact('', '二场起效的空ID改编A4', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's2',
+                    visibleTo: ['lin'],
+                }),
+                // Index 9 & 10: a SECOND distinct pair of empty-ID adaptations overriding canon-a (visible to shen at s1)
+                makeFact('', '沈遥视角空ID改编A5', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's1',
+                    visibleTo: ['shen'],
+                }),
+                makeFact('', '沈遥视角空ID改编A6', {
+                    kind: 'adaptation',
+                    overrides: 'canon-a',
+                    fromSceneId: 's1',
+                    visibleTo: ['shen'],
+                }),
+                // Non-empty duplicate ID to verify existing duplicate_fact_id anomaly stays intact
+                makeFact('dup-id', '重复编号一条', { fromSceneId: 's1', visibleTo: null }),
+                makeFact('dup-id', '重复编号二条', { fromSceneId: 's1', visibleTo: null }),
+            ],
+        },
+    };
+
+    const matrix = buildKnowledgeMatrix(writing, makeActors());
+
+    // lin @ s1: ONLY A1 (#2) and A2 (#3) conflict with each other; unrelated empty-ID facts & single override B1 have conflict: false
+    const linS1 = getCell(matrix, 'lin', 's1');
+    const byText = text => linS1.facts.find(f => f.text === text);
+
+    const a1 = byText('空ID改编A1：钟声在黎明响起');
+    const a2 = byText('空ID改编A2：钟声在午后响起');
+    assert.ok(a1 && a2);
+    assert.equal(a1.conflict, true);
+    assert.equal(a2.conflict, true);
+    assert.deepEqual(a1.conflictsWith, ['#3']);
+    assert.deepEqual(a2.conflictsWith, ['#2']);
+
+    const unrelatedCanon = byText('无关空ID原作：海雾很浓');
+    const unrelatedAdapt = byText('无关空ID改编：灯塔漆成白色');
+    const singleOverrideB = byText('空ID单条改编B1：码头南门敞开');
+    assert.equal(unrelatedCanon?.conflict, false);
+    assert.equal(Object.hasOwn(unrelatedCanon, 'conflictsWith'), false);
+    assert.equal(unrelatedAdapt?.conflict, false);
+    assert.equal(Object.hasOwn(unrelatedAdapt, 'conflictsWith'), false);
+    assert.equal(singleOverrideB?.conflict, false);
+    assert.equal(Object.hasOwn(singleOverrideB, 'conflictsWith'), false);
+
+    // Invisible (A3) and not-yet-effective (A4) are excluded from lin @ s1
+    assert.equal(byText('对林舟不可见的空ID改编A3'), undefined);
+    assert.equal(byText('二场起效的空ID改编A4'), undefined);
+
+    // zhou @ s1 sees only A3 (single override for canon-a) -> conflict: false!
+    const zhouS1 = getCell(matrix, 'zhou', 's1');
+    const zhouA3 = zhouS1.facts.find(f => f.text === '对林舟不可见的空ID改编A3');
+    assert.equal(zhouA3?.conflict, false);
+
+    // lin @ s2 sees A1 (#2), A2 (#3), AND A4 (#8) -> all 3 conflict with their 2 peers
+    const linS2 = getCell(matrix, 'lin', 's2');
+    const a4S2 = linS2.facts.find(f => f.text === '二场起效的空ID改编A4');
+    assert.equal(a4S2?.conflict, true);
+    assert.deepEqual(a4S2.conflictsWith, ['#2', '#3']);
+
+    // conflictSummaryMap MUST NOT merge distinct empty-ID pairs overriding canon-a!
+    // Expect 3 distinct summaries: (#2,#3) for lin@s1, (#2,#3,#8) for lin@s2, (#9,#10) for shen@s1+s2
+    assert.equal(matrix.overview.adaptationConflicts.length, 3);
+
+    // Non-empty duplicate_fact_id anomaly remains intact
+    assert.ok(matrix.overview.anomalies.some(a => a.type === 'duplicate_fact_id' && a.factId === 'dup-id'));
+});
+
+test('M1: collapsed panel skips matrix build, static audit, and DOM writes across 100 edits, then renders ONCE on expand with latest text & filters', () => {
+    let buildCalls = 0;
+    let auditCalls = 0;
+    let domWrites = 0;
+
+    const h = createRouteHarness({}, {
+        buildMatrix(writing, actors) {
+            buildCalls++;
+            return buildKnowledgeMatrix(writing, actors);
+        },
+        runStaticAudit(writing, actors) {
+            auditCalls++;
+            return runDeterministicContinuityAudit(writing, actors);
+        },
+    }, { panelOpen: false });
+
+    // Instrument innerHTML write counters on matrix view containers
+    for (const sel of ['[data-matrix="overview"]', '[data-matrix="grid"]', '[data-matrix="static"]', '[data-matrix-field="actor"]', '[data-matrix-field="scene"]']) {
+        const el = h.find(sel);
+        let value = el.innerHTML;
+        Object.defineProperty(el, 'innerHTML', {
+            get() { return value; },
+            set(next) {
+                domWrites++;
+                value = next;
+            },
+            configurable: true,
+        });
+    }
+
+    // Panel started collapsed -> open() must NOT have built matrix or run static audit
+    assert.equal(buildCalls, 0);
+    assert.equal(auditCalls, 0);
+    assert.equal(domWrites, 0);
+
+    // Simulate 100 consecutive text edits + refresh() while collapsed
+    const baseBuild = buildCalls;
+    const baseAudit = auditCalls;
+    const baseDomWrites = domWrites;
+    for (let i = 1; i <= 100; i++) {
+        h.draft.writing.scenes[0].text = `草稿迭代第 ${i} 版，林舟在码头等待沈遥。`;
+        h.edits = i;
+        h.matrixRoute.refresh();
+    }
+    assert.equal(buildCalls - baseBuild, 0);
+    assert.equal(auditCalls - baseAudit, 0);
+    assert.equal(domWrites - baseDomWrites, 0);
+
+    // Change filter while collapsed -> still no build/DOM writes
+    h.matrixRoute.handleChange({ dataset: { matrixField: 'actor' }, value: 'lin' });
+    assert.equal(buildCalls, 0);
+    assert.equal(auditCalls, 0);
+    assert.equal(domWrites, 0);
+
+    // Expand panel via open = true + toggle -> renders EXACTLY ONCE with latest text & filter!
+    const panel = h.find('[data-matrix="panel"]');
+    panel.open = true;
+    panel.dispatchEvent('toggle');
+    assert.equal(buildCalls, 1);
+    assert.equal(auditCalls, 1);
+    assert.ok(domWrites > 0);
+    assert.match(h.find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="lin:s1"/);
+    assert.doesNotMatch(h.find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="shen:s1"/);
+    // Static audit reflects latest edit (memory stale because s1 text changed)
+    assert.match(h.find('[data-matrix="static"]').innerHTML, /场景记忆已过期/);
+
+    // Close and re-open without edits -> zero redundant rebuilds!
+    const writesAfterExpand = domWrites;
+    panel.open = false;
+    panel.dispatchEvent('toggle');
+    panel.open = true;
+    panel.dispatchEvent('toggle');
+    assert.equal(buildCalls, 1);
+    assert.equal(auditCalls, 1);
+    assert.equal(domWrites, writesAfterExpand);
+});
+
+test('M1: collapsed edge cases — branch switch, stale-run abort, late async actors, hidden tab panel, and zero listener leaks', async () => {
+    let buildCalls = 0;
+    let auditCalls = 0;
+    let resolveActors;
+    const actorsPromise = new Promise(resolve => { resolveActors = resolve; });
+
+    const controls = new Map();
+    const makeEl = (extra = {}) => {
+        const listeners = new Map();
+        return {
+            value: '',
+            textContent: '',
+            innerHTML: '',
+            hidden: false,
+            disabled: false,
+            open: false,
+            dataset: {},
+            classList: { toggle() {} },
+            addEventListener(type, fn) {
+                let set = listeners.get(type);
+                if (!set) { set = new Set(); listeners.set(type, set); }
+                set.add(fn);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            dispatchEvent(type) {
+                for (const fn of [...(listeners.get(type) || [])]) fn({ type, target: this });
+            },
+            listenerCount(type) {
+                return listeners.get(type)?.size || 0;
+            },
+            ...extra,
+        };
+    };
+    const find = selector => {
+        if (!controls.has(selector)) controls.set(selector, makeEl());
+        return controls.get(selector);
+    };
+
+    const draft = {
+        id: 'work-lazy',
+        title: '雾港',
+        contentRevision: 1,
+        connectionId: 'conn-1',
+        // characters omitted -> triggers async api.characters()!
+        writing: makeBaseWriting(),
+    };
+    const view = {
+        draft,
+        connections: [{ id: 'conn-1', name: '审稿连接', revision: 1 }],
+        busy: '',
+        dirty: false,
+        conflict: false,
+    };
+    let edits = 0;
+    let stopCount = 0;
+    let resolveRun;
+    const matrixRoute = createMatrix({
+        find,
+        view,
+        getEdits: () => edits,
+        api: {
+            characters: () => actorsPromise,
+            createTask: () => ({
+                turn: { id: 't-lazy', status: 'running' },
+                finishReason: 'stop',
+                truncated: false,
+                stop() { stopCount++; },
+                run: () => new Promise(resolve => { resolveRun = resolve; }),
+            }),
+        },
+        buildMatrix(w, a) {
+            buildCalls++;
+            return buildKnowledgeMatrix(w, a);
+        },
+        runStaticAudit(w, a) {
+            auditCalls++;
+            return runDeterministicContinuityAudit(w, a);
+        },
+    });
+
+    const panel = find('[data-matrix="panel"]');
+    const sourcesPanel = find('#writing-panel-sources');
+
+    // Open while collapsed
+    matrixRoute.open();
+    assert.equal(panel.listenerCount('toggle'), 1);
+    assert.equal(buildCalls, 0);
+    assert.equal(auditCalls, 0);
+
+    // Late async actor arrival while collapsed -> MUST NOT build or write DOM!
+    resolveActors(makeActors());
+    await actorsPromise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(buildCalls, 0);
+    assert.equal(auditCalls, 0);
+    assert.equal(find('[data-matrix="grid"]').innerHTML, '');
+
+    // Expand -> immediately shows loaded actors with EXACTLY ONE build!
+    panel.open = true;
+    panel.dispatchEvent('toggle');
+    assert.equal(buildCalls, 1);
+    assert.equal(auditCalls, 1);
+    assert.match(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="lin:s1"/);
+
+    // Start audit, then collapse panel & edit text -> stale run MUST still abort while collapsed!
+    const runPromise = matrixRoute.handleAction('audit');
+    assert.equal(matrixRoute.active, true);
+    panel.open = false;
+    panel.dispatchEvent('toggle');
+    edits += 1;
+    matrixRoute.refresh();
+    assert.equal(matrixRoute.active, false);
+    assert.equal(stopCount, 1);
+    assert.equal(buildCalls, 1);
+    resolveRun(JSON.stringify({ status: 'pass', findings: [] }));
+    await runPromise;
+
+    // Branch switch while collapsed -> resets filters, clears state, does NOT rebuild until expanded
+    matrixRoute.handleChange({ dataset: { matrixField: 'actor' }, value: 'lin' });
+    draft.writing.timeline.id = 'alt-branch';
+    matrixRoute.refresh();
+    assert.equal(buildCalls, 1);
+    assert.match(find('[data-matrix="status"]').textContent, /故事线或作品已切换/);
+
+    // Expand -> rebuilds once for new branch with cleared filter (all 3 actors visible)
+    panel.open = true;
+    panel.dispatchEvent('toggle');
+    assert.equal(buildCalls, 2);
+    assert.match(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="shen:s1"/);
+
+    // Tab switch hides #writing-panel-sources even though details.open === true -> skips rebuilds while hidden
+    sourcesPanel.hidden = true;
+    draft.writing.scenes[0].text = '隐藏页签期间的新文本';
+    matrixRoute.refresh();
+    assert.equal(buildCalls, 2);
+
+    // Switching back to #writing-panel-sources (hidden = false) + refresh() renders ONCE
+    sourcesPanel.hidden = false;
+    matrixRoute.refresh();
+    assert.equal(buildCalls, 3);
+
+    // Rapid open/close/open & re-open() / reset() / dispose() -> zero listener leaks!
+    for (let i = 0; i < 5; i++) {
+        matrixRoute.open();
+        assert.equal(panel.listenerCount('toggle'), 1);
+    }
+    matrixRoute.reset();
+    assert.equal(panel.listenerCount('toggle'), 0);
+    matrixRoute.dispose();
+    assert.equal(panel.listenerCount('toggle'), 0);
 });
 
