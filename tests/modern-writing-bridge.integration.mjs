@@ -20,6 +20,7 @@ import {
     BRIDGE_SCHEMA_VERSION,
     MAX_BRIDGE_BYTES,
     buildPlaceholderAvatarPng,
+    closeBridgeState,
     createBridgeRouter,
     createBridgeState,
     ensureBridgeRecovered,
@@ -1742,5 +1743,445 @@ describe('L1 Bridge Router deterministic edge cases (expiry, cross-user, 429, ta
         });
         assert.equal(commitB2.status, 200);
         assert.deepEqual(commitB2.json?.importedWorldbookIds, ['BobBookTwo']);
+    });
+
+    test('RB3-A: host.withUserDataChange during partial /commit upload drains active request and returns 503 workspace-changing without mutating replacement workspace', async t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-bridge-rb3-partial-reset-'));
+        const characters = path.join(root, 'characters');
+        const worlds = path.join(root, 'worlds');
+        fs.mkdirSync(characters, { recursive: true });
+        fs.mkdirSync(worlds, { recursive: true });
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const userDirs = { root, characters, worlds };
+
+        const host = createConversationHost({ csrfEnabled: true });
+        t.after(() => host.close());
+
+        let partialChunkSeenResolve = null;
+        const partialChunkSeen = new Promise(resolve => { partialChunkSeenResolve = resolve; });
+
+        const app = express();
+        app.use((req, _res, next) => {
+            req.user = { profile: { handle: 'alice' }, directories: userDirs };
+            req.session = { handle: 'alice', csrfToken: 'csrf-alice-partial-reset' };
+            if (req.method === 'POST' && req.path.endsWith('/commit')) {
+                req.once('data', () => partialChunkSeenResolve?.());
+            }
+            next();
+        });
+        app.use('/api/conversation/v1', host.middleware);
+
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        t.after(() => new Promise(resolve => server.close(resolve)));
+        const port = server.address().port;
+
+        const loreRaw = Buffer.from(JSON.stringify({
+            schema: BRIDGE_SCHEMA,
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            exportedAt: '2026-12-24T00:00:00.000Z',
+            producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+            bundleKind: 'lorebook',
+            linkedLorebooks: [{
+                id: 'book-partial-reset',
+                name: 'PartialResetBook',
+                scan_depth: 4,
+                token_budget: 2048,
+                recursive_scanning: false,
+                entries: [{
+                    id: 0,
+                    comment: 'entry',
+                    keys: ['beacon'],
+                    secondary_keys: [],
+                    content: 'Partial reset test content',
+                    enabled: true,
+                    constant: false,
+                    selective: false,
+                    selective_logic: 0,
+                    insertion_order: 100,
+                    position: 1,
+                    case_sensitive: false,
+                    match_whole_words: false,
+                    use_regex: false,
+                    delay: 0,
+                    sticky: 0,
+                    cooldown: 0,
+                    group: '',
+                    probability: 100,
+                    use_probability: false,
+                    exclude_recursion: false,
+                    prevent_recursion: false,
+                }],
+            }],
+        }), 'utf8');
+
+        // 1) Obtain a valid preview token
+        const prev = await rawHttpRequest({
+            port,
+            method: 'POST',
+            urlPath: `${BRIDGE_BASE}/preview`,
+            headers: {
+                'Host': `127.0.0.1:${port}`,
+                'Origin': `http://127.0.0.1:${port}`,
+                'Sec-Fetch-Site': 'same-origin',
+                'Content-Type': 'application/json',
+                'Content-Length': String(loreRaw.length),
+            },
+            body: loreRaw,
+        });
+        assert.equal(prev.status, 200);
+
+        const commitBodyStr = JSON.stringify({
+            schemaVersion: 1,
+            token: prev.json.token,
+            clientRequestId: 'rb3-partial-reset-req',
+            decisions: prev.json.decisions,
+            options: prev.json.options,
+        });
+        const commitBodyBuf = Buffer.from(commitBodyStr, 'utf8');
+        const splitIdx = Math.floor(commitBodyBuf.length / 2);
+        const firstHalf = commitBodyBuf.subarray(0, splitIdx);
+        const secondHalf = commitBodyBuf.subarray(splitIdx);
+
+        // 2) Start POST /commit with ONLY the first half of the JSON body, keeping socket open
+        let commitResResolve;
+        let commitResReject;
+        const commitResPromise = new Promise((resolve, reject) => {
+            commitResResolve = resolve;
+            commitResReject = reject;
+        });
+        const partialReq = http.request({
+            hostname: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: `${BRIDGE_BASE}/commit`,
+            headers: {
+                'Host': `127.0.0.1:${port}`,
+                'Origin': `http://127.0.0.1:${port}`,
+                'Sec-Fetch-Site': 'same-origin',
+                'Content-Type': 'application/json',
+                'Content-Length': String(commitBodyBuf.length),
+            },
+        }, res => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let json = null;
+                try { json = JSON.parse(text); } catch { /* non-JSON */ }
+                commitResResolve({ status: res.statusCode || 0, text, json });
+            });
+        });
+        partialReq.on('error', commitResReject);
+        partialReq.write(firstHalf);
+
+        // Wait deterministically until express.json() has received the first half and is waiting for the rest
+        await partialChunkSeen;
+
+        // 3) Start host.withUserDataChange while the partial /commit upload is still open
+        let resetStarted = false;
+        let resetDone = false;
+        const resetPromise = host.withUserDataChange(userDirs.root, () => {
+            resetStarted = true;
+            fs.rmSync(userDirs.root, { recursive: true, force: true });
+            fs.mkdirSync(userDirs.characters, { recursive: true });
+            fs.mkdirSync(userDirs.worlds, { recursive: true });
+        }).then(() => {
+            resetDone = true;
+        });
+
+        // Give event loop a chance to run; reset MUST wait for the active partial upload to drain!
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(resetStarted, false, 'withUserDataChange must wait for active partial /commit upload to drain before mutating disk');
+        assert.equal(resetDone, false, 'withUserDataChange must not complete while partial /commit upload is open');
+
+        // 4) Send remaining half of JSON body -> post-parser gate must immediately return 503 workspace-changing
+        partialReq.end(secondHalf);
+        const commitRes = await commitResPromise;
+        assert.equal(commitRes.status, 503);
+        assert.equal(commitRes.json?.error?.code, 'workspace-changing');
+
+        // 5) Now withUserDataChange must finish cleanly
+        await resetPromise;
+        assert.equal(resetStarted, true);
+        assert.equal(resetDone, true);
+
+        // Replacement workspace must have ZERO imported files and ZERO .bridge-staging directory
+        assert.deepEqual(fs.readdirSync(userDirs.characters), []);
+        assert.deepEqual(fs.readdirSync(userDirs.worlds), []);
+        assert.equal(fs.existsSync(path.join(userDirs.root, '.bridge-staging')), false);
+    });
+
+    test('RB3-B: host.close() and closeBridgeState during partial /commit upload drain cleanly, return 503 shutting-down, and clear rootGenerations', async t => {
+        const makeFixture = label => {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), `st-bridge-rb3-partial-close-${label}-`));
+            const characters = path.join(root, 'characters');
+            const worlds = path.join(root, 'worlds');
+            fs.mkdirSync(characters, { recursive: true });
+            fs.mkdirSync(worlds, { recursive: true });
+            t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+            return { root, characters, worlds };
+        };
+
+        const loreRaw = Buffer.from(JSON.stringify({
+            schema: BRIDGE_SCHEMA,
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            exportedAt: '2026-12-24T00:00:00.000Z',
+            producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+            bundleKind: 'lorebook',
+            linkedLorebooks: [{
+                id: 'book-partial-close',
+                name: 'PartialCloseBook',
+                scan_depth: 4,
+                token_budget: 2048,
+                recursive_scanning: false,
+                entries: [{
+                    id: 0,
+                    comment: 'entry',
+                    keys: ['beacon'],
+                    secondary_keys: [],
+                    content: 'Partial close test content',
+                    enabled: true,
+                    constant: false,
+                    selective: false,
+                    selective_logic: 0,
+                    insertion_order: 100,
+                    position: 1,
+                    case_sensitive: false,
+                    match_whole_words: false,
+                    use_regex: false,
+                    delay: 0,
+                    sticky: 0,
+                    cooldown: 0,
+                    group: '',
+                    probability: 100,
+                    use_probability: false,
+                    exclude_recursion: false,
+                    prevent_recursion: false,
+                }],
+            }],
+        }), 'utf8');
+
+        // Part 1: Direct bridgeState verification (asserting rootGenerations.size === 0 & recoveredRoots.size === 0)
+        {
+            const userDirs = makeFixture('state');
+            const bridgeState = createBridgeState();
+            let partialChunkSeenResolve = null;
+            const partialChunkSeen = new Promise(resolve => { partialChunkSeenResolve = resolve; });
+
+            const app = express();
+            app.use((req, _res, next) => {
+                req.user = { profile: { handle: 'alice' }, directories: userDirs };
+                req.session = { handle: 'alice', csrfToken: 'csrf-partial-close-state' };
+                if (req.method === 'POST' && req.path.endsWith('/commit')) {
+                    req.once('data', () => partialChunkSeenResolve?.());
+                }
+                next();
+            });
+            app.use('/bridge', createBridgeRouter(null, { csrfEnabled: true, bridgeState }));
+
+            const server = http.createServer(app);
+            await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+            t.after(() => new Promise(resolve => server.close(resolve)));
+            const port = server.address().port;
+
+            const prev = await rawHttpRequest({
+                port,
+                method: 'POST',
+                urlPath: '/bridge/preview',
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(loreRaw.length),
+                },
+                body: loreRaw,
+            });
+            assert.equal(prev.status, 200);
+
+            const commitBodyBuf = Buffer.from(JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: 'rb3-partial-close-state-req',
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            }), 'utf8');
+            const splitIdx = Math.floor(commitBodyBuf.length / 2);
+
+            let commitResResolve;
+            let commitResReject;
+            const commitResPromise = new Promise((resolve, reject) => {
+                commitResResolve = resolve;
+                commitResReject = reject;
+            });
+            const partialReq = http.request({
+                hostname: '127.0.0.1',
+                port,
+                method: 'POST',
+                path: '/bridge/commit',
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(commitBodyBuf.length),
+                },
+            }, res => {
+                const chunks = [];
+                res.on('data', chunk => chunks.push(chunk));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json = null;
+                    try { json = JSON.parse(text); } catch { /* non-JSON */ }
+                    commitResResolve({ status: res.statusCode || 0, text, json });
+                });
+            });
+            partialReq.on('error', commitResReject);
+            partialReq.write(commitBodyBuf.subarray(0, splitIdx));
+            await partialChunkSeen;
+
+            let closeDone = false;
+            const closePromise = closeBridgeState(bridgeState).then(() => { closeDone = true; });
+            await new Promise(resolve => setTimeout(resolve, 30));
+            assert.equal(closeDone, false, 'closeBridgeState must wait while partial /commit upload is open');
+
+            partialReq.end(commitBodyBuf.subarray(splitIdx));
+            const commitRes = await commitResPromise;
+            assert.equal(commitRes.status, 503);
+            assert.equal(commitRes.json?.error?.code, 'shutting-down');
+
+            await closePromise;
+            assert.equal(closeDone, true);
+            assert.equal(bridgeState.closed, true);
+            assert.equal(bridgeState.activeRequests.size, 0);
+            assert.equal(bridgeState.recoveredRoots.size, 0);
+            assert.equal(bridgeState.rootGenerations.size, 0);
+            assert.deepEqual(fs.readdirSync(userDirs.worlds), []);
+            assert.equal(fs.existsSync(path.join(userDirs.root, '.bridge-staging')), false);
+        }
+
+        // Part 2: Full host.close() integration during partial /commit upload
+        {
+            const userDirs = makeFixture('host');
+            const host = createConversationHost({ csrfEnabled: true });
+            let partialChunkSeenResolve = null;
+            const partialChunkSeen = new Promise(resolve => { partialChunkSeenResolve = resolve; });
+
+            const app = express();
+            app.use((req, _res, next) => {
+                req.user = { profile: { handle: 'alice' }, directories: userDirs };
+                req.session = { handle: 'alice', csrfToken: 'csrf-partial-close-host' };
+                if (req.method === 'POST' && req.path.endsWith('/commit')) {
+                    req.once('data', () => partialChunkSeenResolve?.());
+                }
+                next();
+            });
+            app.use('/api/conversation/v1', host.middleware);
+
+            const server = http.createServer(app);
+            await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+            t.after(() => new Promise(resolve => server.close(resolve)));
+            const port = server.address().port;
+
+            const prev = await rawHttpRequest({
+                port,
+                method: 'POST',
+                urlPath: `${BRIDGE_BASE}/preview`,
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(loreRaw.length),
+                },
+                body: loreRaw,
+            });
+            assert.equal(prev.status, 200);
+
+            const commitBodyBuf = Buffer.from(JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: 'rb3-partial-close-host-req',
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            }), 'utf8');
+            const splitIdx = Math.floor(commitBodyBuf.length / 2);
+
+            let commitResResolve;
+            let commitResReject;
+            const commitResPromise = new Promise((resolve, reject) => {
+                commitResResolve = resolve;
+                commitResReject = reject;
+            });
+            const partialReq = http.request({
+                hostname: '127.0.0.1',
+                port,
+                method: 'POST',
+                path: `${BRIDGE_BASE}/commit`,
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(commitBodyBuf.length),
+                },
+            }, res => {
+                const chunks = [];
+                res.on('data', chunk => chunks.push(chunk));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json = null;
+                    try { json = JSON.parse(text); } catch { /* non-JSON */ }
+                    commitResResolve({ status: res.statusCode || 0, text, json });
+                });
+            });
+            partialReq.on('error', commitResReject);
+            partialReq.write(commitBodyBuf.subarray(0, splitIdx));
+            await partialChunkSeen;
+
+            let closeDone = false;
+            const closePromise = host.close().then(() => { closeDone = true; });
+            await new Promise(resolve => setTimeout(resolve, 30));
+            assert.equal(closeDone, false, 'host.close() must wait while partial /commit upload is open');
+
+            partialReq.end(commitBodyBuf.subarray(splitIdx));
+            const commitRes = await commitResPromise;
+            assert.equal(commitRes.status, 503);
+            assert.equal(commitRes.json?.error?.code, 'shutting-down');
+
+            await closePromise;
+            assert.equal(closeDone, true);
+            assert.deepEqual(fs.readdirSync(userDirs.worlds), []);
+            assert.equal(fs.existsSync(path.join(userDirs.root, '.bridge-staging')), false);
+        }
+    });
+
+    test('NB1: recoverBridgeStaging distinguishes journal filesystem read error from JSON parse error', t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-bridge-nb1-journal-'));
+        const staging = path.join(root, '.bridge-staging');
+        const txSyntax = path.join(staging, 'tx-syntax-err');
+        const txIo = path.join(staging, 'tx-io-err');
+        fs.mkdirSync(txSyntax, { recursive: true });
+        fs.mkdirSync(txIo, { recursive: true });
+        const ioJournalPath = path.join(txIo, 'journal.json');
+        fs.writeFileSync(path.join(txSyntax, 'journal.json'), '{malformed-json', 'utf8');
+        fs.writeFileSync(ioJournalPath, '{"valid":true}', 'utf8');
+        t.after(() => {
+            try { fs.chmodSync(ioJournalPath, 0o600); } catch { /* ignore */ }
+            fs.rmSync(root, { recursive: true, force: true });
+        });
+
+        const isNonRoot = typeof process.getuid === 'function' && process.getuid() !== 0;
+        if (isNonRoot) {
+            fs.chmodSync(ioJournalPath, 0o000);
+        }
+
+        const result = recoverBridgeStaging(root);
+        assert.ok(result.retainedTxDirs.some(r => r.txName === 'tx-syntax-err' && r.reason === 'corrupt-journal'));
+        if (isNonRoot) {
+            assert.equal(result.failed, 1);
+            assert.ok(result.retainedTxDirs.some(r => r.txName === 'tx-io-err' && r.reason === 'journal-read-failed'));
+        }
     });
 });

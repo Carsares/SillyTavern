@@ -3281,16 +3281,33 @@ export function recoverBridgeStaging(rootDir, options = {}) {
         }
 
         const journalPath = path.join(txDir, 'journal.json');
-        let journal = null;
+        let rawJournalText = null;
         try {
             const jStat = fs.lstatSync(journalPath);
             if (!jStat.isFile() || jStat.isSymbolicLink()) {
                 retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is not a regular file.`);
                 continue;
             }
-            journal = JSON.parse(readFileUtf8NoFollowSync(journalPath));
+            rawJournalText = readFileUtf8NoFollowSync(journalPath);
+        } catch (err) {
+            if (err?.code === 'ENOENT') {
+                retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is missing.`);
+                continue;
+            }
+            result.failed += 1;
+            retainTx(
+                txName,
+                'journal-read-failed',
+                `Retained ${txName}: failed to read journal.json (${err?.code || 'io-error'}).`,
+            );
+            continue;
+        }
+
+        let journal = null;
+        try {
+            journal = JSON.parse(rawJournalText);
         } catch {
-            retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is missing or unparseable.`);
+            retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is unparseable.`);
             continue;
         }
 
@@ -3452,6 +3469,8 @@ export function ensureBridgeRecovered(userRoot, state = null, options = {}) {
  */
 export function createBridgeState() {
     return {
+        /** @type {boolean} */
+        closed: false,
         /** @type {Map<string, any>} */
         tokens: new Map(),
         /** @type {Map<string, any>} */
@@ -3507,6 +3526,32 @@ function releaseActiveRequest(state, resolvedRoot) {
     }
 }
 
+function enterBridgeRequest(state, resolvedRoot) {
+    const entryGen = getRootGeneration(state, resolvedRoot);
+    acquireActiveRequest(state, resolvedRoot);
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        releaseActiveRequest(state, resolvedRoot);
+    };
+    return { resolvedRoot, entryGen, release };
+}
+
+function isBridgeLifecycleValid(state, lifecycle) {
+    if (!lifecycle) return false;
+    return !state?.closed
+        && !state?.blockedRoots?.has(lifecycle.resolvedRoot)
+        && getRootGeneration(state, lifecycle.resolvedRoot) === lifecycle.entryGen;
+}
+
+function buildLifecycleInvalidError(state) {
+    if (state?.closed) {
+        return new BridgeError(503, 'shutting-down', '服务正在关闭，请稍后重试。');
+    }
+    return new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。');
+}
+
 function waitForActiveRequests(state, resolvedRoot) {
     const entry = state?.activeRequests?.get(resolvedRoot);
     if (!entry || entry.count === 0) return Promise.resolve();
@@ -3538,8 +3583,14 @@ function purgeBridgeRootState(state, resolvedRoot) {
 }
 
 function assertRootNotInvalidated(state, resolvedRoot, entryGen) {
-    if (state?.blockedRoots?.has(resolvedRoot) || getRootGeneration(state, resolvedRoot) !== entryGen) {
-        throw new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。');
+    if (state?.closed || state?.blockedRoots?.has(resolvedRoot) || getRootGeneration(state, resolvedRoot) !== entryGen) {
+        throw buildLifecycleInvalidError(state);
+    }
+}
+
+function assertBridgeLifecycleValid(state, lifecycle) {
+    if (!isBridgeLifecycleValid(state, lifecycle)) {
+        throw buildLifecycleInvalidError(state);
     }
 }
 
@@ -3580,7 +3631,9 @@ export async function withBridgeUserDataChange(state, root, change) {
         purgeBridgeRootState(state, resolvedRoot);
         return await change();
     } finally {
-        bumpRootGeneration(state, resolvedRoot);
+        if (!state.closed) {
+            bumpRootGeneration(state, resolvedRoot);
+        }
         purgeBridgeRootState(state, resolvedRoot);
         state.blockedRoots.delete(resolvedRoot);
     }
@@ -3593,10 +3646,12 @@ export async function withBridgeUserDataChange(state, root, change) {
  */
 export async function closeBridgeState(state) {
     if (!state) return;
+    state.closed = true;
     const rootsToDrain = new Set([
         ...state.activeRequests.keys(),
         ...state.userLocks.keys(),
         ...state.recoveredRoots.keys(),
+        ...state.rootGenerations.keys(),
     ]);
     for (const root of rootsToDrain) {
         state.blockedRoots.add(root);
@@ -3624,6 +3679,7 @@ export async function closeBridgeState(state) {
     state.recoveredRoots.clear();
     state.blockedRoots.clear();
     state.activeRequests.clear();
+    state.rootGenerations.clear();
 }
 
 function deriveSessionKey(req) {
@@ -3931,7 +3987,10 @@ export function createBridgeRouter(_services, options = {}) {
         }
         const resolvedRoot = path.resolve(root);
 
-        // 3b) Reject immediately while this user root is undergoing account data reset/change
+        // 3b) Reject immediately while shutting down or while this user root is undergoing account data reset/change
+        if (state.closed) {
+            return sendBridgeError(res, buildLifecycleInvalidError(state));
+        }
         if (state.blockedRoots?.has(resolvedRoot)) {
             return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
         }
@@ -3952,6 +4011,31 @@ export function createBridgeRouter(_services, options = {}) {
         return next();
     });
 
+    // Register active-request lifecycle & capture entry generation STRICTLY BEFORE any body parser or route handler
+    router.use((req, res, next) => {
+        const resolvedRoot = path.resolve(req.user.directories.root);
+        if (state.closed) {
+            return sendBridgeError(res, buildLifecycleInvalidError(state));
+        }
+        if (state.blockedRoots?.has(resolvedRoot)) {
+            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
+        }
+        const lifecycle = enterBridgeRequest(state, resolvedRoot);
+        res.locals.bridgeLifecycle = lifecycle;
+        res.once('finish', lifecycle.release);
+        res.once('close', lifecycle.release);
+        req.once('aborted', lifecycle.release);
+        return next();
+    });
+
+    function requireValidBridgeLifecycle(_req, res, next) {
+        const lifecycle = res.locals.bridgeLifecycle;
+        if (!isBridgeLifecycleValid(state, lifecycle)) {
+            return sendBridgeError(res, buildLifecycleInvalidError(state));
+        }
+        return next();
+    }
+
     // Reject compressed requests & non-JSON Content-Type on POST endpoints
     function requireRawJsonPost(req, res, next) {
         const encoding = req.headers['content-encoding'];
@@ -3967,14 +4051,11 @@ export function createBridgeRouter(_services, options = {}) {
     }
 
     // 1. POST /preview — raw streaming file upload (<= 16 MiB), ZERO disk writes
-    router.post('/preview', requireRawJsonPost, async (req, res) => {
-        const resolvedRoot = path.resolve(req.user.directories.root);
-        const entryGen = getRootGeneration(state, resolvedRoot);
-        if (state.blockedRoots?.has(resolvedRoot)) {
-            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
-        }
-        acquireActiveRequest(state, resolvedRoot);
+    router.post('/preview', requireRawJsonPost, requireValidBridgeLifecycle, async (req, res) => {
+        const lifecycle = res.locals.bridgeLifecycle;
+        const { resolvedRoot, entryGen } = lifecycle;
         try {
+            assertBridgeLifecycleValid(state, lifecycle);
             const { decisions, options: parsedOptions } = parseBridgeOptionsHeader(req.headers['x-bridge-options']);
             const rawBytes = await readRawStreamLimited(req, MAX_BRIDGE_BYTES);
 
@@ -4035,8 +4116,6 @@ export function createBridgeRouter(_services, options = {}) {
                 res.once('finish', () => req.destroy());
             }
             return sendBridgeError(res, err);
-        } finally {
-            releaseActiveRequest(state, resolvedRoot);
         }
     });
 
@@ -4045,14 +4124,12 @@ export function createBridgeRouter(_services, options = {}) {
         '/commit',
         requireRawJsonPost,
         express.json({ limit: MAX_COMMIT_BODY_BYTES, strict: true, inflate: false }),
+        requireValidBridgeLifecycle,
         async (req, res) => {
-            const resolvedRoot = path.resolve(req.user.directories.root);
-            const entryGen = getRootGeneration(state, resolvedRoot);
-            if (state.blockedRoots?.has(resolvedRoot)) {
-                return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
-            }
-            acquireActiveRequest(state, resolvedRoot);
+            const lifecycle = res.locals.bridgeLifecycle;
+            const { entryGen } = lifecycle;
             try {
+                assertBridgeLifecycleValid(state, lifecycle);
                 const body = req.body;
                 if (!isPlainObject(body)) {
                     throw new BridgeError(400, 'invalid-commit-body', '提交请求体必须为 JSON 对象。');
@@ -4483,21 +4560,17 @@ export function createBridgeRouter(_services, options = {}) {
                 return res.status(200).json(responsePayload);
             } catch (err) {
                 return sendBridgeError(res, err);
-            } finally {
-                releaseActiveRequest(state, resolvedRoot);
             }
         },
     );
 
     // 3. GET /receipt/:clientRequestId — strictly read-only recovery of committed receipt (ZERO disk writes!)
-    router.get('/receipt/:clientRequestId', (req, res) => {
-        const userRoot = path.resolve(req.user.directories.root);
-        const entryGen = getRootGeneration(state, userRoot);
-        if (state.blockedRoots?.has(userRoot)) {
-            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
-        }
-        acquireActiveRequest(state, userRoot);
+    router.get('/receipt/:clientRequestId', requireValidBridgeLifecycle, (req, res) => {
+        const lifecycle = res.locals.bridgeLifecycle;
+        const userRoot = lifecycle.resolvedRoot;
+        const entryGen = lifecycle.entryGen;
         try {
+            assertBridgeLifecycleValid(state, lifecycle);
             const clientRequestId = req.params.clientRequestId;
             if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID_RE.test(clientRequestId)) {
                 throw new BridgeError(400, 'invalid-client-request-id', 'clientRequestId 格式无效。');
@@ -4527,8 +4600,6 @@ export function createBridgeRouter(_services, options = {}) {
             return res.status(200).json(record.response);
         } catch (err) {
             return sendBridgeError(res, err);
-        } finally {
-            releaseActiveRequest(state, userRoot);
         }
     });
 
@@ -4553,17 +4624,25 @@ export function createBridgeRouter(_services, options = {}) {
 
     // Dedicated error handler for express.json on /commit
     router.use((err, _req, res, _next) => {
-        if (err instanceof BridgeError) return sendBridgeError(res, err);
-        if (err?.type === 'entity.too.large' || err?.status === 413) {
-            return sendBridgeError(res, new BridgeError(413, 'payload-too-large', '提交请求体超过 64 KiB 限制。'));
+        const lifecycle = res.locals.bridgeLifecycle;
+        try {
+            if (lifecycle && !isBridgeLifecycleValid(state, lifecycle)) {
+                return sendBridgeError(res, buildLifecycleInvalidError(state));
+            }
+            if (err instanceof BridgeError) return sendBridgeError(res, err);
+            if (err?.type === 'entity.too.large' || err?.status === 413) {
+                return sendBridgeError(res, new BridgeError(413, 'payload-too-large', '提交请求体超过 64 KiB 限制。'));
+            }
+            if (err?.type === 'encoding.unsupported' || err?.status === 415) {
+                return sendBridgeError(res, new BridgeError(415, 'unsupported-content-encoding', '不支持压缩请求体。'));
+            }
+            if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError || err?.status === 400) {
+                return sendBridgeError(res, new BridgeError(400, 'invalid-json', '提交请求体 JSON 格式无效。'));
+            }
+            return sendBridgeError(res, new BridgeError(500, 'bridge-internal-error', '桥接导入处理失败。'));
+        } finally {
+            lifecycle?.release?.();
         }
-        if (err?.type === 'encoding.unsupported' || err?.status === 415) {
-            return sendBridgeError(res, new BridgeError(415, 'unsupported-content-encoding', '不支持压缩请求体。'));
-        }
-        if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError || err?.status === 400) {
-            return sendBridgeError(res, new BridgeError(400, 'invalid-json', '提交请求体 JSON 格式无效。'));
-        }
-        return sendBridgeError(res, new BridgeError(500, 'bridge-internal-error', '桥接导入处理失败。'));
     });
 
     return router;

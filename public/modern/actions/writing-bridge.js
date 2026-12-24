@@ -299,31 +299,62 @@ export async function previewBridge(file, { decisions, options, signal } = {}) {
     });
 }
 
-const RECEIPT_ID_PATTERN = /^rcpt_[A-Za-z0-9_-]+$/;
+const RECEIPT_ID_PATTERN = /^rcpt_[0-9a-f]{24}$/;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]/u;
+const MAX_RECEIPT_ID_LENGTH = 255;
+const MAX_RECEIPT_BOOKS = 32;
+const MAX_RECEIPT_SKIPPED_IDS = MAX_RECEIPT_BOOKS + 1;
+const MAX_RECEIPT_NOTICES = 64;
+const MAX_RECEIPT_NOTICE_LENGTH = 512;
 const RECOMMENDED_WORK_OPTION_FLAGS = ['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly'];
 
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isStringArray(value) {
-    return Array.isArray(value) && value.every(item => typeof item === 'string');
+function isSafeReceiptIdValue(value) {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_RECEIPT_ID_LENGTH) {
+        return false;
+    }
+    if (value !== value.trim()) return false;
+    if (CONTROL_CHAR_PATTERN.test(value)) return false;
+    if (value.includes('/') || value.includes('\\') || value.includes('..')) return false;
+    return true;
+}
+
+function isSafeReceiptIdArray(value, maxLength) {
+    return Array.isArray(value)
+        && value.length <= maxLength
+        && value.every(isSafeReceiptIdValue);
 }
 
 function isReceiptIdSummary(value) {
     return isPlainObject(value)
-        && (value.character === null || typeof value.character === 'string')
-        && isStringArray(value.worldbooks);
+        && (value.character === null || isSafeReceiptIdValue(value.character))
+        && isSafeReceiptIdArray(value.worldbooks, MAX_RECEIPT_BOOKS);
 }
 
 function isValidRecommendedWorkOptions(value) {
     if (!isPlainObject(value)) return false;
     for (const key of RECOMMENDED_WORK_OPTION_FLAGS) {
-        if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean') {
+        if (!Object.hasOwn(value, key) || typeof value[key] !== 'boolean') {
             return false;
         }
     }
     return true;
+}
+
+function isValidReceiptNotice(value) {
+    return typeof value === 'string'
+        && value.length > 0
+        && value.length <= MAX_RECEIPT_NOTICE_LENGTH
+        && !CONTROL_CHAR_PATTERN.test(value);
+}
+
+function isValidReceiptNotices(value) {
+    return Array.isArray(value)
+        && value.length <= MAX_RECEIPT_NOTICES
+        && value.every(isValidReceiptNotice);
 }
 
 /**
@@ -337,18 +368,18 @@ export function validateBridgeReceiptResponse(payload, expectedClientRequestId) 
         && !Object.hasOwn(payload, 'error')
         && payload.schemaVersion === 1
         && typeof payload.receiptId === 'string'
-        && RECEIPT_ID_PATTERN.test(payload.receiptId.trim())
+        && RECEIPT_ID_PATTERN.test(payload.receiptId)
         && typeof expectedClientRequestId === 'string'
         && expectedClientRequestId.length > 0
         && typeof payload.clientRequestId === 'string'
         && payload.clientRequestId === expectedClientRequestId
-        && (payload.importedCharacterId === null || typeof payload.importedCharacterId === 'string')
-        && isStringArray(payload.importedWorldbookIds)
+        && (payload.importedCharacterId === null || isSafeReceiptIdValue(payload.importedCharacterId))
+        && isSafeReceiptIdArray(payload.importedWorldbookIds, MAX_RECEIPT_BOOKS)
         && isReceiptIdSummary(payload.reusedIds)
         && isReceiptIdSummary(payload.createdIds)
-        && isStringArray(payload.skippedIds)
+        && isSafeReceiptIdArray(payload.skippedIds, MAX_RECEIPT_SKIPPED_IDS)
         && isValidRecommendedWorkOptions(payload.recommendedWorkOptions)
-        && isStringArray(payload.notices);
+        && isValidReceiptNotices(payload.notices);
 
     if (!valid) {
         throw createBridgeClientError(

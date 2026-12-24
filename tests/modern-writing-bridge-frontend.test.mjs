@@ -110,10 +110,12 @@ function makePreviewPayload(overrides = {}) {
     };
 }
 
+const VALID_RECEIPT_ID = 'rcpt_0123456789abcdef01234567';
+
 function makeReceiptPayload(overrides = {}) {
     return {
         schemaVersion: 1,
-        receiptId: 'rcpt_001',
+        receiptId: VALID_RECEIPT_ID,
         clientRequestId: 'br_default_001',
         importedCharacterId: 'Astra V3 Card.png',
         importedWorldbookIds: ['Orbital Codex'],
@@ -450,7 +452,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
                     if (recoverCalls === 1) {
                         return makeJsonResponse(404, { error: { code: 'receipt-not-found', message: 'Receipt not found' } });
                     }
-                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
+                    return makeJsonResponse(200, makeReceiptPayload({ clientRequestId: reqId }));
                 }
                 throw new Error(`Unexpected URL: ${url}`);
             };
@@ -656,7 +658,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
             if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                 const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                 recoverRequestIds.push(reqId);
-                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
+                return makeJsonResponse(200, makeReceiptPayload({ clientRequestId: reqId }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -695,7 +697,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
                 if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                     const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                     recoverRequestIds.push(reqId);
-                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
+                    return makeJsonResponse(200, makeReceiptPayload({ clientRequestId: reqId }));
                 }
                 throw new Error(`Unexpected URL: ${url}`);
             };
@@ -729,7 +731,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
             if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                 const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                 recoverRequestIds.push(reqId);
-                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
+                return makeJsonResponse(200, makeReceiptPayload({ clientRequestId: reqId }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -1016,38 +1018,73 @@ describe('RB2: strict receipt response validation', () => {
         ['empty object', () => ({})],
         ['error object on HTTP 200', () => ({ error: { code: 'upstream-error' } })],
         ['valid receipt with error property', reqId => ({ ...makeReceiptPayload({ clientRequestId: reqId }), error: null })],
-        ['mismatched clientRequestId', () => makeReceiptPayload({ receiptId: 'rcpt_example', clientRequestId: 'another-request' })],
+        ['mismatched clientRequestId', () => makeReceiptPayload({ clientRequestId: 'another-request' })],
+        ['clientRequestId with surrounding whitespace', reqId => makeReceiptPayload({ clientRequestId: ` ${reqId} ` })],
         ['wrong schemaVersion', reqId => makeReceiptPayload({ clientRequestId: reqId, schemaVersion: 2 })],
         ['invalid receiptId (missing rcpt_ prefix)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: 'bad_id' })],
         ['invalid receiptId (empty)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: '' })],
+        ['invalid receiptId (rcpt_x too short / non-hex)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: 'rcpt_x' })],
+        ['invalid receiptId (surrounding whitespace)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: ` rcpt_${'a'.repeat(24)} ` })],
+        ['invalid receiptId (uppercase hex)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: `rcpt_${'A'.repeat(24)}` })],
         ['invalid importedCharacterId type', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 42 })],
+        ['invalid importedCharacterId (empty string)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: '' })],
+        ['invalid importedCharacterId (surrounding whitespace)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: ' Astra.png ' })],
+        ['invalid importedCharacterId (path traversal ..)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: '../invalid.png' })],
+        ['invalid importedCharacterId (forward slash)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 'sub/char.png' })],
+        ['invalid importedCharacterId (backslash)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 'sub\\char.png' })],
+        ['invalid importedCharacterId (control char / NUL)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 'bad\0char.png' })],
+        ['invalid importedCharacterId (>255 chars)', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: `${'a'.repeat(252)}.png` })],
         ['importedWorldbookIds not an array', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: 'not-an-array' })],
         ['importedWorldbookIds non-string element', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['Book', 123] })],
+        ['importedWorldbookIds empty string element', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: [''] })],
+        ['importedWorldbookIds path traversal element', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['../escape'] })],
+        ['importedWorldbookIds control char element', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['Book\u0007'] })],
+        ['importedWorldbookIds exceeds 32-book cap', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: Array.from({ length: 33 }, (_, i) => `Book ${i}`) })],
         ['reusedIds is null', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: null })],
+        ['reusedIds.character empty string', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: '', worldbooks: [] } })],
+        ['reusedIds.character path traversal', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: '../escape.png', worldbooks: [] } })],
         ['reusedIds.worldbooks not string array', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: null, worldbooks: [1] } })],
+        ['reusedIds.worldbooks slash element', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: null, worldbooks: ['a/b'] } })],
         ['createdIds is null', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: null })],
         ['createdIds.character invalid type', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: {}, worldbooks: [] } })],
+        ['createdIds.worldbooks path traversal', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: null, worldbooks: ['../invalid'] } })],
+        ['createdIds.worldbooks exceeds 32-book cap', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: null, worldbooks: Array.from({ length: 33 }, (_, i) => `Book ${i}`) } })],
         ['skippedIds not an array', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: 'bad' })],
-        ['recommendedWorkOptions flag non-boolean', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes' } })],
+        ['skippedIds empty string element', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: [''] })],
+        ['skippedIds path traversal element', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: ['../escape'] })],
+        ['skippedIds exceeds 33-item cap', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: Array.from({ length: 34 }, (_, i) => `worldbook:Book ${i}`) })],
+        ['recommendedWorkOptions empty object (missing required booleans)', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: {} })],
+        ['recommendedWorkOptions missing basicCharactersOnly', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: true, useWritingWorldInfo: true } })],
+        ['recommendedWorkOptions flag non-boolean', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes', useWritingWorldInfo: true, basicCharactersOnly: false } })],
         ['recommendedWorkOptions is null', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: null })],
         ['notices contains non-string', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: [123] })],
+        ['notices contains empty string', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: [''] })],
+        ['notices contains >512 char string', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: ['x'.repeat(513)] })],
+        ['notices contains control char', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: ['notice\0bad'] })],
+        ['notices exceeds 64-item cap', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: Array.from({ length: 65 }, (_, i) => `Notice ${i}`) })],
     ];
 
-    test('validateBridgeReceiptResponse accepts valid receipts (with string or null character and optional work flags)', () => {
+    test('validateBridgeReceiptResponse accepts valid receipts matching exact backend schema', () => {
         const reqId = 'br_valid_req_001';
         const validFull = makeReceiptPayload({
-            receiptId: 'rcpt_abcdef0123456789',
+            receiptId: 'rcpt_abcdef0123456789abcdef01',
             clientRequestId: reqId,
         });
         assert.equal(validateBridgeReceiptResponse(validFull, reqId), validFull);
 
         const validBooksOnly = makeReceiptPayload({
-            receiptId: 'rcpt_books_01',
+            receiptId: `rcpt_${'f'.repeat(24)}`,
             clientRequestId: reqId,
             importedCharacterId: null,
             reusedIds: { character: null, worldbooks: ['Orbital Codex'] },
             createdIds: { character: null, worldbooks: [] },
-            recommendedWorkOptions: {},
+            skippedIds: ['character:Astra V3 Card'],
+            recommendedWorkOptions: {
+                useWritingTiming: false,
+                useWritingWorldInfo: true,
+                basicCharactersOnly: false,
+            },
+            notices: ['已跳过世界书《External Star Atlas》，不会绑定本地同名世界书。'],
         });
         assert.equal(validateBridgeReceiptResponse(validBooksOnly, reqId), validBooksOnly);
     });
@@ -1085,10 +1122,20 @@ describe('RB2: strict receipt response validation', () => {
     const E2E_INVALID_CASES = [
         ['empty object {}', () => ({})],
         ['error object on HTTP 200', () => ({ error: { code: 'upstream-error' } })],
-        ['mismatched clientRequestId', () => makeReceiptPayload({ receiptId: 'rcpt_example', clientRequestId: 'another-request' })],
+        ['mismatched clientRequestId', () => makeReceiptPayload({ clientRequestId: 'another-request' })],
+        ['receiptId: "rcpt_x"', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: 'rcpt_x' })],
+        ['receiptId with surrounding whitespace', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: ` rcpt_${'a'.repeat(24)} ` })],
+        ['importedCharacterId: ""', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: '' })],
+        ['importedCharacterId: "../invalid.png"', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: '../invalid.png' })],
         ['importedWorldbookIds: "not-an-array"', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: 'not-an-array' })],
+        ['importedWorldbookIds: [""]', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: [''] })],
+        ['importedWorldbookIds: ["../escape"]', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['../escape'] })],
+        ['importedWorldbookIds exceeding 32-book cap', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: Array.from({ length: 33 }, (_, i) => `Book ${i}`) })],
+        ['createdIds.worldbooks: ["../invalid"]', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: null, worldbooks: ['../invalid'] } })],
         ['reusedIds: null', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: null })],
-        ['recommendedWorkOptions: { useWritingTiming: "yes" }', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes' } })],
+        ['reusedIds.character: ""', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: '', worldbooks: [] } })],
+        ['recommendedWorkOptions: {}', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: {} })],
+        ['recommendedWorkOptions: { useWritingTiming: "yes" }', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes', useWritingWorldInfo: true, basicCharactersOnly: false } })],
         ['notices: [123]', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: [123] })],
     ];
 
@@ -1111,7 +1158,6 @@ describe('RB2: strict receipt response validation', () => {
                     const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                     recoverRequestIds.push(reqId);
                     return makeJsonResponse(200, makeReceiptPayload({
-                        receiptId: `rcpt_${reqId}`,
                         clientRequestId: reqId,
                     }));
                 }
@@ -1175,7 +1221,6 @@ describe('RB2: strict receipt response validation', () => {
                         return makeJsonResponse(200, buildInvalid(reqId));
                     }
                     return makeJsonResponse(200, makeReceiptPayload({
-                        receiptId: `rcpt_${reqId}`,
                         clientRequestId: reqId,
                     }));
                 }
