@@ -211,7 +211,7 @@ function createWorkspace(ctx, ownerDocument) {
     const starter = createBridgeStarterController({
         find,
         view,
-        apiFetch: ctx.apiFetch,
+        apiFetch: ctx.apiFetch || api.apiFetch,
         applyToNewWork,
     });
     const postQuirk = createPostCreateQuirkController({

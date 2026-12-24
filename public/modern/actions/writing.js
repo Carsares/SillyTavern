@@ -320,6 +320,7 @@ export function createWritingActions({ apiFetch }) {
 
     return {
         ...createExtractActions({ apiFetch }),
+        apiFetch,
         previewRebind, confirmRebind, contexts, context, exportWork, importWork, works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey,
     };
 }
