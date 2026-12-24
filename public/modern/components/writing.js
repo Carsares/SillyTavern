@@ -7,6 +7,7 @@ import { renderFacts, renderResearch } from './writing-research.js';
 import { renderReview } from './writing-review.js';
 import { renderContextPanel } from './writing-context.js';
 import { renderExtract } from './writing-extract.js';
+import { renderMatrix } from './writing-matrix.js';
 import { renderBasicOption, renderWorldInfoOptions } from './writing-rebind.js';
 import { renderNotices, renderSourcePickers } from './writing-sources.js';
 
@@ -255,11 +256,13 @@ export function renderEditor(work, notices) {
                         <div class="writing-details writing-context">${renderContextPanel()}</div>
                     </details>
                     ${renderExtract()}
+                    <div data-writing-bridge-slot></div>
+                    <div data-writing-matrix-slot>${renderMatrix()}</div>
                 </div>
                 <div role="tabpanel" id="writing-panel-director" aria-labelledby="writing-tab-director" hidden>${renderDirector()}</div>
-                <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden>${renderReview()}</div>
+                <div role="tabpanel" id="writing-panel-review" aria-labelledby="writing-tab-review" hidden><div class="writing-carry-banner" data-writing-carry-review role="status" hidden></div>${renderReview()}</div>
                 <div role="tabpanel" id="writing-panel-workflow" aria-labelledby="writing-tab-workflow" hidden>${renderWorkflow()}</div>
-                <div role="tabpanel" id="writing-panel-research" aria-labelledby="writing-tab-research" hidden>${renderResearch()}</div>
+                <div role="tabpanel" id="writing-panel-research" aria-labelledby="writing-tab-research" hidden><div class="writing-carry-banner" data-writing-carry-research role="status" hidden></div>${renderResearch()}</div>
                 <div role="tabpanel" id="writing-panel-timeline" aria-labelledby="writing-tab-timeline" hidden></div>
             </aside>
         </div>`;

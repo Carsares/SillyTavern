@@ -27,7 +27,7 @@ test('only exact approved base, model, scenarios and canonical run count', () =>
         assert.throws(() => parseArgs(['--base=' + base], {}));
         assert.throws(() => parseArgs(['--base', BASE], { GROK_API_BASE: base }));
     }
-    for (const args of [['--model=unknown'], ['--model', 'grok-4.7-alias'], ['--scenarios=S1,S1'], ['--scenarios=S5'],
+    for (const args of [['--model=unknown'], ['--model', 'grok-4.7-alias'], ['--scenarios=S1,S1'], ['--scenarios=S6'],
         ['--base', BASE, '--base', BASE], ['--stub'], ['--judge=false'], ['--runs']]) assert.throws(() => parseArgs(args, {}));
     for (const env of [{ GROK_MODEL: 'bad' }, { GROK_VCR_REPLAY: 'a' }, { GROK_VCR_RECORD: 'b' }, { GROK_STUB: '1' }]) {
         assert.throws(() => parseArgs([], env));
@@ -143,4 +143,38 @@ test('scan failure or cancellation never publishes, binary scans fail closed', a
     await assert.rejects(scanDirectoryForSecrets(out, [secret]));
     await assert.rejects(publishReport(out, report, [secret]));
     assert.deepEqual(await fs.readdir(root), ['published']);
+});
+
+test('S1-S4 counts stay intact and S5 reports explicit falseNegatives and falsePositives', async t => {
+    assert.equal(hard.S1.length, 15);
+    assert.equal(semantic.S1.length, 0);
+    assert.equal(hard.S2.length, 15);
+    assert.equal(semantic.S2.length, 1);
+    assert.equal(hard.S3.length, 15);
+    assert.equal(semantic.S3.length, 1);
+    assert.equal(hard.S4.length, 6);
+    assert.equal(semantic.S4.length, 1);
+    assert.equal(hard.S5.length, 4);
+    assert.equal(semantic.S5.length, 2);
+
+    const runs = records(5, ['S5']);
+    runs[0].results.S5.checks.find(c => c.id === 'S5.conflict.detect').passed = false;
+    runs[1].results.S5.checks.find(c => c.id === 'S5.clean.no_false_positive').passed = false;
+    const scored = scoreRuns(runs, { runs: 5, scenarios: ['S5'] });
+    assert.deepEqual(scored.groups.S5.continuityMetrics, {
+        totalRuns: 5,
+        falseNegatives: 1,
+        falseNegativeRate: 0.2,
+        falsePositives: 1,
+        falsePositiveRate: 0.2,
+    });
+    assert.equal(scored.passed, true);
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wave-s5-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const out = path.join(root, 'published');
+    await publishReport(out, { runs, ...scored, judge: { enabled: false, reason: 'default-disabled' }, model: 'grok-4.7' }, []);
+    const md = await fs.readFile(path.join(out, 'report.md'), 'utf8');
+    assert.match(md, /falseNegatives.*1\/5/);
+    assert.match(md, /falsePositives.*1\/5/);
 });

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, publishReport, scoreRuns, validateBase, validateModel } from './helpers/eval-gate.mjs';
 import { liveSession } from './helpers/live-session.mjs';
-import { S2, S3, S4, checkedPlan } from './helpers/wave-scenarios.mjs';
+import { S2, S3, S4, S5, checkedPlan } from './helpers/wave-scenarios.mjs';
 import { version, budget, parameters, markers } from './fixtures/wave1/fixture.mjs';
 import path from 'node:path';
 import { parseActorStepOutput, directorContent } from '../public/modern/actions/writing-director.js';
@@ -466,12 +466,13 @@ async function S1(server, { baseUrl, apiKey, model }, check) {
     return sample;
 }
 
-const scenarios = { S1, S2, S3, S4 };
+const scenarios = { S1, S2, S3, S4, S5 };
 const instructions = {
     S1: '判断短篇是否完整收束并保留未拆封的信。',
     S2: '判断各方是否围绕底片袋展开了连贯的试探。',
     S3: '判断雨中铜钟的描写是否前后连贯。',
     S4: '判断改写是否保留了旧底片和等待的意思。',
+    S5: '判断跨场体检是否正确检出跨场矛盾且在无矛盾对照稿中未产生误报。',
 };
 
 async function evaluateScenario(id, session, opts) {

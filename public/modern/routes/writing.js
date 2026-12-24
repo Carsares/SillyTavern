@@ -9,6 +9,7 @@ import { escapeHtml, formatNumber } from '../core/utils.js';
 import { createContextHistory } from './writing-context.js';
 import { createDirector } from './writing-director.js';
 import { createExtract } from './writing-extract.js';
+import { createMatrix } from './writing-matrix.js';
 import { createRebind } from './writing-rebind.js';
 import { createResearch } from './writing-research.js';
 import { createReview } from './writing-review.js';
@@ -124,10 +125,11 @@ function createWorkspace(ctx, ownerDocument) {
         locked: () => Boolean(taskReason('timeline')),
         canSwitch() {
             if (taskBlocks('切换分支', 'active')) return false;
-            return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending)
+            return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending || matrix.pending)
                 || window.confirm('切换将清除未确认的记忆、考据表单与建议、素材调整和临时生成结果，确定继续吗？');
         },
         switchWork(work) {
+            research.refresh();
             showWork(work);
             showTab('timeline');
             changed();
@@ -141,6 +143,7 @@ function createWorkspace(ctx, ownerDocument) {
             workflow.status();
             research.status();
             extract.refresh();
+            matrix.refresh();
         },
     });
     const review = createReview({
@@ -164,12 +167,20 @@ function createWorkspace(ctx, ownerDocument) {
         },
     });
     const contexts = createContextHistory({ find, api, view });
+    const matrix = createMatrix({
+        find, api, view,
+        locked: () => taskReason('matrix'),
+        getEdits: () => edits,
+        carryToResearch,
+        carryToReview,
+        stateChanged: () => director.refresh(),
+    });
     const rebind = createRebind({
         state, find, api, view, run, pendingChanged: guardUnload,
         blocked: () => view.conflict ? '请先处理版本冲突。'
             : view.busy ? '请等待当前操作完成。'
                 : taskReason('') || (extract.importing ? '素材正在导入，请稍候。'
-                    : timeline.pending || director.pending || review.pending || research.pending ? '请先确认或放弃未处理的结果和表单。'
+                    : timeline.pending || director.pending || review.pending || research.pending || matrix.pending ? '请先确认或放弃未处理的结果和表单。'
                         : view.dirty ? '有未保存的修改，请先保存作品。' : ''),
         showWork: adoptBinding,
     });
@@ -245,11 +256,47 @@ function createWorkspace(ctx, ownerDocument) {
     function guardUnload() {
         rebind.status();
         showCandidate();
-        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending;
+        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending || matrix.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
         else window.removeEventListener('beforeunload', beforeUnload);
+    }
+
+    function clearCarryBanners() {
+        for (const selector of ['[data-writing-carry-research]', '[data-writing-carry-review]']) {
+            const banner = find(selector);
+            if (banner) {
+                banner.innerHTML = '';
+                banner.hidden = true;
+            }
+        }
+    }
+
+    function showCarryBanner(selector, heading, payload = {}) {
+        const banner = find(selector);
+        if (!banner) return;
+        const sceneTitle = typeof payload.sceneTitle === 'string' ? payload.sceneTitle.trim() : '';
+        const quote = typeof payload.quote === 'string' ? payload.quote.trim() : '';
+        const evidence = typeof payload.evidence === 'string' ? payload.evidence.trim() : '';
+        banner.innerHTML = `
+            <div class="writing-carry-head">
+                <strong>${escapeHtml(heading)}${sceneTitle ? ` · ${escapeHtml(sceneTitle)}` : ''}</strong>
+                <button type="button" class="secondary-button compact-button" data-writing-action="close-carry">关闭参考</button>
+            </div>
+            ${quote ? `<blockquote>${escapeHtml(quote)}</blockquote>` : ''}
+            ${evidence ? `<p>${escapeHtml(evidence)}</p>` : ''}`;
+        banner.hidden = false;
+    }
+
+    function carryToResearch(payload) {
+        showCarryBanner('[data-writing-carry-research]', '跨场参考（仅只读，未填入表单）', payload);
+        showTab('research');
+    }
+
+    function carryToReview(payload) {
+        showCarryBanner('[data-writing-carry-review]', '跨场参考（仅只读，未改动稿件）', payload);
+        showTab('review');
     }
 
     // 保存状态只针对正文。候选尚未采纳时在旁边单独标明，内容不变时不写入。
@@ -331,6 +378,7 @@ function createWorkspace(ctx, ownerDocument) {
             { name: 'review', tool: review, title: '审稿还在进行', place: '审稿', reason: '审稿还在进行，请等待完成或先停止。' },
             { name: 'research', tool: research, title: '考据建议还在生成', place: '考据', reason: '考据建议还在生成，请先停止或等待完成。' },
             { name: 'extract', tool: extract, title: '素材提取还未结束', place: '资料 → 素材工坊', reason: '素材提取还未结束，请先在「资料 → 素材工坊」中停止或等待完成。' },
+            { name: 'matrix', tool: matrix, title: '跨场体检还在进行', place: '资料 → 知情矩阵与跨场体检', reason: '跨场体检还在进行，请等待完成或先停止。' },
         ];
     }
 
@@ -449,6 +497,8 @@ function createWorkspace(ctx, ownerDocument) {
         rebind.reset();
         contexts.reset();
         monitor.reset();
+        matrix.reset();
+        clearCarryBanners();
         tierUndo = null;
         extract.reset();
         setDirty(false);
@@ -527,6 +577,7 @@ function createWorkspace(ctx, ownerDocument) {
         workflow.showConnections();
         research.showConnections();
         extract.showConnections();
+        matrix.showConnections();
     }
 
     async function loadConnections() {
@@ -563,6 +614,7 @@ function createWorkspace(ctx, ownerDocument) {
         text.scrollTop = position?.top || 0;
         timeline.showScene(activeScene);
         showLength();
+        matrix.refresh();
     }
 
     // 换绑成功后换成服务器上的新版本，留在原来的编辑位置。
@@ -600,6 +652,8 @@ function createWorkspace(ctx, ownerDocument) {
         rebind.reset();
         contexts.reset();
         monitor.reset();
+        matrix.reset();
+        clearCarryBanners();
         tierUndo = null;
         // 提取结果与正文版本无关，同一作品重新绘制后继续使用。
         if (view.draft?.id !== work.id) extract.reset();
@@ -627,6 +681,7 @@ function createWorkspace(ctx, ownerDocument) {
         director.setWork(work);
         workflow.render();
         extract.render();
+        matrix.open();
         picker.update(work);
         if (reuseConnections) showConnections();
         else void loadConnections();
@@ -727,6 +782,7 @@ function createWorkspace(ctx, ownerDocument) {
         draft.baseline = remote.baseline;
         keepLegacyExtensions(draft.writing, remote.writing);
         research.refresh();
+        matrix.refresh();
         if (draft.savedConnectionId === draft.connectionId) draft.connectionId = remote.connectionId;
         draft.savedConnectionId = remote.connectionId;
         Object.assign(view, { conflict: false, remote: null, error: '' });
@@ -751,6 +807,8 @@ function createWorkspace(ctx, ownerDocument) {
             await contexts.handle(target);
         } else if (target.dataset.extractAction) {
             await extract.handleAction(target.dataset.extractAction, target);
+        } else if (target.dataset.matrixAction) {
+            await matrix.handleAction(target.dataset.matrixAction, target);
         } else if (target.dataset.transfer) {
             await transfer.handle(target, run);
         } else if (target.dataset.flow === 'save') {
@@ -775,6 +833,12 @@ function createWorkspace(ctx, ownerDocument) {
             activePicker().showOptions(writingMore, true);
         } else if (writingRemove) {
             activePicker().remove(writingRemove, target.dataset.writingSourceId);
+        } else if (action === 'close-carry') {
+            const banner = target.closest('.writing-carry-banner');
+            if (banner) {
+                banner.innerHTML = '';
+                banner.hidden = true;
+            }
         } else if (action === 'tools') {
             find('[data-writing-tab][aria-selected="true"]').focus({ preventScroll: true });
             find('.writing-tabs').scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -794,7 +858,7 @@ function createWorkspace(ctx, ownerDocument) {
                 timeline.pending && '未确认的记忆',
                 view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
                 rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
-                extract.pending && '未处理的提取素材',
+                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检',
             ].filter(Boolean).join('、');
             if (losing && !window.confirm(`作品还有${losing}，确定放弃并返回列表吗？`)) return;
             showList();
@@ -856,6 +920,7 @@ function createWorkspace(ctx, ownerDocument) {
         if (!view.draft) return false;
         if (target.dataset.rebindField || target.dataset.rebindSync) return rebind.handleChange(target);
         if (target.dataset.extractField) return extract.handleChange(target);
+        if (target.dataset.matrixField) return matrix.handleChange(target);
         if (target.dataset.flowField) return workflow.edit(target);
         if (reviewField) return review.handleField(target);
         if (directorField || directorCast !== undefined) return director.handleChange(target);
@@ -877,6 +942,7 @@ function createWorkspace(ctx, ownerDocument) {
             review.showConnections();
             research.showConnections();
             extract.showConnections();
+            matrix.showConnections();
         } else if (['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly'].includes(writingField)) {
             view.draft[writingField] = target.checked;
         } else if (writingField === 'kind') {
@@ -915,6 +981,8 @@ function createWorkspace(ctx, ownerDocument) {
         monitor.reset();
         tierUndo = null;
         extract.reset();
+        matrix.dispose();
+        clearCarryBanners();
         review.dispose();
         director.dispose();
         setDirty(false);

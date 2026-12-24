@@ -780,9 +780,9 @@ html:has(.writing-editor) {
     }
 }
 
-/* 素材工坊和调整素材需要核对长文本，展开时与正文各占一半。 */
+/* 素材工坊、调整素材和知情矩阵需要核对长文本，展开时与正文各占一半。 */
 @container writing (min-width: 700.02px) {
-    .writing-editor:has(#writing-panel-sources:not([hidden]) :is([data-extract="panel"][open], [data-rebind="panel"])) {
+    .writing-editor:has(#writing-panel-sources:not([hidden]) :is([data-extract="panel"][open], [data-rebind="panel"], [data-matrix="panel"][open])) {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
@@ -1153,4 +1153,161 @@ html:has(.writing-editor) {
     padding-block: 6px;
     line-height: 1.4;
     font-variant-numeric: tabular-nums;
+}
+
+[data-writing-bridge-slot]:empty {
+    display: none;
+}
+
+[data-writing-matrix-slot] {
+    min-width: 0;
+    max-width: 100%;
+    margin-top: 14px;
+}
+
+.writing-matrix-panel {
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-matrix-filters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+    gap: 8px;
+}
+
+.writing-matrix-section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-matrix-section h4,
+.writing-matrix-ai-report h5 {
+    margin: 0;
+    font-size: 13px;
+}
+
+.writing-matrix-overview {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+}
+
+.writing-matrix-stat {
+    display: inline-block;
+    margin-right: 10px;
+}
+
+.writing-matrix-scroll,
+.writing-matrix-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.writing-matrix-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.writing-matrix-table :is(th, td) {
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    vertical-align: top;
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+.writing-matrix-table thead th {
+    background: var(--surface-muted);
+    font-weight: 640;
+}
+
+.writing-matrix-cell-list,
+.writing-matrix-cell-memories {
+    margin: 0;
+    padding-left: 14px;
+    display: grid;
+    gap: 4px;
+}
+
+.writing-matrix-cell-list li[data-matrix-conflict="true"] {
+    color: var(--danger);
+}
+
+.writing-matrix-panel .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-matrix-preview {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-matrix-preview[hidden],
+.writing-carry-banner[hidden],
+[data-research="wiki-lang-wrap"][hidden] {
+    display: none;
+}
+
+.writing-matrix-preview-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-matrix-preview mark {
+    padding: 0 2px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
+    color: inherit;
+}
+
+.writing-carry-banner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    font-size: 13px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-carry-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-carry-banner blockquote {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 3px solid var(--accent);
+    white-space: pre-wrap;
+}
+
+.writing-carry-banner p {
+    margin: 0;
+    white-space: pre-wrap;
+}
+
+[data-research="wiki-lang-wrap"] {
+    min-width: 0;
+    max-width: 100%;
 }

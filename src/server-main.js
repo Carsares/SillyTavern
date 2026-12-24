@@ -67,6 +67,7 @@ import {
 import { UPLOADS_DIRECTORY } from './constants.js';
 import { createExitHandler } from './server-exit.js';
 import { createConversationHost } from './conversation/host.js';
+import { createWikiRouter } from './endpoints/writing-wiki.js';
 
 // Routers
 import { router as usersPublicRouter } from './endpoints/users-public.js';
@@ -274,6 +275,7 @@ app.use(requireLoginMiddleware);
 const conversationHost = createConversationHost();
 app.locals.conversationHost = conversationHost;
 app.use('/api/conversation/v1', conversationHost.middleware);
+app.use('/api/search/wiki', createWikiRouter({ csrfEnabled: !cliArgs.disableCsrf }));
 app.get('/health', (_request, response) => response.json({ status: 'ok', schemaVersion: 1 }));
 
 // Authenticated endpoints retain the existing payload budget used by imports and other large requests.

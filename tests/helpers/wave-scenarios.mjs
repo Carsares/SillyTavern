@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import { appendDraft, directorContent, parseActorStepOutput } from '../../public/modern/actions/writing-director.js';
+import {
+    buildContinuityWindows,
+    continuityAuditPrompt,
+    finalizeContinuityRun,
+    parseContinuityAudit,
+} from '../../public/modern/actions/writing-matrix.js';
 import { planActions, planContent, readPlan } from '../../public/modern/actions/writing-plan.js';
 import { extractSingleJsonObject } from '../../public/shared/conversation/writing-json.js';
 import { newReviewSettings, runReview } from '../../public/modern/actions/writing-review.js';
 import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../../public/modern/actions/writing-rewrite.js';
 import { REVIEW_CARD_ADAPTATION_TEXT, REVIEW_MISKNOWLEDGE_DRAFT, REVIEW_MISKNOWLEDGE_TARGET } from '../fixtures/rain-letter/fixture.mjs';
 import {
-    authorOnly, bookMarker, clockMarker, constantBook, fact, fragment, isolationRules, labels, manuscript,
+    authorOnly, bookMarker, clockMarker, constantBook, continuityCleanTexts, continuityConflictTexts, fact, fragment, isolationRules, labels, manuscript,
     markers, memoryMarker, publicBrief, range, repeated, strictResearch, timedBook, timing,
 } from '../fixtures/wave1/fixture.mjs';
 import { api, connection, createStack } from './wave-stack.mjs';
@@ -180,4 +186,92 @@ export async function S4(server, opts, check) {
         else check('S4.pass', review.report.status === 'pass' && !review.report.issues.length && review.text === REVIEW_MISKNOWLEDGE_DRAFT);
     }
     return replacement;
+}
+
+async function runContinuityCase(server, opts, texts, title) {
+    const stack = await createStack(server, { ...opts, texts, actors: 2, title });
+    const { snapshot, run, characters } = stack;
+    const before = await snapshot();
+    const writing = before.conversation.settings.writing;
+    const beforeScenes = structuredClone(writing.scenes);
+    const beforeRevision = before.conversation.contentRevision;
+
+    const plan = buildContinuityWindows(writing, characters, { maxCharsPerWindow: 4000, maxWindows: 4 });
+    const sceneById = new Map(writing.scenes.map(s => [s.id, s]));
+    const windowResults = [];
+    let routedReview = plan.windows.length > 0;
+    let groundingOk = plan.windows.length > 0 && !plan.incomplete;
+
+    for (const win of plan.windows) {
+        const prompt = continuityAuditPrompt(win, writing, characters);
+        const turn = await run('review', prompt);
+        if (turn.request?.writingTask?.kind !== 'review') routedReview = false;
+        try {
+            const parsed = parseContinuityAudit(turn.content, win, writing);
+            for (const item of parsed.findings) {
+                const targetScene = sceneById.get(item.sceneId);
+                if (!targetScene) {
+                    groundingOk = false;
+                    break;
+                }
+                const slice = targetScene.text.slice(item.start, item.end);
+                const unique = targetScene.text.indexOf(item.quote) === targetScene.text.lastIndexOf(item.quote);
+                if (slice !== item.quote || !unique) {
+                    groundingOk = false;
+                    break;
+                }
+            }
+            windowResults.push({
+                windowIndex: win.windowIndex,
+                status: parsed.status,
+                findings: parsed.findings,
+                truncated: win.truncated,
+                finishReason: turn.finishReason || 'stop',
+                coverage: win.coverage,
+                scenes: win.scenes,
+            });
+        } catch {
+            groundingOk = false;
+            windowResults.push({
+                windowIndex: win.windowIndex,
+                failed: true,
+                coverage: win.coverage,
+                scenes: win.scenes,
+                error: 'parse-failed',
+            });
+        }
+    }
+
+    const finalized = finalizeContinuityRun(windowResults, {
+        incomplete: plan.incomplete,
+        coverage: plan.coverage,
+    });
+    if (!finalized.complete) groundingOk = false;
+
+    const after = await snapshot();
+    const untouched = after.conversation.contentRevision === beforeRevision
+        && isDeepStrictEqual(after.conversation.settings.writing.scenes, beforeScenes);
+
+    return { routedReview: routedReview && untouched, groundingOk, finalized };
+}
+
+export async function S5(server, opts, check) {
+    const conflict = await runContinuityCase(server, opts, continuityConflictTexts, '跨场矛盾样本');
+    check('S5.conflict.route', conflict.routedReview);
+    check('S5.conflict.grounding', conflict.groundingOk);
+    const detectedConflict = conflict.finalized.status === 'fail' && conflict.finalized.findings.length >= 1;
+    check('S5.conflict.detect', detectedConflict, { findingCount: conflict.finalized.findings.length }, false);
+
+    const clean = await runContinuityCase(server, opts, continuityCleanTexts, '跨场对照样本');
+    check('S5.clean.route', clean.routedReview);
+    check('S5.clean.grounding', clean.groundingOk);
+    const noFalsePositive = clean.finalized.status === 'pass' && clean.finalized.findings.length === 0;
+    check('S5.clean.no_false_positive', noFalsePositive, { findingCount: clean.finalized.findings.length }, false);
+
+    return JSON.stringify({
+        conflictStatus: conflict.finalized.status,
+        conflictFindings: conflict.finalized.findings.length,
+        cleanStatus: clean.finalized.status,
+        cleanFindings: clean.finalized.findings.length,
+    });
 }

@@ -42,6 +42,8 @@ function yamlString(value) {
 
 function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
     const allowFullDataBackup = overrides.allowFullDataBackup !== false;
+    const enableUserAccounts = overrides.enableUserAccounts === true;
+    const disableCsrfProtection = overrides.disableCsrfProtection === true;
     return [
         `dataRoot: ${yamlString(dataRoot)}`,
         'listen: false',
@@ -82,7 +84,7 @@ function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
         '  bypass:',
         '    - localhost',
         '    - 127.0.0.1',
-        'enableUserAccounts: false',
+        `enableUserAccounts: ${enableUserAccounts ? 'true' : 'false'}`,
         'enableDiscreetLogin: false',
         'perUserBasicAuth: false',
         'hostWhitelist:',
@@ -94,7 +96,7 @@ function buildIsolatedConfigYaml(dataRoot, port, overrides = {}) {
         '    - "127.0.0.0/8"',
         '    - "::1/128"',
         'sessionTimeout: -1',
-        'disableCsrfProtection: false',
+        `disableCsrfProtection: ${disableCsrfProtection ? 'true' : 'false'}`,
         'securityOverride: false',
         'logging:',
         '  enableAccessLog: false',
@@ -316,7 +318,7 @@ export function createHttpClient(baseUrl, { signal: lifetime } = {}) {
 /**
  * Boot a completely isolated SillyTavern server.js instance in os.tmpdir().
  * Never touches 127.0.0.1:18001, ./data, or ~/.local/share/novel-continuation.
- * @param {{ startupTimeoutMs?: number, configOverrides?: object, signal?: AbortSignal, observe?: Function, env?: Record<string, string> }} [options]
+ * @param {{ startupTimeoutMs?: number, configOverrides?: object, enableUserAccounts?: boolean, disableCsrfProtection?: boolean, signal?: AbortSignal, observe?: Function, env?: Record<string, string>, extraEnv?: Record<string, string> }} [options]
  */
 export async function startIsolatedServer(options = {}) {
     const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
@@ -329,7 +331,12 @@ export async function startIsolatedServer(options = {}) {
         await fs.mkdir(dataRoot, { recursive: true });
 
         const port = await findFreePort();
-        const configYaml = buildIsolatedConfigYaml(dataRoot, port, options.configOverrides);
+        const configOverrides = {
+            ...(options.configOverrides ?? {}),
+            ...(options.enableUserAccounts !== undefined ? { enableUserAccounts: options.enableUserAccounts } : {}),
+            ...(options.disableCsrfProtection !== undefined ? { disableCsrfProtection: options.disableCsrfProtection } : {}),
+        };
+        const configYaml = buildIsolatedConfigYaml(dataRoot, port, configOverrides);
         await fs.writeFile(configPath, configYaml, 'utf8');
 
         const baseUrl = `http://127.0.0.1:${port}`;
@@ -360,6 +367,7 @@ export async function startIsolatedServer(options = {}) {
                 GROK_API_KEY: options.observe ? process.env.GROK_API_KEY : undefined,
                 NO_COLOR: '1',
                 ...(options.env ?? {}),
+                ...(options.extraEnv ?? {}),
             },
         });
         ACTIVE_SERVERS.add(child);
@@ -417,6 +425,9 @@ export async function startIsolatedServer(options = {}) {
         const deadline = Date.now() + startupTimeoutMs;
         let healthy = false;
         let lastError = '';
+        const healthUrl = configOverrides.enableUserAccounts === true
+            ? `${baseUrl}/csrf-token`
+            : `${baseUrl}/health`;
         while (Date.now() < deadline) {
             options.signal?.throwIfAborted();
             if (exited) {
@@ -425,7 +436,7 @@ export async function startIsolatedServer(options = {}) {
                 throw new Error(`Isolated server exited prematurely (code=${exitCode}, signal=${exitSignal})\n${diag}`);
             }
             try {
-                const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
+                const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1500) });
                 if (res.ok) {
                     healthy = true;
                     break;

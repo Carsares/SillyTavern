@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { after, before, describe, test } from 'node:test';
 import { directorContent } from '../public/modern/actions/writing-director.js';
+import {
+    buildContinuityWindows,
+    continuityAuditPrompt,
+    finalizeContinuityRun,
+    parseContinuityAudit,
+} from '../public/modern/actions/writing-matrix.js';
 import { planContent, readPlan } from '../public/modern/actions/writing-plan.js';
 import { questionContent, parseQuestions } from '../public/modern/actions/writing-questions.js';
 import { newReviewSettings, runReview } from '../public/modern/actions/writing-review.js';
@@ -422,5 +428,95 @@ describe('L2 真实 Grok2API 全 7 类 writingTask 协议与解析契约测试',
         const legacy = median(samples.map(s => s.legacyError));
         metrics.push({ task: 'median-absolute-error', calibrated, legacy });
         assert.ok(calibrated < legacy);
+    });
+
+    test('跨场作者全局体检：走 review 辅助路由、长稿分窗覆盖与原文精确落地', async () => {
+        const expectedModel = GROK_FAST_MODEL || GROK_MODEL;
+        const snap = await server.client.get(`${AGENT_API}/conversations/${workId}`);
+        assert.equal(snap.status, 200);
+        const writing = structuredClone(snap.data.conversation.settings.writing);
+
+        if (GROK_FAST_MODEL && GROK_FAST_MODEL !== GROK_MODEL && !writing.tiers?.assistantConnectionId) {
+            const fast = await connection(server.client, {
+                baseUrl: GROK_API_BASE,
+                apiKey: session.credential,
+                model: GROK_FAST_MODEL,
+            });
+            writing.tiers = { assistantConnectionId: fast.id, overrides: {} };
+        }
+
+        const continuityScenes = [
+            {
+                id: 'continuity-scene-1',
+                title: '第一场·河畔弃钥',
+                text: '三月五日黄昏，林舟在黄浦江码头亲手将那枚刻着丙字号的黄铜钥匙抛进江心，再也无法捞回。',
+            },
+            {
+                id: 'continuity-scene-2',
+                title: '第二场·暗房取匣',
+                text: '三月六日清晨，林舟从大衣口袋里掏出那枚刻着丙字号的黄铜钥匙，顺利打开了暗房地窖的铁锁。',
+            },
+            {
+                id: 'continuity-scene-3',
+                title: '第三场·雨停收尾',
+                text: '午后雨势渐歇，林舟把整理好的玻璃底片放回柜台抽屉，静静等待次日开市。',
+            },
+        ];
+        writing.scenes = continuityScenes;
+        writing.activeSceneId = continuityScenes[0].id;
+
+        const saveRes = await server.client.post(`${AGENT_API}/conversations/${workId}/commands`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'conversation.configure',
+            expectedContentRevision: snap.data.conversation.contentRevision,
+            title: WORK_TITLE,
+            settings: { writing },
+        });
+        assert.equal(saveRes.status, 200, 'save continuity scenes failed');
+        const savedWriting = saveRes.data.conversation.settings.writing;
+        const beforeRev = saveRes.data.conversation.contentRevision;
+        const beforeScenes = structuredClone(savedWriting.scenes);
+
+        const plan = buildContinuityWindows(savedWriting, characters, { maxCharsPerWindow: 4000, maxWindows: 4 });
+        assert.ok(plan.windows.length >= 1, 'Expected at least 1 continuity window');
+        assert.equal(plan.incomplete, false, 'Expected complete multi-scene window coverage');
+
+        const sceneById = new Map(savedWriting.scenes.map(s => [s.id, s]));
+        const windowResults = [];
+        for (const win of plan.windows) {
+            const prompt = continuityAuditPrompt(win, savedWriting, characters);
+            const turn = await runWritingTurn({
+                kind: 'review',
+                content: prompt,
+                targetSceneId: savedWriting.activeSceneId,
+                expectedModel,
+            });
+            const parsed = parseContinuityAudit(turn.content, win, savedWriting);
+            for (const finding of parsed.findings) {
+                const targetScene = sceneById.get(finding.sceneId);
+                assert.ok(targetScene, `Missing scene ${finding.sceneId}`);
+                assert.equal(targetScene.text.slice(finding.start, finding.end), finding.quote, 'Quote must ground exactly in target scene');
+            }
+            windowResults.push({
+                windowIndex: win.windowIndex,
+                status: parsed.status,
+                findings: parsed.findings,
+                truncated: win.truncated,
+                finishReason: turn.finishReason || 'stop',
+                coverage: win.coverage,
+                scenes: win.scenes,
+            });
+        }
+
+        const finalized = finalizeContinuityRun(windowResults, {
+            incomplete: plan.incomplete,
+            coverage: plan.coverage,
+        });
+        assert.equal(finalized.complete, true, 'Expected complete continuity audit run');
+
+        const afterSnap = await server.client.get(`${AGENT_API}/conversations/${workId}`);
+        assert.equal(afterSnap.status, 200);
+        assert.equal(afterSnap.data.conversation.contentRevision, beforeRev, 'Continuity audit must not mutate revision');
+        assert.deepEqual(afterSnap.data.conversation.settings.writing.scenes, beforeScenes, 'Continuity audit must never mutate saved scenes');
     });
 });

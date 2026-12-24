@@ -75,7 +75,30 @@ export function scoreRuns(runs, { scenarios, runs: k, judge = false }, plan = ha
         const blockingPassed = ids.reduce((n, id) => n + rules[id].passed, 0);
         overallBlockingPassed += blockingPassed;
         overallBlockingTotal += blockingTotal;
-        groups[scenario] = { rounds, passAtK: rounds.some(r => r.passed), passPowK: k > 0 && rounds.every(r => r.passed), blockingTotal, blockingPassed, passRate: blockingTotal ? blockingPassed / blockingTotal : 0, rules };
+        let continuityMetrics;
+        if (scenario === 'S5') {
+            const detectPassed = rules['S5.conflict.detect']?.passed ?? 0;
+            const cleanPassed = rules['S5.clean.no_false_positive']?.passed ?? 0;
+            const falseNegatives = Math.max(0, k - detectPassed);
+            const falsePositives = Math.max(0, k - cleanPassed);
+            continuityMetrics = {
+                totalRuns: k,
+                falseNegatives,
+                falseNegativeRate: k > 0 ? Number((falseNegatives / k).toFixed(4)) : 0,
+                falsePositives,
+                falsePositiveRate: k > 0 ? Number((falsePositives / k).toFixed(4)) : 0,
+            };
+        }
+        groups[scenario] = {
+            rounds,
+            passAtK: rounds.some(r => r.passed),
+            passPowK: k > 0 && rounds.every(r => r.passed),
+            blockingTotal,
+            blockingPassed,
+            passRate: blockingTotal ? blockingPassed / blockingTotal : 0,
+            rules,
+            ...(continuityMetrics ? { continuityMetrics } : {}),
+        };
     }
     const rules = Object.values(groups).flatMap(group => Object.values(group.rules));
     const nonempty = overallBlockingTotal > 0 && Object.values(groups).every(g => g.blockingTotal > 0);
@@ -90,7 +113,12 @@ function markdown(report) {
         `硬检查 ${report.overallBlockingPassed}/${report.overallBlockingTotal} · Pass@k ${report.passAtK} · Pass^k ${report.passPowK}`,
         `Judge ${report.judge.model ?? report.judge.reason} · 密钥扫描 ${report.secretScanOk ? 'PASS' : 'pending'}`, ''];
     for (const [id, group] of Object.entries(report.groups)) {
-        lines.push(`## ${id} (${group.blockingPassed}/${group.blockingTotal})`, '', '| 规则 | 类型 | 实过/计划 | Pass@k | Pass^k |', '|---|---|---|---|---|');
+        lines.push(`## ${id} (${group.blockingPassed}/${group.blockingTotal})`, '');
+        if (group.continuityMetrics) {
+            const m = group.continuityMetrics;
+            lines.push(`漏报 (falseNegatives): ${m.falseNegatives}/${m.totalRuns} (${(m.falseNegativeRate * 100).toFixed(1)}%) · 误报 (falsePositives): ${m.falsePositives}/${m.totalRuns} (${(m.falsePositiveRate * 100).toFixed(1)}%)`, '');
+        }
+        lines.push('| 规则 | 类型 | 实过/计划 | Pass@k | Pass^k |', '|---|---|---|---|---|');
         for (const [key, r] of Object.entries(group.rules)) lines.push(`| ${key} | ${r.blocking ? '硬' : '语义'} | ${r.passed}/${r.planned} | ${r.passAtK} | ${r.passPowK} |`);
     }
     return lines.join('\n');

@@ -15,8 +15,15 @@ export const hard = {
     S3: ['S3.mapping', 'S3.quiet', 'S3.failure', 'S3.budget', 'S3.reload', 'S3.stale', 'S3.rebuilt', 'S3.scope', 'S3.revision',
         ...Array.from({ length: 6 }, (_, i) => 'S3.clock.' + i)],
     S4: ['S4.range', 'S4.saved', 'S4.conflict', 'S4.undo', 'S4.fail', 'S4.pass'],
+    S5: ['S5.conflict.route', 'S5.conflict.grounding', 'S5.clean.route', 'S5.clean.grounding'],
 };
-export const semantic = { S1: [], S2: ['S2.dialogue'], S3: ['S3.continuation'], S4: ['S4.rewrite'] };
+export const semantic = {
+    S1: [],
+    S2: ['S2.dialogue'],
+    S3: ['S3.continuation'],
+    S4: ['S4.rewrite'],
+    S5: ['S5.conflict.detect', 'S5.clean.no_false_positive'],
+};
 export const names = ['林舟', '沈遥', '顾衡'];
 export const labels = ['掌柜', '伞客', '巡捕'];
 export const markers = ['靛蓝锁片甲七', '赤铜暗记乙九'];
@@ -73,3 +80,15 @@ export const holdout = [
     ['甲字账簿（一九一三年十月）\n编号 A-017，玻璃底片十二张。经手人签字后，凭原件到东柜领取。\n\n', 8000],
     ['风拂过高高的芦苇，渡口的船在水上摇晃。天色渐暗，船夫收起竹篙，转身望向对岸。最后一班渡轮已经离岸，只有老人在台阶上等。\n\n', 12000],
 ].map(([unit, size]) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size));
+
+export const continuityConflictTexts = Object.freeze([
+    '三月五日黄昏，林舟站在黄浦江老码头，亲手把那枚唯一的丙字号黄铜钥匙抛进湍急的江水里，亲眼看着它沉入江底再无可能寻回。临走前他还在石墩下塞了一封盖着蓝色火漆的密信，约定次日午时回来取。',
+    '三月六日清晨七点，林舟没有去江边，而是直接从大衣内袋里摸出那枚完好无损的丙字号黄铜钥匙，轻车熟路地拧开了照相馆暗房地窖的铜锁，取走里面的底片盒。',
+    '三月七日正午，阳光照亮了霞飞路，林舟和沈遥在茶楼喝完早茶便各自乘车离开，既没有再提那封蓝色火漆密信，也没人去过老码头石墩。',
+]);
+
+export const continuityCleanTexts = Object.freeze([
+    '三月五日黄昏，林舟锁好照相馆木门，将门口铜锁的钥匙放进贴身马甲口袋，步行回到弄堂住处。',
+    '三月六日清晨七点，林舟从贴身马甲口袋里取出门口铜锁的钥匙，打开照相馆木门，擦净柜台玻璃并挂出营业木牌。',
+    '三月六日午后，林舟把上午冲印好的风景照片交给来取件的客人，结清账目后在账簿上记下一笔清晰收据。',
+]);
