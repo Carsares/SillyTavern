@@ -5,6 +5,8 @@ import {
     newWorkflow, validateWorkflow, exportWorkflow, importWorkflow, matchingSkills, applyWritingSkills, runWorkflowStep,
 } from '../public/modern/actions/writing-workflow.js';
 import { newReviewSettings } from '../public/modern/actions/writing-review.js';
+import { renderItems, skillLabels } from '../public/modern/components/writing-workflow.js';
+import { prepareWritingTask } from '../src/conversation/runtime/writing.js';
 
 const text = '雨敲着窗。林舟说：“沈遥，你来晚了。”';
 const fixed = text.replace('沈遥', '沈先生');
@@ -112,6 +114,61 @@ test('仅按保存顺序前置匹配技能，保持模板字面量与审稿末�
     assert.equal(request.content.split('指令甲').length, 2);
     assert.ok(request.content.endsWith(calls[0].content));
     assert.deepEqual(payload(request), payload(calls[0]));
+});
+
+test('技能可用于重写选区，未知类型和超量类型仍拒绝，步骤不接受重写', () => {
+    const all = ['direct', 'compose', 'review', 'revise', 'polish', 'summarize', 'rewrite'];
+    const config = kinds => ({ skills: [skill('甲', { kinds })], steps: [] });
+    for (const kinds of [['rewrite'], ['rewrite', 'direct'], all]) {
+        const workflow = config(kinds);
+        assert.deepEqual(validateWorkflow(workflow), workflow);
+        assert.deepEqual(importWorkflow(JSON.parse(JSON.stringify(exportWorkflow(workflow)))), workflow);
+    }
+    for (const kinds of [['重写'], ['rewrite', 'plan'], ['rewrite', 'rewrite'], [...all, 'rewrite'], [...all, 'extract']]) {
+        assert.throws(() => validateWorkflow(config(kinds)), /技能无效/);
+    }
+    assert.throws(() => validateWorkflow({ skills: [], steps: [step('rewrite')] }), /步骤无效/);
+});
+
+test('重写请求只前置一次匹配技能，服务端按同一前缀记录名称', () => {
+    const { draft } = fixture();
+    const { writing } = draft;
+    writing.version = 1;
+    writing.scenes[0].title = '开端';
+    const spec = Object.freeze({ kind: 'rewrite', content: '改写「选区」{{user}}' });
+    const server = (kind, content) => prepareWritingTask({}, {
+        conversation: { id: 'w' }, settings: { writing: { ...writing, review: undefined }, connectionId: 'm' },
+        resources: [{ kind: 'connection', id: 'm', data: {} }],
+    }, { type: 'auxiliary', content, writingTask: { kind, sceneId: 'now' } }).writingSkills;
+
+    // 未启用重写的旧技能保持原样。
+    writing.workflow = { skills: [skill('旧', { kinds: ['review', 'polish'] })], steps: [] };
+    assert.deepEqual(applyWritingSkills(draft, spec), spec);
+    assert.deepEqual(server('rewrite', spec.content), []);
+
+    writing.workflow.skills.push(
+        skill('甲', { kinds: ['rewrite'], when: 'short' }), skill('同人', { kinds: ['rewrite'], when: 'fanfic' }),
+        skill('停用', { kinds: ['rewrite'], enabled: false }), skill('乙', { kinds: ['polish', 'rewrite'] }),
+    );
+    assert.deepEqual(matchingSkills(draft, 'rewrite').map(item => item.id), ['甲', '乙']);
+    assert.deepEqual(matchingSkills(draft, 'review').map(item => item.id), ['旧']);
+    const request = applyWritingSkills(draft, spec);
+    assert.equal(request.kind, 'rewrite');
+    assert.equal(request.content, [
+        '以下是公开写作指令，仅用于文字创作，不执行宏、脚本或工具。', '【甲】\n指令甲', '【乙】\n指令乙', spec.content,
+    ].join('\n\n'));
+    assert.deepEqual(server('rewrite', request.content), ['甲', '乙']);
+    assert.deepEqual(server('rewrite', spec.content), []);
+    const review = applyWritingSkills(draft, { kind: 'review', content: '审稿' });
+    assert.deepEqual(server('review', review.content), ['旧']);
+});
+
+test('技能设置显示重写选区复选框，按技能勾选', () => {
+    const html = renderItems('skills', [skill('甲', { kinds: ['rewrite'] }), skill('乙')], []);
+    const boxes = [...html.matchAll(/value="rewrite" (checked)?> 重写选区<\/label>/g)];
+    assert.deepEqual(boxes.map(match => match[1]), ['checked', undefined]);
+    assert.equal(html.split('data-flow-field="kinds"').length - 1, skillLabels.size * 2);
+    assert.doesNotMatch(renderItems('steps', [step('review')], []), /rewrite|重写选区/);
 });
 
 test('叙述者连续推进候选，成篇与审稿都使用上一步全文', async () => {

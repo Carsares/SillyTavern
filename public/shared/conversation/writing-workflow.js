@@ -5,7 +5,7 @@ export function isLegacyWorkflow(value) {
     return value !== undefined && (value === null || !Object.hasOwn(value, 'skills') && !Object.hasOwn(value, 'steps'));
 }
 
-const skillKinds = new Set(['direct', 'compose', 'review', 'revise', 'polish', 'summarize']);
+const skillKinds = new Set(['direct', 'compose', 'review', 'revise', 'polish', 'summarize', 'rewrite']);
 const stepKinds = new Set(['direct', 'compose', 'review', 'repair', 'polish']);
 
 export function fields(value, keys) {

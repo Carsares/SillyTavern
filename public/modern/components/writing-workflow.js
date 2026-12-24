@@ -4,6 +4,7 @@ import { escapeHtml } from '../core/utils.js';
 export const skillLabels = new Map([
     ['direct', '推进'], ['compose', '成篇'], ['review', '审稿与复检'],
     ['revise', '返修'], ['polish', '润色'], ['summarize', '摘要'],
+    ['rewrite', '重写选区'],
 ]);
 export const stepLabels = new Map([
     ['direct', '推进一步'], ['compose', '成篇'], ['review', '审稿'],
