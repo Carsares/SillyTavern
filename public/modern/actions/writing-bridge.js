@@ -299,6 +299,71 @@ export async function previewBridge(file, { decisions, options, signal } = {}) {
     });
 }
 
+const RECEIPT_ID_PATTERN = /^rcpt_[A-Za-z0-9_-]+$/;
+const RECOMMENDED_WORK_OPTION_FLAGS = ['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly'];
+
+function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isStringArray(value) {
+    return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+function isReceiptIdSummary(value) {
+    return isPlainObject(value)
+        && (value.character === null || typeof value.character === 'string')
+        && isStringArray(value.worldbooks);
+}
+
+function isValidRecommendedWorkOptions(value) {
+    if (!isPlainObject(value)) return false;
+    for (const key of RECOMMENDED_WORK_OPTION_FLAGS) {
+        if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Strictly validate a bridge commit/receipt payload before treating an import as confirmed.
+ *
+ * @param {unknown} payload
+ * @param {string} expectedClientRequestId
+ */
+export function validateBridgeReceiptResponse(payload, expectedClientRequestId) {
+    const valid = isPlainObject(payload)
+        && !Object.hasOwn(payload, 'error')
+        && payload.schemaVersion === 1
+        && typeof payload.receiptId === 'string'
+        && RECEIPT_ID_PATTERN.test(payload.receiptId.trim())
+        && typeof expectedClientRequestId === 'string'
+        && expectedClientRequestId.length > 0
+        && typeof payload.clientRequestId === 'string'
+        && payload.clientRequestId === expectedClientRequestId
+        && (payload.importedCharacterId === null || typeof payload.importedCharacterId === 'string')
+        && isStringArray(payload.importedWorldbookIds)
+        && isReceiptIdSummary(payload.reusedIds)
+        && isReceiptIdSummary(payload.createdIds)
+        && isStringArray(payload.skippedIds)
+        && isValidRecommendedWorkOptions(payload.recommendedWorkOptions)
+        && isStringArray(payload.notices);
+
+    if (!valid) {
+        throw createBridgeClientError(
+            '服务器返回的导入回执结构异常，无法确认写入结果，请稍后点击「检查导入结果」或核对酒馆库。',
+            {
+                status: 200,
+                code: 'invalid-receipt-response',
+                uncertainCommit: true,
+            },
+        );
+    }
+
+    return payload;
+}
+
 /**
  * Commit a previously previewed bridge import using its single-use token and idempotent clientRequestId.
  *
@@ -326,7 +391,7 @@ export async function commitBridge({ token, clientRequestId, decisions, options,
         options: sanitizeBridgeOptions(options),
     };
 
-    return bridgeRequest(`${BRIDGE_BASE}/commit`, {
+    const data = await bridgeRequest(`${BRIDGE_BASE}/commit`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -335,6 +400,7 @@ export async function commitBridge({ token, clientRequestId, decisions, options,
         needsCsrf: true,
         signal,
     });
+    return validateBridgeReceiptResponse(data, clientRequestId);
 }
 
 /**
@@ -350,11 +416,12 @@ export async function readBridgeReceipt(clientRequestId, { signal } = {}) {
             code: 'invalid-client-request-id',
         });
     }
-    return bridgeRequest(`${BRIDGE_BASE}/receipt/${encodeURIComponent(clientRequestId)}`, {
+    const data = await bridgeRequest(`${BRIDGE_BASE}/receipt/${encodeURIComponent(clientRequestId)}`, {
         method: 'GET',
         needsCsrf: false,
         signal,
     });
+    return validateBridgeReceiptResponse(data, clientRequestId);
 }
 
 /**

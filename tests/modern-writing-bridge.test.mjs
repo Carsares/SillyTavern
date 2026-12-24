@@ -1375,7 +1375,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.ok(rec.retainedTxDirs.some(r => r.txName === 'tx-legacy-committing' && r.reason === 'legacy-uncommitted-journal'));
 
         assert.equal(rec.recovered, 4);
-        assert.equal(rec.failed, 2);
+        assert.equal(rec.failed, 0);
+        assert.equal(rec.retainedTxDirs.length, 2);
     });
 
     test('recoverBridgeStaging committed journals: reconstruct, reuse, conflict, legacy-missing-receipt, corrupt, persist failure', t => {
@@ -1493,7 +1494,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.deepEqual(rec1.restoredReceipts, [restoreReceipt.receiptId]);
         assert.deepEqual(rec1.reusedReceipts, [reuseReceipt.receiptId]);
         assert.equal(rec1.recovered, 2);
-        assert.equal(rec1.failed, 4);
+        assert.equal(rec1.failed, 1);
+        assert.equal(rec1.retainedTxDirs.length, 4);
         assert.equal(fs.existsSync(txRestore), false);
         assert.equal(fs.existsSync(txReuse), false);
         assert.equal(fs.existsSync(path.join(receiptsDir, `${sha256('req-restore')}.json`)), true);
@@ -1513,7 +1515,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.deepEqual(rec2.restoredReceipts, [retryReceipt.receiptId]);
         assert.equal(fs.existsSync(txRetry), false);
         assert.equal(fs.existsSync(path.join(receiptsDir, `${sha256('req-retry-persist')}.json`)), true);
-        assert.equal(rec2.failed, 3);
+        assert.equal(rec2.failed, 0);
+        assert.equal(rec2.retainedTxDirs.length, 3);
     });
 
     test('journal & receipt allowlist redaction, restart session readability, cross-session 403, plan-conflict 409, and 0-file commit', async t => {
@@ -1988,7 +1991,7 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
             fs.chmodSync(stagingBase, 0o700);
         }
 
-        // 2) Retained corrupt tx dir -> POST /commit fails closed (500 bridge-recovery-failed) with ZERO target writes!
+        // 2) Retained corrupt tx dir -> POST /commit fails closed (409 bridge-recovery-pending) with ZERO target writes!
         const corruptTx = path.join(stagingBase, 'tx-corrupt-block');
         fs.mkdirSync(corruptTx, { recursive: true });
         fs.writeFileSync(path.join(corruptTx, 'journal.json'), '{corrupt');
@@ -2045,10 +2048,23 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
             options: prev.json.options,
         });
         const commitRes = await reqJson({ urlPath: '/bridge/commit', body: commitBody });
-        assert.equal(commitRes.status, 500);
-        assert.equal(commitRes.json?.error?.code, 'bridge-recovery-failed');
+        assert.equal(commitRes.status, 409);
+        assert.equal(commitRes.json?.error?.code, 'bridge-recovery-pending');
         assert.equal(state.recoveredRoots.has(path.resolve(dirs.root)), false);
         assert.deepEqual(fs.readdirSync(dirs.characters), []);
+
+        // 3) Directory-validation / I/O error during recovery (non-directory tx-* entry) -> POST /commit fails closed with 500 bridge-recovery-failed!
+        const invalidTxFile = path.join(stagingBase, 'tx-not-a-dir');
+        fs.writeFileSync(invalidTxFile, 'not-a-dir');
+        try {
+            const ioFailRes = await reqJson({ urlPath: '/bridge/commit', body: commitBody });
+            assert.equal(ioFailRes.status, 500);
+            assert.equal(ioFailRes.json?.error?.code, 'bridge-recovery-failed');
+            assert.equal(state.recoveredRoots.has(path.resolve(dirs.root)), false);
+            assert.deepEqual(fs.readdirSync(dirs.characters), []);
+        } finally {
+            fs.rmSync(invalidTxFile, { force: true });
+        }
     });
 
     test('B2: plan-conflict enforcement survives token eviction and server restart', async t => {
@@ -2304,7 +2320,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
 
         const rec = recoverBridgeStaging(dirs.root);
         assert.equal(rec.recovered, 0);
-        assert.equal(rec.failed, 4);
+        assert.equal(rec.failed, 0);
+        assert.equal(rec.retainedTxDirs.length, 4);
         assert.deepEqual(rec.restoredReceipts, []);
         assert.deepEqual(rec.removedFiles, []);
 
@@ -2472,7 +2489,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
 
             const rec = recoverBridgeStaging(dirs.root);
             assert.equal(rec.recovered, 0);
-            assert.equal(rec.failed, 1);
+            assert.equal(rec.failed, 0);
+            assert.equal(rec.retainedTxDirs.length, 1);
             assert.deepEqual(rec.removedFiles, []);
             assert.equal(fs.existsSync(outsideSentinel), true);
             assert.deepEqual(fs.readFileSync(outsideSentinel), sentinelBytes);
@@ -2523,5 +2541,170 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
             const remainingTxs = fs.readdirSync(path.join(dirs.root, '.bridge-staging')).filter(n => n.startsWith('tx-'));
             assert.equal(remainingTxs.length, 1);
         }
+    });
+
+    test('RB1 + NB1: rejects receipt-bearing uncommitted (staging & committing) journals without unlinking hardlinks or mutating receipts, and blocks POST /commit with 409', async t => {
+        const dirs = makeTempUserDirs(t);
+        const state = createBridgeState();
+        const stagingBase = path.join(dirs.root, '.bridge-staging');
+        const receiptsDir = path.join(stagingBase, 'receipts');
+
+        const makeValidReceipt = (clientRequestId, receiptHex, worldName) => {
+            const receiptId = `rcpt_${receiptHex.padEnd(24, '0').slice(0, 24)}`;
+            return {
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                receiptId,
+                clientRequestId,
+                committedAt: '2026-12-24T00:00:00.000Z',
+                sessionBinding: computeSessionBinding(dirs.root, 'sess-rb1'),
+                planDigest: 'a'.repeat(64),
+                response: {
+                    schemaVersion: BRIDGE_SCHEMA_VERSION,
+                    receiptId,
+                    clientRequestId,
+                    importedCharacterId: null,
+                    importedWorldbookIds: [worldName],
+                    reusedIds: { character: null, worldbooks: [] },
+                    createdIds: { character: null, worldbooks: [worldName] },
+                    skippedIds: [],
+                    recommendedWorkOptions: { useWritingTiming: false, useWritingWorldInfo: false, basicCharactersOnly: false },
+                    notices: [],
+                },
+            };
+        };
+
+        // 1) state: 'staging' carrying a structurally valid matching receipt + real hardlinked target file
+        const txStaging = path.join(stagingBase, 'tx-rb1-staging');
+        fs.mkdirSync(txStaging, { recursive: true });
+        const stagingBytes = Buffer.from('{"name":"KeepStaging","entries":{}}', 'utf8');
+        const stagingStaged = path.join(txStaging, 'staged-0.json');
+        const stagingFinal = path.join(dirs.worlds, 'KeepStaging.json');
+        fs.writeFileSync(stagingStaged, stagingBytes);
+        fs.linkSync(stagingStaged, stagingFinal);
+        const stStaging = fs.lstatSync(stagingStaged, { bigint: true });
+        fs.writeFileSync(path.join(txStaging, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'rb1-staging',
+            clientRequestId: 'req-rb1-staging',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'staging',
+            files: [{
+                kind: 'worldbook',
+                id: 'KeepStaging',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/KeepStaging.json',
+                sha256: sha256(stagingBytes),
+                bytesLength: stagingBytes.length,
+                stagedDev: String(stStaging.dev),
+                stagedIno: String(stStaging.ino),
+            }],
+            receipt: makeValidReceipt('req-rb1-staging', 'aaaa', 'KeepStaging'),
+        }));
+
+        // 2) state: 'committing' carrying a structurally valid matching receipt + real hardlinked target file
+        const txCommitting = path.join(stagingBase, 'tx-rb1-committing');
+        fs.mkdirSync(txCommitting, { recursive: true });
+        const committingBytes = Buffer.from('{"name":"KeepCommitting","entries":{}}', 'utf8');
+        const committingStaged = path.join(txCommitting, 'staged-0.json');
+        const committingFinal = path.join(dirs.worlds, 'KeepCommitting.json');
+        fs.writeFileSync(committingStaged, committingBytes);
+        fs.linkSync(committingStaged, committingFinal);
+        const stCommitting = fs.lstatSync(committingStaged, { bigint: true });
+        fs.writeFileSync(path.join(txCommitting, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'rb1-committing',
+            clientRequestId: 'req-rb1-committing',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committing',
+            files: [{
+                kind: 'worldbook',
+                id: 'KeepCommitting',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/KeepCommitting.json',
+                sha256: sha256(committingBytes),
+                bytesLength: committingBytes.length,
+                stagedDev: String(stCommitting.dev),
+                stagedIno: String(stCommitting.ino),
+            }],
+            receipt: makeValidReceipt('req-rb1-committing', 'bbbb', 'KeepCommitting'),
+        }));
+
+        const rec = ensureBridgeRecovered(dirs.root, state);
+        assert.equal(rec.recovered, 0);
+        assert.equal(rec.failed, 0);
+        assert.deepEqual(rec.removedFiles, []);
+        assert.deepEqual(rec.restoredReceipts, []);
+        assert.equal(rec.retainedTxDirs.length, 2);
+        assert.ok(rec.retainedTxDirs.some(r => r.txName === 'tx-rb1-staging' && r.reason === 'uncommitted-journal-has-receipt'));
+        assert.ok(rec.retainedTxDirs.some(r => r.txName === 'tx-rb1-committing' && r.reason === 'uncommitted-journal-has-receipt'));
+        assert.equal(state.recoveredRoots.has(path.resolve(dirs.root)), false);
+
+        // Hardlinked targets untouched, txDirs retained, zero receipt mutations!
+        assert.equal(fs.existsSync(stagingFinal), true);
+        assert.deepEqual(fs.readFileSync(stagingFinal), stagingBytes);
+        assert.equal(fs.existsSync(committingFinal), true);
+        assert.deepEqual(fs.readFileSync(committingFinal), committingBytes);
+        assert.equal(fs.existsSync(txStaging), true);
+        assert.equal(fs.existsSync(txCommitting), true);
+        assert.equal(fs.existsSync(receiptsDir), false);
+
+        // Subsequent POST /commit must fail closed with 409 bridge-recovery-pending!
+        const app = express();
+        app.use((req, _res, next) => {
+            req.user = { profile: { handle: 'alice' }, directories: dirs };
+            req.session = { handle: 'alice', csrfToken: 'rb1-csrf' };
+            next();
+        });
+        app.use('/bridge', createBridgeRouter({}, { bridgeState: state }));
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        t.after(() => new Promise(resolve => server.close(resolve)));
+        const port = server.address().port;
+
+        const reqJson = ({ urlPath, body }) => new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: '127.0.0.1',
+                port,
+                method: 'POST',
+                path: urlPath,
+                headers: {
+                    'Host': `127.0.0.1:${port}`,
+                    'Origin': `http://127.0.0.1:${port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Content-Type': 'application/json',
+                    'Content-Length': String(Buffer.byteLength(body)),
+                },
+            }, res => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json = null;
+                    try { json = JSON.parse(text); } catch { /* ignore */ }
+                    resolve({ status: res.statusCode, json, text });
+                });
+            });
+            req.on('error', reject);
+            req.write(body);
+            req.end();
+        });
+
+        const raw = Buffer.from(JSON.stringify(makeMinimalCharacterBundle()), 'utf8');
+        const prev = await reqJson({ urlPath: '/bridge/preview', body: raw });
+        assert.equal(prev.status, 200);
+
+        const commitRes = await reqJson({
+            urlPath: '/bridge/commit',
+            body: JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: 'rb1-blocked-commit-1',
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            }),
+        });
+        assert.equal(commitRes.status, 409);
+        assert.equal(commitRes.json?.error?.code, 'bridge-recovery-pending');
+        assert.deepEqual(fs.readdirSync(dirs.characters), []);
     });
 });

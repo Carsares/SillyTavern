@@ -3,7 +3,12 @@ import express from 'express';
 import { createConversationServices } from './composition/index.js';
 import { createRouter } from './api/index.js';
 import { createWorkspaceRouter } from './workspace-resources.js';
-import { createBridgeRouter, createBridgeState } from './workspace/bridge.js';
+import {
+    closeBridgeState,
+    createBridgeRouter,
+    createBridgeState,
+    withBridgeUserDataChange,
+} from './workspace/bridge.js';
 
 function createHostedRouter(services, options = {}) {
     const router = express.Router();
@@ -26,7 +31,7 @@ export function createConversationHost({ createServices = createConversationServ
         const root = req.user?.directories?.root;
         if (typeof root !== 'string' || !path.isAbsolute(root)) return res.status(401).json({ error: { code: 'unauthorized', message: 'Sign in to use Agent conversations' } });
         // Do not trust a body/query user ID: the application has already resolved the signed-in user.
-        const directory = path.join(root, 'conversation-v1');
+        const directory = path.join(path.resolve(root), 'conversation-v1');
         if (changing.has(directory)) return res.status(503).json({ error: { code: 'workspace-changing', message: 'Account data is being changed; reload after it finishes' } });
         const lowerPath = typeof req.path === 'string' ? req.path.toLowerCase() : '';
         if (lowerPath === '/workspace/writing/bridge' || lowerPath.startsWith('/workspace/writing/bridge/')) {
@@ -46,21 +51,30 @@ export function createConversationHost({ createServices = createConversationServ
     return {
         middleware,
         async withUserDataChange(root, change) {
-            const directory = path.join(path.resolve(root), 'conversation-v1');
+            const resolvedRoot = path.resolve(root);
+            const directory = path.join(resolvedRoot, 'conversation-v1');
             if (closing || changing.has(directory)) throw new Error('Agent workspace is already closing or changing');
             changing.add(directory);
             const operation = (async () => {
                 // If close fails, keep the gate closed and do not delete any user data.
                 await users.get(directory)?.services.close();
                 users.delete(directory);
-                try { return await change(); } finally { changing.delete(directory); }
+                try {
+                    return await withBridgeUserDataChange(bridgeState, resolvedRoot, change);
+                } finally {
+                    changing.delete(directory);
+                }
             })();
             changes.add(operation);
             try { return await operation; } finally { changes.delete(operation); }
         },
         close() {
             closing ??= (async () => {
-                const results = await Promise.allSettled([...changes, ...[...users.values()].map(({ services }) => services.close())]);
+                const results = await Promise.allSettled([
+                    ...changes,
+                    ...[...users.values()].map(({ services }) => services.close()),
+                    closeBridgeState(bridgeState),
+                ]);
                 users.clear();
                 if (results.some(result => result.status === 'rejected')) throw new Error('Failed to close Agent workspaces');
             })();

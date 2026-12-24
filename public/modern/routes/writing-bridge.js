@@ -349,9 +349,9 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
             state.busy = '';
             pendingChanged?.();
             state.status = '';
+            state.recoverableClientRequestId = reqId;
+            state.pendingClientRequestId = state.pendingClientRequestId || reqId;
             if (error?.status === 404) {
-                state.recoverableClientRequestId = reqId;
-                state.pendingClientRequestId = state.pendingClientRequestId || reqId;
                 state.error = '尚未确认该次导入回执（未找到已落盘回执），请先核对酒馆库或稍后再次点击「检查导入结果」，不要直接新建重复提交。';
             } else {
                 state.error = describeBridgeError(error);

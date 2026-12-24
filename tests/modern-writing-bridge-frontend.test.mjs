@@ -4,7 +4,10 @@ import { describe, test, afterEach } from 'node:test';
 import {
     BRIDGE_BASE,
     buildBridgeWorkDraft,
+    commitBridge,
     describeBridgeError,
+    readBridgeReceipt,
+    validateBridgeReceiptResponse,
 } from '../public/modern/actions/writing-bridge.js';
 import { createBridge } from '../public/modern/routes/writing-bridge.js';
 import { createWritingRoute } from '../public/modern/routes/writing.js';
@@ -109,10 +112,13 @@ function makePreviewPayload(overrides = {}) {
 
 function makeReceiptPayload(overrides = {}) {
     return {
+        schemaVersion: 1,
         receiptId: 'rcpt_001',
+        clientRequestId: 'br_default_001',
         importedCharacterId: 'Astra V3 Card.png',
         importedWorldbookIds: ['Orbital Codex'],
-        reusedIds: { character: '', worldbooks: [] },
+        reusedIds: { character: null, worldbooks: [] },
+        createdIds: { character: 'Astra V3 Card.png', worldbooks: ['Orbital Codex'] },
         skippedIds: [],
         notices: [],
         recommendedWorkOptions: {
@@ -335,12 +341,14 @@ describe('describeBridgeError', () => {
 describe('createBridge M4: receipt preservation', () => {
     test('preserves receipt when startDraft is missing/undefined', async () => {
         let commitCount = 0;
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-1' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
             if (url === `${BRIDGE_BASE}/commit`) {
                 commitCount += 1;
-                return makeJsonResponse(200, makeReceiptPayload());
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -361,12 +369,14 @@ describe('createBridge M4: receipt preservation', () => {
 
     test('preserves receipt on cancelled startDraft, then switches once on confirm without re-committing', async () => {
         let commitCount = 0;
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-2' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
             if (url === `${BRIDGE_BASE}/commit`) {
                 commitCount += 1;
-                return makeJsonResponse(200, makeReceiptPayload());
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -440,7 +450,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
                     if (recoverCalls === 1) {
                         return makeJsonResponse(404, { error: { code: 'receipt-not-found', message: 'Receipt not found' } });
                     }
-                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
                 }
                 throw new Error(`Unexpected URL: ${url}`);
             };
@@ -503,13 +513,15 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
 
     test('double-click while busy is ignored (only 1 commit request sent)', async () => {
         let commitCount = 0;
+        let commitClientRequestId = '';
         const commitDeferred = makeDeferred();
 
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-5' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
             if (url === `${BRIDGE_BASE}/commit`) {
                 commitCount += 1;
+                commitClientRequestId = JSON.parse(init.body).clientRequestId;
                 return commitDeferred.promise;
             }
             throw new Error(`Unexpected URL: ${url}`);
@@ -525,7 +537,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
         await Promise.resolve();
         assert.equal(commitCount, 1);
 
-        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload()));
+        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload({ clientRequestId: commitClientRequestId })));
         await Promise.all([firstClick, secondClick]);
 
         assert.equal(commitCount, 1);
@@ -538,10 +550,14 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
         const refreshDeferred = makeDeferred();
         let importedCalls = 0;
 
-        globalThis.fetch = async url => {
+        let commitClientRequestId = '';
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-6' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
-            if (url === `${BRIDGE_BASE}/commit`) return commitDeferred.promise;
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitClientRequestId = JSON.parse(init.body).clientRequestId;
+                return commitDeferred.promise;
+            }
             throw new Error(`Unexpected URL: ${url}`);
         };
 
@@ -553,16 +569,20 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
         const p1 = h1.bridge.handleAction('confirm');
         h1.bridge.reset();
         assert.equal(h1.panel.innerHTML, '');
-        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload()));
+        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload({ clientRequestId: commitClientRequestId })));
         await p1;
         assert.equal(h1.panel.innerHTML, '');
         assert.equal(importedCalls, 0);
 
         // Case B: reset() while refreshLibrary() is in flight inside finishWithReceipt
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-7' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
-            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
+            }
             throw new Error(`Unexpected URL: ${url}`);
         };
 
@@ -585,10 +605,14 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
 
     test('refreshLibrary failure during finishWithReceipt still displays committed receipt with non-fatal notice', async () => {
         let importedReceipt = null;
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-8' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
-            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
+            }
             throw new Error(`Unexpected URL: ${url}`);
         };
 
@@ -632,7 +656,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
             if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                 const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                 recoverRequestIds.push(reqId);
-                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -671,7 +695,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
                 if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                     const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                     recoverRequestIds.push(reqId);
-                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
                 }
                 throw new Error(`Unexpected URL: ${url}`);
             };
@@ -705,7 +729,7 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
             if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
                 const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
                 recoverRequestIds.push(reqId);
-                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}`, clientRequestId: reqId }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -728,10 +752,14 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
         const extractDeferred = makeDeferred();
         let renderCalls = 0;
 
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-nb4' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
-            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
+            }
             throw new Error(`Unexpected URL: ${url}`);
         };
 
@@ -849,12 +877,14 @@ describe('B7: writing route blocks startDraftFromBridge while view.busy is activ
         let commitCount = 0;
         const openDeferred = makeDeferred();
 
-        globalThis.fetch = async url => {
+        globalThis.fetch = async (url, init = {}) => {
             if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-b7' });
             if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
             if (url === `${BRIDGE_BASE}/commit`) {
                 commitCount += 1;
-                return makeJsonResponse(200, makeReceiptPayload());
+                return makeJsonResponse(200, makeReceiptPayload({
+                    clientRequestId: JSON.parse(init.body).clientRequestId,
+                }));
             }
             throw new Error(`Unexpected URL: ${url}`);
         };
@@ -975,4 +1005,212 @@ describe('B7: writing route blocks startDraftFromBridge while view.busy is activ
         const page = workspaceRoot.querySelector('[data-writing-page]');
         assert.match(page.innerHTML, /data-writing-action="create"/);
     });
+});
+
+// ============================================================================
+// 5. RB2: Strict Receipt Validation Shared by commitBridge() & readBridgeReceipt()
+// ============================================================================
+
+describe('RB2: strict receipt response validation', () => {
+    const INVALID_RECEIPT_CASES = [
+        ['empty object', () => ({})],
+        ['error object on HTTP 200', () => ({ error: { code: 'upstream-error' } })],
+        ['valid receipt with error property', reqId => ({ ...makeReceiptPayload({ clientRequestId: reqId }), error: null })],
+        ['mismatched clientRequestId', () => makeReceiptPayload({ receiptId: 'rcpt_example', clientRequestId: 'another-request' })],
+        ['wrong schemaVersion', reqId => makeReceiptPayload({ clientRequestId: reqId, schemaVersion: 2 })],
+        ['invalid receiptId (missing rcpt_ prefix)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: 'bad_id' })],
+        ['invalid receiptId (empty)', reqId => makeReceiptPayload({ clientRequestId: reqId, receiptId: '' })],
+        ['invalid importedCharacterId type', reqId => makeReceiptPayload({ clientRequestId: reqId, importedCharacterId: 42 })],
+        ['importedWorldbookIds not an array', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: 'not-an-array' })],
+        ['importedWorldbookIds non-string element', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: ['Book', 123] })],
+        ['reusedIds is null', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: null })],
+        ['reusedIds.worldbooks not string array', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: { character: null, worldbooks: [1] } })],
+        ['createdIds is null', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: null })],
+        ['createdIds.character invalid type', reqId => makeReceiptPayload({ clientRequestId: reqId, createdIds: { character: {}, worldbooks: [] } })],
+        ['skippedIds not an array', reqId => makeReceiptPayload({ clientRequestId: reqId, skippedIds: 'bad' })],
+        ['recommendedWorkOptions flag non-boolean', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes' } })],
+        ['recommendedWorkOptions is null', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: null })],
+        ['notices contains non-string', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: [123] })],
+    ];
+
+    test('validateBridgeReceiptResponse accepts valid receipts (with string or null character and optional work flags)', () => {
+        const reqId = 'br_valid_req_001';
+        const validFull = makeReceiptPayload({
+            receiptId: 'rcpt_abcdef0123456789',
+            clientRequestId: reqId,
+        });
+        assert.equal(validateBridgeReceiptResponse(validFull, reqId), validFull);
+
+        const validBooksOnly = makeReceiptPayload({
+            receiptId: 'rcpt_books_01',
+            clientRequestId: reqId,
+            importedCharacterId: null,
+            reusedIds: { character: null, worldbooks: ['Orbital Codex'] },
+            createdIds: { character: null, worldbooks: [] },
+            recommendedWorkOptions: {},
+        });
+        assert.equal(validateBridgeReceiptResponse(validBooksOnly, reqId), validBooksOnly);
+    });
+
+    for (const [label, buildInvalid] of INVALID_RECEIPT_CASES) {
+        test(`commitBridge() and readBridgeReceipt() reject HTTP 200 with ${label} as uncertainCommit`, async () => {
+            const reqId = 'br_direct_rb2_001';
+            const badPayload = buildInvalid(reqId);
+
+            globalThis.fetch = async url => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-rb2-direct' });
+                if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, badPayload);
+                if (url === `${BRIDGE_BASE}/receipt/${encodeURIComponent(reqId)}`) return makeJsonResponse(200, badPayload);
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            await assert.rejects(
+                () => commitBridge({ token: 'tok_rb2', clientRequestId: reqId }),
+                err => err.status === 200
+                    && err.code === 'invalid-receipt-response'
+                    && err.uncertainCommit === true
+                    && /检查导入结果/.test(err.message),
+            );
+
+            await assert.rejects(
+                () => readBridgeReceipt(reqId),
+                err => err.status === 200
+                    && err.code === 'invalid-receipt-response'
+                    && err.uncertainCommit === true
+                    && /检查导入结果/.test(err.message),
+            );
+        });
+    }
+
+    const E2E_INVALID_CASES = [
+        ['empty object {}', () => ({})],
+        ['error object on HTTP 200', () => ({ error: { code: 'upstream-error' } })],
+        ['mismatched clientRequestId', () => makeReceiptPayload({ receiptId: 'rcpt_example', clientRequestId: 'another-request' })],
+        ['importedWorldbookIds: "not-an-array"', reqId => makeReceiptPayload({ clientRequestId: reqId, importedWorldbookIds: 'not-an-array' })],
+        ['reusedIds: null', reqId => makeReceiptPayload({ clientRequestId: reqId, reusedIds: null })],
+        ['recommendedWorkOptions: { useWritingTiming: "yes" }', reqId => makeReceiptPayload({ clientRequestId: reqId, recommendedWorkOptions: { useWritingTiming: 'yes' } })],
+        ['notices: [123]', reqId => makeReceiptPayload({ clientRequestId: reqId, notices: [123] })],
+    ];
+
+    for (const [label, buildInvalid] of E2E_INVALID_CASES) {
+        test(`runCommit rejects HTTP 200 with ${label}, preserves recoverable & pending IDs without finishWithReceipt, then valid runRecover succeeds`, async () => {
+            const commitRequestIds = [];
+            const recoverRequestIds = [];
+            let importedCalls = 0;
+            let refreshCalls = 0;
+
+            globalThis.fetch = async (url, init = {}) => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-rb2-commit' });
+                if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+                if (url === `${BRIDGE_BASE}/commit`) {
+                    const reqId = JSON.parse(init.body).clientRequestId;
+                    commitRequestIds.push(reqId);
+                    return makeJsonResponse(200, buildInvalid(reqId));
+                }
+                if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                    const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                    recoverRequestIds.push(reqId);
+                    return makeJsonResponse(200, makeReceiptPayload({
+                        receiptId: `rcpt_${reqId}`,
+                        clientRequestId: reqId,
+                    }));
+                }
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            const { bridge, panel } = createHarness({
+                onImported() { importedCalls += 1; },
+                refreshLibrary: async () => { refreshCalls += 1; },
+            });
+
+            await pickFile(bridge);
+            await bridge.handleAction('confirm');
+
+            assert.equal(commitRequestIds.length, 1);
+            const originalReqId = commitRequestIds[0];
+            assert.equal(importedCalls, 0, 'finishWithReceipt/onImported must NOT be called');
+            assert.equal(refreshCalls, 0, 'finishWithReceipt/refreshLibrary must NOT be called');
+            assert.doesNotMatch(panel.innerHTML, /writing-bridge-receipt/);
+            assert.doesNotMatch(panel.innerHTML, /data-bridge-action="create-work"/);
+            assert.match(panel.innerHTML, /data-bridge="error"/);
+            assert.match(panel.innerHTML, /导入回执结构异常/);
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+
+            // Confirming again would reuse pendingClientRequestId (verify pendingClientRequestId preserved)
+            await bridge.handleAction('confirm');
+            assert.deepEqual(commitRequestIds, [originalReqId, originalReqId], 'pendingClientRequestId must remain preserved');
+            assert.equal(importedCalls, 0);
+            assert.equal(refreshCalls, 0);
+            assert.doesNotMatch(panel.innerHTML, /writing-bridge-receipt/);
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+
+            // Subsequent valid runRecover succeeds cleanly with the EXACT same clientRequestId
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [originalReqId]);
+            assert.equal(importedCalls, 1);
+            assert.equal(refreshCalls, 1);
+            assert.match(panel.innerHTML, /writing-bridge-receipt/);
+            assert.match(panel.innerHTML, /Astra V3 Card\.png/);
+        });
+
+        test(`runRecover rejects HTTP 200 with ${label}, preserves recoverable & pending IDs without finishWithReceipt, then valid runRecover succeeds`, async () => {
+            const commitRequestIds = [];
+            const recoverRequestIds = [];
+            let recoverCalls = 0;
+            let importedCalls = 0;
+            let refreshCalls = 0;
+
+            globalThis.fetch = async (url, init = {}) => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-rb2-recover' });
+                if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+                if (url === `${BRIDGE_BASE}/commit`) {
+                    commitRequestIds.push(JSON.parse(init.body).clientRequestId);
+                    throw new TypeError('network interrupted');
+                }
+                if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                    const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                    recoverRequestIds.push(reqId);
+                    recoverCalls += 1;
+                    if (recoverCalls === 1) {
+                        return makeJsonResponse(200, buildInvalid(reqId));
+                    }
+                    return makeJsonResponse(200, makeReceiptPayload({
+                        receiptId: `rcpt_${reqId}`,
+                        clientRequestId: reqId,
+                    }));
+                }
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            const { bridge, panel } = createHarness({
+                onImported() { importedCalls += 1; },
+                refreshLibrary: async () => { refreshCalls += 1; },
+            });
+
+            await pickFile(bridge);
+            await bridge.handleAction('confirm');
+            assert.equal(commitRequestIds.length, 1);
+            const originalReqId = commitRequestIds[0];
+
+            // First recover gets HTTP 200 with invalid receipt -> must NOT call finishWithReceipt
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [originalReqId]);
+            assert.equal(importedCalls, 0, 'finishWithReceipt/onImported must NOT be called');
+            assert.equal(refreshCalls, 0, 'finishWithReceipt/refreshLibrary must NOT be called');
+            assert.doesNotMatch(panel.innerHTML, /writing-bridge-receipt/);
+            assert.doesNotMatch(panel.innerHTML, /data-bridge-action="create-work"/);
+            assert.match(panel.innerHTML, /data-bridge="error"/);
+            assert.match(panel.innerHTML, /导入回执结构异常/);
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+
+            // Second recover gets valid receipt -> queries EXACT same clientRequestId and succeeds
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [originalReqId, originalReqId]);
+            assert.equal(commitRequestIds.length, 1);
+            assert.equal(importedCalls, 1);
+            assert.equal(refreshCalls, 1);
+            assert.match(panel.innerHTML, /writing-bridge-receipt/);
+            assert.match(panel.innerHTML, /Astra V3 Card\.png/);
+        });
+    }
 });

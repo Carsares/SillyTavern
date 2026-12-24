@@ -2940,18 +2940,12 @@ function validateV2JournalEnvelope(journal, expectedTxDirName, resolvedRoot) {
                 warning: `Retained ${expectedTxDirName}: committed journal receipt identifiers do not match journal envelope.`,
             };
         }
-    } else if (journal.receipt !== undefined) {
-        validReceipt = validateSanitizedReceiptRecord(journal.receipt);
-        if (!validReceipt
-            || validReceipt.clientRequestId !== journal.clientRequestId
-            || validReceipt.response.clientRequestId !== journal.clientRequestId
-            || validReceipt.receiptId !== validReceipt.response.receiptId) {
-            return {
-                ok: false,
-                reason: 'invalid-uncommitted-receipt',
-                warning: `Retained ${expectedTxDirName}: uncommitted journal carries invalid or mismatched receipt.`,
-            };
-        }
+    } else if (journal.receipt !== undefined || Object.hasOwn(journal, 'receipt')) {
+        return {
+            ok: false,
+            reason: 'uncommitted-journal-has-receipt',
+            warning: `Retained ${expectedTxDirName}: uncommitted journal (${journal.state}) must not carry an embedded receipt.`,
+        };
     }
 
     return { ok: true, journal, validReceipt };
@@ -3267,13 +3261,13 @@ export function recoverBridgeStaging(rootDir, options = {}) {
     const retainTx = (txName, reason, warningMsg) => {
         result.retainedTxDirs.push({ txName, reason });
         if (warningMsg) result.warnings.push(warningMsg);
-        result.failed += 1;
     };
 
     for (const entry of entries) {
         if (!entry.name.startsWith('tx-')) continue;
         const txName = entry.name;
         if (!entry.isDirectory() || entry.isSymbolicLink()) {
+            result.failed += 1;
             retainTx(txName, 'invalid-tx-dir', `Retained ${txName}: staging transaction entry is not a real directory.`);
             continue;
         }
@@ -3281,6 +3275,7 @@ export function recoverBridgeStaging(rootDir, options = {}) {
         try {
             assertRealControlledDir(resolvedRoot, txDir);
         } catch (err) {
+            result.failed += 1;
             retainTx(txName, 'invalid-tx-dir', `Retained ${txName}: staging transaction directory failed controlled-dir check (${err?.code || 'invalid'}).`);
             continue;
         }
@@ -3328,6 +3323,7 @@ export function recoverBridgeStaging(rootDir, options = {}) {
             try {
                 existingStatus = readPersistedReceiptStatus(resolvedRoot, validReceipt.clientRequestId);
             } catch (err) {
+                result.failed += 1;
                 retainTx(
                     txName,
                     'receipt-dir-invalid',
@@ -3343,6 +3339,7 @@ export function recoverBridgeStaging(rootDir, options = {}) {
                     }
                     persistReceiptAndVerify(resolvedRoot, validReceipt);
                 } catch {
+                    result.failed += 1;
                     retainTx(
                         txName,
                         'receipt-persist-failed',
@@ -3450,7 +3447,7 @@ export function ensureBridgeRecovered(userRoot, state = null, options = {}) {
 }
 
 /**
- * Create shared in-memory state for bridge tokens, locks, receipts, and sliding-window rate limits.
+ * Create shared in-memory state for bridge tokens, locks, receipts, per-root lifecycle, and sliding-window rate limits.
  * Shared across users inside `createConversationHost`, or standalone per router in unit tests.
  */
 export function createBridgeState() {
@@ -3467,7 +3464,166 @@ export function createBridgeState() {
         userTimestamps: new Map(),
         /** @type {Set<string>} */
         recoveredRoots: new Set(),
+        /** @type {Map<string, number>} */
+        rootGenerations: new Map(),
+        /** @type {Set<string>} */
+        blockedRoots: new Set(),
+        /** @type {Map<string, { count: number, waiters: Array<() => void> }>} */
+        activeRequests: new Map(),
     };
+}
+
+function getRootGeneration(state, resolvedRoot) {
+    return state?.rootGenerations?.get(resolvedRoot) ?? 0;
+}
+
+function bumpRootGeneration(state, resolvedRoot) {
+    if (!state?.rootGenerations) return 0;
+    const next = (state.rootGenerations.get(resolvedRoot) ?? 0) + 1;
+    state.rootGenerations.set(resolvedRoot, next);
+    return next;
+}
+
+function acquireActiveRequest(state, resolvedRoot) {
+    if (!state?.activeRequests) return;
+    let entry = state.activeRequests.get(resolvedRoot);
+    if (!entry) {
+        entry = { count: 0, waiters: [] };
+        state.activeRequests.set(resolvedRoot, entry);
+    }
+    entry.count += 1;
+}
+
+function releaseActiveRequest(state, resolvedRoot) {
+    const entry = state?.activeRequests?.get(resolvedRoot);
+    if (!entry) return;
+    entry.count = Math.max(0, entry.count - 1);
+    if (entry.count === 0) {
+        state.activeRequests.delete(resolvedRoot);
+        const waiters = entry.waiters.splice(0, entry.waiters.length);
+        for (const resolve of waiters) {
+            resolve();
+        }
+    }
+}
+
+function waitForActiveRequests(state, resolvedRoot) {
+    const entry = state?.activeRequests?.get(resolvedRoot);
+    if (!entry || entry.count === 0) return Promise.resolve();
+    return new Promise(resolve => {
+        entry.waiters.push(resolve);
+    });
+}
+
+function purgeBridgeRootState(state, resolvedRoot) {
+    if (!state) return;
+    if (state.tokens) {
+        for (const [tokenKey, rec] of state.tokens.entries()) {
+            if (rec?.userRoot === resolvedRoot) {
+                state.tokens.delete(tokenKey);
+            }
+        }
+    }
+    if (state.receipts) {
+        const prefix = `${resolvedRoot}\0`;
+        for (const key of state.receipts.keys()) {
+            if (key.startsWith(prefix)) {
+                state.receipts.delete(key);
+            }
+        }
+    }
+    state.recoveredRoots?.delete(resolvedRoot);
+    state.userTimestamps?.delete(resolvedRoot);
+    state.rateWindows?.delete?.(resolvedRoot);
+}
+
+function assertRootNotInvalidated(state, resolvedRoot, entryGen) {
+    if (state?.blockedRoots?.has(resolvedRoot) || getRootGeneration(state, resolvedRoot) !== entryGen) {
+        throw new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。');
+    }
+}
+
+/**
+ * Drain and invalidate all bridge in-memory state for `root` while running `change()`,
+ * blocking new requests for `root` with `503 workspace-changing` without disturbing any other user.
+ *
+ * @template T
+ * @param {ReturnType<typeof createBridgeState>} state
+ * @param {string} root
+ * @param {() => T | Promise<T>} change
+ * @returns {Promise<T>}
+ */
+export async function withBridgeUserDataChange(state, root, change) {
+    if (!state || typeof root !== 'string' || !path.isAbsolute(root)) {
+        return await change();
+    }
+    const resolvedRoot = path.resolve(root);
+    state.blockedRoots.add(resolvedRoot);
+    bumpRootGeneration(state, resolvedRoot);
+
+    try {
+        // Drain all active in-flight bridge requests AND any active userLocks chain for resolvedRoot ONLY
+        for (;;) {
+            const active = state.activeRequests.get(resolvedRoot);
+            const lock = state.userLocks.get(resolvedRoot);
+            if ((!active || active.count === 0) && !lock) break;
+            const waits = [];
+            if (active && active.count > 0) {
+                waits.push(waitForActiveRequests(state, resolvedRoot));
+            }
+            if (lock) {
+                waits.push(lock.catch(() => {}));
+            }
+            await Promise.all(waits);
+        }
+
+        purgeBridgeRootState(state, resolvedRoot);
+        return await change();
+    } finally {
+        bumpRootGeneration(state, resolvedRoot);
+        purgeBridgeRootState(state, resolvedRoot);
+        state.blockedRoots.delete(resolvedRoot);
+    }
+}
+
+/**
+ * Drain all active roots and clear shared bridge state on server shutdown.
+ *
+ * @param {ReturnType<typeof createBridgeState>} state
+ */
+export async function closeBridgeState(state) {
+    if (!state) return;
+    const rootsToDrain = new Set([
+        ...state.activeRequests.keys(),
+        ...state.userLocks.keys(),
+        ...state.recoveredRoots.keys(),
+    ]);
+    for (const root of rootsToDrain) {
+        state.blockedRoots.add(root);
+        bumpRootGeneration(state, root);
+    }
+
+    for (;;) {
+        const waits = [];
+        for (const root of state.activeRequests.keys()) {
+            waits.push(waitForActiveRequests(state, root));
+        }
+        for (const lock of state.userLocks.values()) {
+            waits.push(lock.catch(() => {}));
+        }
+        if (waits.length === 0) break;
+        await Promise.all(waits);
+    }
+
+    state.tokens.clear();
+    state.receipts.clear();
+    state.userLocks.clear();
+    state.globalTimestamps.length = 0;
+    state.userTimestamps.clear();
+    state.rateWindows?.clear?.();
+    state.recoveredRoots.clear();
+    state.blockedRoots.clear();
+    state.activeRequests.clear();
 }
 
 function deriveSessionKey(req) {
@@ -3773,6 +3929,12 @@ export function createBridgeRouter(_services, options = {}) {
         if (typeof root !== 'string' || !path.isAbsolute(root)) {
             return sendBridgeError(res, new BridgeError(401, 'authentication-required', '请先登录后再使用桥接导入。'));
         }
+        const resolvedRoot = path.resolve(root);
+
+        // 3b) Reject immediately while this user root is undergoing account data reset/change
+        if (state.blockedRoots?.has(resolvedRoot)) {
+            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
+        }
 
         // 4) Exact Host loopback + Sec-Fetch-Site + Origin (with port!)
         const originCheck = checkHostAndOrigin(req);
@@ -3782,7 +3944,7 @@ export function createBridgeRouter(_services, options = {}) {
 
         // 5) Rate limit (per-user & global sliding window)
         try {
-            checkRateLimit(path.resolve(root));
+            checkRateLimit(resolvedRoot);
         } catch (err) {
             return sendBridgeError(res, err);
         }
@@ -3806,14 +3968,24 @@ export function createBridgeRouter(_services, options = {}) {
 
     // 1. POST /preview — raw streaming file upload (<= 16 MiB), ZERO disk writes
     router.post('/preview', requireRawJsonPost, async (req, res) => {
+        const resolvedRoot = path.resolve(req.user.directories.root);
+        const entryGen = getRootGeneration(state, resolvedRoot);
+        if (state.blockedRoots?.has(resolvedRoot)) {
+            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
+        }
+        acquireActiveRequest(state, resolvedRoot);
         try {
             const { decisions, options: parsedOptions } = parseBridgeOptionsHeader(req.headers['x-bridge-options']);
             const rawBytes = await readRawStreamLimited(req, MAX_BRIDGE_BYTES);
+
+            assertRootNotInvalidated(state, resolvedRoot, entryGen);
 
             const directories = resolveControlledUserDirectories(req.user.directories);
 
             const planned = planBridgeImport(rawBytes, directories, { decisions, options: parsedOptions });
             pruneExpiredTokens();
+
+            assertRootNotInvalidated(state, resolvedRoot, entryGen);
 
             const token = crypto.randomBytes(32).toString('hex');
             const createdAt = now();
@@ -3863,6 +4035,8 @@ export function createBridgeRouter(_services, options = {}) {
                 res.once('finish', () => req.destroy());
             }
             return sendBridgeError(res, err);
+        } finally {
+            releaseActiveRequest(state, resolvedRoot);
         }
     });
 
@@ -3872,6 +4046,12 @@ export function createBridgeRouter(_services, options = {}) {
         requireRawJsonPost,
         express.json({ limit: MAX_COMMIT_BODY_BYTES, strict: true, inflate: false }),
         async (req, res) => {
+            const resolvedRoot = path.resolve(req.user.directories.root);
+            const entryGen = getRootGeneration(state, resolvedRoot);
+            if (state.blockedRoots?.has(resolvedRoot)) {
+                return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
+            }
+            acquireActiveRequest(state, resolvedRoot);
             try {
                 const body = req.body;
                 if (!isPlainObject(body)) {
@@ -3907,6 +4087,8 @@ export function createBridgeRouter(_services, options = {}) {
                 }));
 
                 const responsePayload = await withUserLock(userRoot, async () => {
+                    assertRootNotInvalidated(state, userRoot, entryGen);
+
                     // 0a) Enforce real non-symlink controlled directories before recovery or writes
                     resolveControlledUserDirectories(req.user.directories);
                     const stagingBase = path.join(userRoot, '.bridge-staging');
@@ -4006,6 +4188,7 @@ export function createBridgeRouter(_services, options = {}) {
                                 );
                             }
                         }
+                        assertRootNotInvalidated(state, userRoot, entryGen);
                         state.receipts.set(receiptKey, existingReceipt);
                         return existingReceipt.response;
                     }
@@ -4145,12 +4328,14 @@ export function createBridgeRouter(_services, options = {}) {
                                 if (typeof onBeforeCommitFile === 'function') {
                                     await onBeforeCommitFile({ index: i, file, txId, txDir });
                                 }
+                                assertRootNotInvalidated(state, userRoot, entryGen);
                                 assertRealControlledDir(userRoot, file.targetDir);
                                 fs.linkSync(file.stagedPath, file.finalPath);
                                 placedEntries.push(journalFiles[i]);
                                 fsyncDirBestEffort(file.targetDir);
                             }
 
+                            assertRootNotInvalidated(state, userRoot, entryGen);
                             // Single atomic journal transition to 'committed' with embedded sanitized receipt!
                             writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
                                 txId,
@@ -4247,6 +4432,7 @@ export function createBridgeRouter(_services, options = {}) {
                                 receiptRecord,
                             });
                         }
+                        assertRootNotInvalidated(state, userRoot, entryGen);
                         persistReceiptAndVerify(userRoot, receiptRecord);
                     } catch (persistErr) {
                         state.recoveredRoots.delete(userRoot);
@@ -4259,6 +4445,7 @@ export function createBridgeRouter(_services, options = {}) {
                         );
                     }
 
+                    assertRootNotInvalidated(state, userRoot, entryGen);
                     state.receipts.set(receiptKey, receiptRecord);
 
                     if (typeof onAfterPersistReceipt === 'function') {
@@ -4296,18 +4483,26 @@ export function createBridgeRouter(_services, options = {}) {
                 return res.status(200).json(responsePayload);
             } catch (err) {
                 return sendBridgeError(res, err);
+            } finally {
+                releaseActiveRequest(state, resolvedRoot);
             }
         },
     );
 
     // 3. GET /receipt/:clientRequestId — strictly read-only recovery of committed receipt (ZERO disk writes!)
     router.get('/receipt/:clientRequestId', (req, res) => {
+        const userRoot = path.resolve(req.user.directories.root);
+        const entryGen = getRootGeneration(state, userRoot);
+        if (state.blockedRoots?.has(userRoot)) {
+            return sendBridgeError(res, new BridgeError(503, 'workspace-changing', '账号数据正在变更，请稍后重试。'));
+        }
+        acquireActiveRequest(state, userRoot);
         try {
             const clientRequestId = req.params.clientRequestId;
             if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID_RE.test(clientRequestId)) {
                 throw new BridgeError(400, 'invalid-client-request-id', 'clientRequestId 格式无效。');
             }
-            const userRoot = path.resolve(req.user.directories.root);
+            assertRootNotInvalidated(state, userRoot, entryGen);
             assertRealControlledDir(userRoot, path.join(userRoot, '.bridge-staging', 'receipts'), { allowMissing: true });
             const sessionKey = deriveSessionKey(req);
             const sessionBinding = computeSessionBinding(userRoot, sessionKey);
@@ -4327,10 +4522,13 @@ export function createBridgeRouter(_services, options = {}) {
             if (record.sessionBinding !== sessionBinding) {
                 throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他用户或会话。');
             }
+            assertRootNotInvalidated(state, userRoot, entryGen);
             state.receipts.set(receiptKey, record);
             return res.status(200).json(record.response);
         } catch (err) {
             return sendBridgeError(res, err);
+        } finally {
+            releaseActiveRequest(state, userRoot);
         }
     });
 

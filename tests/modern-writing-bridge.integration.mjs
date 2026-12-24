@@ -13,6 +13,7 @@ import extractPngChunks from 'png-chunks-extract';
 import PNGtext from 'png-chunk-text';
 
 import encodePng from '../src/png/encode.js';
+import { createConversationHost } from '../src/conversation/host.js';
 import {
     BRIDGE_JOURNAL_SCHEMA_VERSION,
     BRIDGE_SCHEMA,
@@ -1546,5 +1547,200 @@ describe('L1 Bridge Router deterministic edge cases (expiry, cross-user, 429, ta
             assert.equal(getAfterSecondStartup.status, 200);
             assert.deepEqual(getAfterSecondStartup.json, retryRes.json);
         }
+    });
+
+    test('RB3: host.withUserDataChange drains and purges only the reset user bridgeState while leaving other users intact', async t => {
+        const makeUserDirs = label => {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), `st-bridge-rb3-${label}-`));
+            const characters = path.join(root, 'characters');
+            const worlds = path.join(root, 'worlds');
+            fs.mkdirSync(characters, { recursive: true });
+            fs.mkdirSync(worlds, { recursive: true });
+            t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+            return { root, characters, worlds };
+        };
+
+        const userADirs = makeUserDirs('user-a');
+        const userBDirs = makeUserDirs('user-b');
+
+        const host = createConversationHost({ csrfEnabled: true });
+        t.after(() => host.close());
+
+        const app = express();
+        app.use((req, _res, next) => {
+            const who = String(req.headers['x-test-user'] || 'alice');
+            if (who === 'bob') {
+                req.user = { profile: { handle: 'bob' }, directories: userBDirs };
+                req.session = { handle: 'bob', csrfToken: 'csrf-bob-rb3' };
+            } else {
+                req.user = { profile: { handle: 'alice' }, directories: userADirs };
+                req.session = { handle: 'alice', csrfToken: 'csrf-alice-rb3' };
+            }
+            next();
+        });
+        app.use('/api/conversation/v1', host.middleware);
+
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        t.after(() => new Promise(resolve => server.close(resolve)));
+        const port = server.address().port;
+
+        const callBridge = ({ user, method = 'POST', urlPath, body = null }) => rawHttpRequest({
+            port,
+            method,
+            urlPath: `/api/conversation/v1/workspace/writing/bridge${urlPath}`,
+            headers: {
+                'Host': `127.0.0.1:${port}`,
+                'Origin': `http://127.0.0.1:${port}`,
+                'Sec-Fetch-Site': 'same-origin',
+                'X-Test-User': user,
+                ...(body !== null
+                    ? {
+                        'Content-Type': 'application/json',
+                        'Content-Length': String(Buffer.byteLength(body)),
+                    }
+                    : {}),
+            },
+            body,
+        });
+
+        const makeLoreRaw = name => Buffer.from(JSON.stringify({
+            schema: BRIDGE_SCHEMA,
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            exportedAt: '2026-12-24T00:00:00.000Z',
+            producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+            bundleKind: 'lorebook',
+            linkedLorebooks: [{
+                id: `book-${name.toLowerCase()}`,
+                name,
+                scan_depth: 4,
+                token_budget: 2048,
+                recursive_scanning: false,
+                entries: [{
+                    id: 0,
+                    comment: `${name} entry`,
+                    keys: ['beacon'],
+                    secondary_keys: [],
+                    content: `Content for ${name}`,
+                    enabled: true,
+                    constant: false,
+                    selective: false,
+                    selective_logic: 0,
+                    insertion_order: 100,
+                    position: 1,
+                    case_sensitive: false,
+                    match_whole_words: false,
+                    use_regex: false,
+                    delay: 0,
+                    sticky: 0,
+                    cooldown: 0,
+                    group: '',
+                    probability: 100,
+                    use_probability: false,
+                    exclude_recursion: false,
+                    prevent_recursion: false,
+                }],
+            }],
+        }), 'utf8');
+
+        // 1) User A imports bundle 1 (gets receiptIdA & clientRequestIdA) and previews bundle 2 (unused tokenA2)
+        const prevA1 = await callBridge({ user: 'alice', urlPath: '/preview', body: makeLoreRaw('AliceBookOne') });
+        assert.equal(prevA1.status, 200);
+        const clientRequestIdA = 'rb3-user-a-req-1';
+        const commitA1Body = JSON.stringify({
+            schemaVersion: 1,
+            token: prevA1.json.token,
+            clientRequestId: clientRequestIdA,
+            decisions: prevA1.json.decisions,
+            options: prevA1.json.options,
+        });
+        const commitA1 = await callBridge({ user: 'alice', urlPath: '/commit', body: commitA1Body });
+        assert.equal(commitA1.status, 200);
+        const receiptIdA = commitA1.json.receiptId;
+        assert.ok(receiptIdA);
+
+        const prevA2 = await callBridge({ user: 'alice', urlPath: '/preview', body: makeLoreRaw('AliceBookTwo') });
+        assert.equal(prevA2.status, 200);
+        const tokenA2 = prevA2.json.token;
+
+        // 2) User B imports bundle 1 (gets receiptIdB & clientRequestIdB) and previews bundle 2 (unused tokenB2)
+        const prevB1 = await callBridge({ user: 'bob', urlPath: '/preview', body: makeLoreRaw('BobBookOne') });
+        assert.equal(prevB1.status, 200);
+        const clientRequestIdB = 'rb3-user-b-req-1';
+        const commitB1 = await callBridge({
+            user: 'bob',
+            urlPath: '/commit',
+            body: JSON.stringify({
+                schemaVersion: 1,
+                token: prevB1.json.token,
+                clientRequestId: clientRequestIdB,
+                decisions: prevB1.json.decisions,
+                options: prevB1.json.options,
+            }),
+        });
+        assert.equal(commitB1.status, 200);
+        const receiptIdB = commitB1.json.receiptId;
+        assert.ok(receiptIdB);
+
+        const prevB2 = await callBridge({ user: 'bob', urlPath: '/preview', body: makeLoreRaw('BobBookTwo') });
+        assert.equal(prevB2.status, 200);
+        const tokenB2 = prevB2.json.token;
+
+        // 3) Reset User A's account data directory via host.withUserDataChange (like users-private reset)
+        await host.withUserDataChange(userADirs.root, () => {
+            fs.rmSync(userADirs.root, { recursive: true, force: true });
+            fs.mkdirSync(userADirs.characters, { recursive: true });
+            fs.mkdirSync(userADirs.worlds, { recursive: true });
+        });
+
+        // 4) Assert User A's in-memory receipts & tokens were completely purged!
+        const getA = await callBridge({
+            user: 'alice',
+            method: 'GET',
+            urlPath: `/receipt/${clientRequestIdA}`,
+        });
+        assert.equal(getA.status, 404);
+        assert.equal(getA.json?.error?.code, 'receipt-not-found');
+
+        const replayA1 = await callBridge({ user: 'alice', urlPath: '/commit', body: commitA1Body });
+        assert.equal(replayA1.status, 409);
+        assert.equal(replayA1.json?.error?.code, 'bridge-token-invalid');
+
+        const commitA2 = await callBridge({
+            user: 'alice',
+            urlPath: '/commit',
+            body: JSON.stringify({
+                schemaVersion: 1,
+                token: tokenA2,
+                clientRequestId: 'rb3-user-a-req-2',
+                decisions: prevA2.json.decisions,
+                options: prevA2.json.options,
+            }),
+        });
+        assert.equal(commitA2.status, 409);
+        assert.equal(commitA2.json?.error?.code, 'bridge-token-invalid');
+
+        // 5) Assert User B is 100% unaffected!
+        const getB = await callBridge({
+            user: 'bob',
+            method: 'GET',
+            urlPath: `/receipt/${clientRequestIdB}`,
+        });
+        assert.equal(getB.status, 200);
+        assert.equal(getB.json?.receiptId, receiptIdB);
+
+        const commitB2 = await callBridge({
+            user: 'bob',
+            urlPath: '/commit',
+            body: JSON.stringify({
+                schemaVersion: 1,
+                token: tokenB2,
+                clientRequestId: 'rb3-user-b-req-2',
+                decisions: prevB2.json.decisions,
+                options: prevB2.json.options,
+            }),
+        });
+        assert.equal(commitB2.status, 200);
+        assert.deepEqual(commitB2.json?.importedWorldbookIds, ['BobBookTwo']);
     });
 });
