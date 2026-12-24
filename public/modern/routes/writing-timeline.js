@@ -1,8 +1,9 @@
 import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { writingProblem } from '../actions/writing.js';
+import { compareBranches } from '../actions/writing-branch-diff.js';
 import { checkSceneSize, editTimeline, sceneClock, sceneProgress, timelineOf } from '../actions/writing-timeline.js';
 import { renderDirectorConnections } from '../components/writing-director.js';
-import { renderBranches, renderMemoryActors, renderTimeline } from '../components/writing-timeline.js';
+import { renderBranchComparison, renderBranches, renderMemoryActors, renderTimeline } from '../components/writing-timeline.js';
 
 export function createTimeline({ find, view, api, changed, refresh, locked, switchWork, canSwitch }) {
     const part = key => find(`[data-timeline="${key}"]`);
@@ -207,8 +208,9 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
         if (action === 'delete-branch' && !window.confirm('确定删除所选非当前分支及其全部检查点吗？')) return;
         if (action === 'delete-point' && !window.confirm('确定删除所选检查点吗？')) return;
         if (switching && !canSwitch()) return;
+        const light = action === 'checkpoint' ? Boolean(field('light')?.checked) : false;
         const id = globalThis.crypto.randomUUID?.() || Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4))).join('-');
-        const writing = editTimeline(work.writing, { action, selected, name, id, at: new Date().toISOString() });
+        const writing = editTimeline(work.writing, { action, selected, name, id, at: new Date().toISOString(), light });
         if (switching) {
             switchWork({ ...work, writing });
         } else {
@@ -222,6 +224,25 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
     async function handleAction(action) {
         const summary = ['summarize', 'stop', 'retry', 'confirm', 'discard', 'remove'].includes(action);
         try {
+            if (action === 'compare-branch') {
+                notice('', false);
+                const selected = field('branch')?.value;
+                const comparison = compareBranches(view.draft.writing, selected);
+                const box = part('branch-diff');
+                if (box) {
+                    box.innerHTML = renderBranchComparison(comparison);
+                    box.hidden = false;
+                }
+                return;
+            }
+            if (action === 'close-compare') {
+                const box = part('branch-diff');
+                if (box) {
+                    box.hidden = true;
+                    box.innerHTML = '';
+                }
+                return;
+            }
             if (['summarize', 'stop', 'retry'].includes(action)) return await summarize(action);
             if (view.busy || view.conflict) throw new Error('请等待保存或先处理版本冲突。');
             notice('', summary);

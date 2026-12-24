@@ -1,8 +1,9 @@
+import { validThread } from '../../shared/conversation/writing-voice.js';
 import { keyedSearchProviders, searchProviders, sourceUrl } from '../actions/writing.js';
 import { disclosureWarning, factLimit, groupFacts, progressEntries, sceneLabel, sceneSource } from '../actions/writing-ledger.js';
 import { privateHints } from '../actions/writing-questions.js';
 import {
-    renderAccessFilter, renderAliases, renderAudience, renderFacts, renderOriginals, renderProgress, renderResults, renderStartScenes,
+    renderAccessFilter, renderAliases, renderAudience, renderFacts, renderOriginals, renderProgress, renderResolvedScenes, renderResults, renderStartScenes,
 } from '../components/writing-research.js';
 import { createHints } from './writing-hints.js';
 import { createQuestions } from './writing-questions.js';
@@ -149,6 +150,18 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         updated('已撤销上次条目改动，请保存作品。');
     }
 
+    function showResolvedScenes(selected = field('resolvedScene')?.value || '') {
+        const select = field('resolvedScene');
+        if (!select) return;
+        const fromSceneId = field('fromSceneId').value;
+        select.innerHTML = renderResolvedScenes(work.writing, fromSceneId);
+        const scenes = work.writing.scenes || [];
+        const startIndex = fromSceneId ? scenes.findIndex(scene => scene.id === fromSceneId) : 0;
+        const minIndex = startIndex >= 0 ? startIndex : 0;
+        const valid = Boolean(selected) && scenes.some((scene, index) => index >= minIndex && scene.id === selected);
+        select.value = valid ? selected : '';
+    }
+
     function showScene() {
         if (!work || find('#writing-panel-research').hidden) return;
         const { scenes, activeSceneId } = work.writing;
@@ -158,6 +171,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const previous = start.value;
         start.innerHTML = renderStartScenes(work.writing);
         start.value = previous;
+        showResolvedScenes();
         showFacts();
         questions.status();
     }
@@ -165,6 +179,11 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
     function showChoices() {
         field('overrides').closest('label').hidden = field('kind').value !== 'adaptation';
         part('actors').hidden = field('visibility').value !== 'selected';
+        const isResolved = field('threadState')?.value === 'resolved';
+        const wrap = part('resolved-scene-wrap');
+        if (wrap) wrap.hidden = !isResolved;
+        const resolvedSelect = field('resolvedScene');
+        if (resolvedSelect) resolvedSelect.disabled = !isResolved;
     }
 
     function showActors(selected = []) {
@@ -261,6 +280,11 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         field('kind').value = adapt ? 'adaptation' : item.kind || 'pending';
         showOriginals(adapt ? item.id : item.overrides || '');
         for (const name of ['category', 'text', 'source', 'quote', 'url', 'fromSceneId']) field(name).value = item[name] || '';
+        const threadSelect = field('threadState');
+        if (threadSelect) {
+            threadSelect.value = !adapt && ['open', 'resolved', 'abandoned'].includes(item.thread?.state) ? item.thread.state : '';
+        }
+        showResolvedScenes(!adapt ? item.thread?.resolvedSceneId || '' : '');
         const date = item.at && !adapt ? new Date(item.at) : null;
         field('at').value = date ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, -1) : '';
         field('visibility').value = item.visibleTo === null ? 'public' : item.visibleTo?.length ? 'selected' : 'author';
@@ -297,6 +321,8 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const url = value('url');
         const at = value('at') ? new Date(value('at')) : new Date();
         const visibleTo = value('visibility') === 'public' ? null : value('visibility') === 'selected' ? selectedActors() : [];
+        const threadState = field('threadState')?.value || '';
+        const resolvedSceneId = field('resolvedScene')?.value || '';
         const error = part('error');
         if (!editing && facts().length >= factLimit) error.textContent = fullMessage;
         else if (text.length > 8000) error.textContent = '事实或疑点最多 8000 字，请精简。';
@@ -304,6 +330,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         else if (url && !sourceUrl(url)) error.textContent = '请使用不含账号密码的 HTTP 或 HTTPS 链接。';
         else if (!Number.isFinite(at.getTime()) || field('at').validity.badInput || at.getUTCFullYear() > 9999) error.textContent = '请填写有效的录入时间。';
         else if (value('visibility') === 'selected' && !visibleTo.length) error.textContent = '请勾选至少一名知情角色。';
+        else if (threadState === 'resolved' && !resolvedSceneId) error.textContent = '请选择回收场景。';
         else error.textContent = '';
         if (error.textContent) return;
         const original = facts().find(item => item.id === editing);
@@ -313,19 +340,35 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         if (original?.kind === 'canon' && kind !== 'canon') {
             if (!unlink(original, false)) return;
         } else remember();
+        const fromSceneId = field('fromSceneId').value;
+        const sceneOrder = new Map(work.writing.scenes.map((scene, index) => [scene.id, index]));
+        let thread;
+        let reopenedNotice = '';
+        if (threadState === 'open' || threadState === 'abandoned') {
+            thread = { state: threadState, resolvedSceneId: '' };
+        } else if (threadState === 'resolved') {
+            if (validThread({ state: 'resolved', resolvedSceneId }, { sceneOrder, fromSceneId })) {
+                thread = { state: 'resolved', resolvedSceneId };
+            } else {
+                thread = { state: 'open', resolvedSceneId: '' };
+                reopenedNotice = '起效场景晚于原回收场景，已自动重开为待回收。';
+            }
+        }
         const fact = {
             id: editing || newId(), kind, text, source: value('source'), quote: value('quote'), url,
-            at: at.toISOString(), fromSceneId: field('fromSceneId').value, visibleTo,
+            at: at.toISOString(), fromSceneId, visibleTo,
             overrides: kind === 'adaptation' ? field('overrides').value : '',
             ...(category ? { category } : {}),
+            ...(thread ? { thread } : {}),
         };
         if (original) {
             Object.assign(original, fact);
             if (!category) delete original.category;
+            if (!thread) delete original.thread;
         } else ensureResearch().facts.push(fact);
         edit();
         const hidden = !groupFacts(work.writing, readFilter(), work.characters || []).some(item => item.facts.some(({ id }) => id === fact.id));
-        updated((original ? '条目已更新。' : '条目已加入作品。') + (hidden ? '当前筛选未显示它。' : ''));
+        updated((original ? '条目已更新。' : '条目已加入作品。') + reopenedNotice + (hidden ? '当前筛选未显示它。' : ''));
     }
 
     function recordQuestion(value) {
@@ -401,6 +444,16 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         } else if (name !== 'secret') {
             // 改成秘密时先收回公开范围，需要公开时由作者重新选择并确认。
             if (name === 'category' && target.value === 'secret' && field('visibility').value === 'public') field('visibility').value = 'author';
+            if (name === 'fromSceneId') {
+                const previousResolved = field('resolvedScene')?.value || '';
+                showResolvedScenes(previousResolved);
+                if (field('threadState')?.value === 'resolved' && previousResolved && !field('resolvedScene')?.value) {
+                    field('threadState').value = 'open';
+                    part('error').textContent = '起效场景晚于原回收场景，已自动重置为「待回收」，请重新确认。';
+                }
+            } else if (name === 'threadState') {
+                showResolvedScenes();
+            }
             showChoices();
             setPending(true);
             return;

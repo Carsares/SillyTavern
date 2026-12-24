@@ -113,6 +113,14 @@ export function renderMatrixOverview(matrix) {
         ['过期记忆', overview.staleMemories.length],
         ['台账异常', overview.anomalies.length],
     ];
+    const threads = overview.threads;
+    if (threads && (threads.open.length || threads.resolved.length || threads.abandoned.length)) {
+        stats.push(
+            ['待回收伏笔', threads.open.length],
+            ['已回收伏笔', threads.resolved.length],
+            ['已放弃伏笔', threads.abandoned.length],
+        );
+    }
     const items = stats.map(([label, count]) =>
         `<span class="writing-matrix-stat">${escapeHtml(label)}：<strong>${formatNumber(count)}</strong></span>`).join(' ');
 

@@ -1,3 +1,5 @@
+import { isLegacyVoice } from '../../shared/conversation/writing-voice.js';
+import { formatExportManuscript } from '../actions/writing-chapter.js';
 import { exportWorkflow, importWorkflow, newWorkflow } from '../actions/writing-workflow.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
 import { writingSources } from '../components/writing-sources.js';
@@ -114,13 +116,15 @@ export function createTransfer({ ctx, view, find, showWork, workflow }) {
                 else await ctx.exportWorldbook(id);
             } else if (transfer === 'export') {
                 if (view.dirty || view.conflict) throw new Error('请先保存作品再导出。');
+                if (writing.voice && !isLegacyVoice(writing.voice) && writing.voice.anchor.text.trim() && !writing.voice.anchor.public) {
+                    if (!window.confirm('当前作品包含仅作者可见的私有文风样段，导出的作品 JSON 将包含该样段正文，确定继续导出吗？')) return;
+                }
                 target.disabled = true;
                 const data = await api.exportWork(draft);
                 if (target.isConnected && draft === view.draft) downloadJson(data, name + '.json', 16);
             } else if (['md', 'txt'].includes(transfer)) {
                 const md = transfer === 'md';
-                const lines = [(md ? '# ' : '') + title, ...writing.scenes.flatMap(scene => [(md ? '## ' : '') + scene.title, scene.text])];
-                downloadFile(lines.join('\n\n'), `${name}.${transfer}`, md ? 'text/markdown' : 'text/plain');
+                downloadFile(formatExportManuscript(title, writing.scenes, transfer), `${name}.${transfer}`, md ? 'text/markdown' : 'text/plain');
             }
         } catch (error) {
             if (draft === view.draft) ctx.showToast('文件操作失败', writingProblem(error).message);

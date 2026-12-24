@@ -4,6 +4,8 @@ import { escapeHtml } from '../core/utils.js';
 import { renderQuestions } from './writing-questions.js';
 
 const kinds = new Map([['pending', '待确认'], ['canon', '原作'], ['adaptation', '作者改编']]);
+const threadStates = new Map([['', '不追踪'], ['open', '待回收'], ['resolved', '已回收'], ['abandoned', '已放弃']]);
+const threadBadges = new Map([['open', '待回收'], ['resolved', '已回收'], ['abandoned', '已放弃']]);
 
 const option = ([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`;
 const button = (action, label, id = '') => `<button type="button" class="secondary-button compact-button" data-research-action="${action}" data-research-id="${escapeHtml(id)}">${label}</button>`;
@@ -56,6 +58,8 @@ export function renderResearch() {
                 ${field('url', '来源链接（可选）', 'url', 'maxlength="2048" placeholder="https://…"')}
                 ${field('at', '录入时间（本地，留空为现在）', 'datetime-local', 'step="any"')}
                 ${field('fromSceneId', '从何时开始', 'select')}
+                ${field('threadState', '伏笔/承诺状态', 'select', [...threadStates].map(option).join(''))}
+                ${field('resolvedScene', '回收场景', 'select', '', 'data-research="resolved-scene-wrap" hidden')}
                 ${field('visibility', '知情范围', 'select', '<option value="author">仅作者和叙述者</option><option value="public">公开给所有角色</option><option value="selected">指定角色</option>')}
                 <fieldset class="writing-cast" data-research="actors" hidden></fieldset>
                 <small>秘密默认仅作者可见，公开前会再次确认。待确认只作为审稿疑点。加入或更新条目后，请保存作品。</small>
@@ -133,6 +137,16 @@ export function renderStartScenes({ scenes, activeSceneId }) {
     return option(['', '全程']) + scenes.map((scene, index) => option([scene.id, sceneLabel(scene, index) + (scene.id === activeSceneId ? '（当前）' : '')])).join('');
 }
 
+export function renderResolvedScenes({ scenes, activeSceneId }, fromSceneId = '') {
+    const startIndex = fromSceneId ? scenes.findIndex(scene => scene.id === fromSceneId) : 0;
+    const minIndex = startIndex >= 0 ? startIndex : 0;
+    return option(['', '请选择回收场景']) + scenes
+        .map((scene, index) => ({ scene, index }))
+        .filter(({ index }) => index >= minIndex)
+        .map(({ scene, index }) => option([scene.id, sceneLabel(scene, index) + (scene.id === activeSceneId ? '（当前）' : '')]))
+        .join('');
+}
+
 const audience = (visibleTo, names) => visibleTo === null ? '所有角色' : visibleTo.map(key => names.get(key) || key).join('、') || '仅作者和叙述者';
 
 function citation({ source, url, at, quote, text }) {
@@ -160,10 +174,12 @@ export function renderFacts(writing, actors, readOnly = false, filter = {}) {
         const period = !fromSceneId ? '全程' : start === undefined ? '场景缺失' : `自 ${sceneLabel(scenes[start], start)} 起`;
         const access = audience(visibleTo, names);
         const state = !applies(item) ? '本场未生效' : kind === 'pending' ? '仅审稿疑点' : adapted.has(id) ? '本场有改编' : '本场适用';
+        const threadBadge = threadBadges.get(item.thread?.state);
+        const resolvedIdx = item.thread?.state === 'resolved' ? order.get(item.thread.resolvedSceneId) : undefined;
         return `<li>
-            <strong>${kinds.get(kind)} · ${state}${category ? ` · ${category}` : ''}</strong>
+            <strong>${kinds.get(kind)} · ${state}${category ? ` · ${category}` : ''}${threadBadge ? ` · ${threadBadge}` : ''}</strong>
             <p>${escapeHtml(item.text)}</p>
-            <small>${escapeHtml(period)} · ${kind === 'pending' ? '确认后知情' : '知情'}：${escapeHtml(access)}</small>
+            <small>${escapeHtml(period)} · ${kind === 'pending' ? '确认后知情' : '知情'}：${escapeHtml(access)}${item.thread?.state === 'resolved' ? ` · 回收于：${escapeHtml(resolvedIdx === undefined ? '场景缺失' : sceneLabel(scenes[resolvedIdx], resolvedIdx))}` : ''}</small>
             ${adapted.has(id) ? '<small>已获知改编的角色以改编为准。</small>' : ''}
             ${overrides ? `<small>改编自：${escapeHtml(originals.get(overrides) || '原作缺失')}</small>` : ''}
             ${citation(item)}
