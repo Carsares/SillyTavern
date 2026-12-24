@@ -328,16 +328,22 @@ export async function readBridgeReceipt(clientRequestId, { signal } = {}) {
 export function buildBridgeWorkDraft(receipt, { basicCharactersOnly } = {}) {
     const skipped = new Set(
         Array.isArray(receipt?.skippedIds)
-            ? receipt.skippedIds.filter(item => typeof item === 'string' && item)
+            ? receipt.skippedIds
+                .map(item => (typeof item === 'string' ? item.trim() : ''))
+                .filter(Boolean)
             : [],
     );
 
     const isSkipped = (kind, id) => {
         if (!id) return true;
         if (skipped.has(id) || skipped.has(`${kind}:${id}`)) return true;
-        if (kind === 'character' && id.toLowerCase().endsWith('.png')) {
-            const stem = id.slice(0, -4);
-            if (skipped.has(stem) || skipped.has(`character:${stem}`)) return true;
+        if (kind === 'character') {
+            if (id.toLowerCase().endsWith('.png')) {
+                const stem = id.slice(0, -4);
+                if (skipped.has(stem) || skipped.has(`character:${stem}`)) return true;
+            } else if (skipped.has(`${id}.png`) || skipped.has(`character:${id}.png`)) {
+                return true;
+            }
         }
         return false;
     };
@@ -382,7 +388,7 @@ export function describeBridgeError(error) {
     }
     if (error.status === 401) return '请先登录后再使用跨站素材包导入。';
     if (error.status === 403) return '当前会话或来源无权访问桥接导入接口。';
-    if (error.status === 404) return '未找到对应的导入回执，说明此前写入尚未完成。';
+    if (error.status === 404) return '尚未确认该次导入回执（未找到已落盘回执），请先核对酒馆库或稍后重试「检查导入结果」，不要直接新建重复提交。';
     if (error.status === 409) return '预检结果已过时或目标目录已变化，请重新预检后再提交。';
     if (error.status === 413) return '文件超过 16 MiB 上限，无法导入。';
     if (error.status === 415) return '仅支持未压缩的 JSON 素材包文件。';

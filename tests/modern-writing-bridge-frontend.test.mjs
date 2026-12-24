@@ -1,0 +1,596 @@
+import assert from 'node:assert/strict';
+import { describe, test, afterEach } from 'node:test';
+
+import {
+    BRIDGE_BASE,
+    buildBridgeWorkDraft,
+    describeBridgeError,
+} from '../public/modern/actions/writing-bridge.js';
+import { createBridge } from '../public/modern/routes/writing-bridge.js';
+
+const ORIGINAL_FETCH = globalThis.fetch;
+
+afterEach(() => {
+    globalThis.fetch = ORIGINAL_FETCH;
+});
+
+function deepFreeze(value) {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+        Object.freeze(value);
+        for (const prop of Object.values(value)) {
+            deepFreeze(prop);
+        }
+    }
+    return value;
+}
+
+function makeJsonResponse(status, body) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    return {
+        ok: status >= 200 && status < 300,
+        status,
+        async text() {
+            return text;
+        },
+        async json() {
+            return JSON.parse(text);
+        },
+    };
+}
+
+function makeDeferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+function makeFakeFile(content = '{"schema":"hentai-park.tavern.handoff","schemaVersion":1}', name = 'bundle.hp-tavern.json') {
+    const bytes = new TextEncoder().encode(content);
+    return {
+        name,
+        size: bytes.byteLength,
+        byteLength: bytes.byteLength,
+    };
+}
+
+function makePreviewPayload(overrides = {}) {
+    return {
+        bundleKind: 'character-with-books',
+        token: 'tok_preview_001',
+        canCommit: true,
+        character: {
+            originalName: 'Astra V3 Card',
+            spec: 'chara_card_v3',
+            specVersion: '3.0',
+            status: 'create',
+            hasAvatar: true,
+            avatarDimensions: { width: 48, height: 48 },
+            finalFilename: 'Astra V3 Card.png',
+        },
+        books: [
+            {
+                bookKey: 'embedded:0',
+                source: 'embedded',
+                originalName: 'Orbital Codex',
+                status: 'create',
+                totalEntries: 2,
+                keptEntries: 2,
+                skippedEntries: 0,
+            },
+        ],
+        blockedEntries: [],
+        notices: [],
+        decisions: { books: {} },
+        options: {
+            stripCharacterExtras: false,
+            basicCharactersOnly: false,
+            skipUnsupportedEntries: false,
+            skipIncompatibleRegex: false,
+        },
+        recommendedWorkOptions: {
+            useWritingTiming: true,
+            useWritingWorldInfo: true,
+            basicCharactersOnly: false,
+        },
+        ...overrides,
+    };
+}
+
+function makeReceiptPayload(overrides = {}) {
+    return {
+        receiptId: 'rcpt_001',
+        importedCharacterId: 'Astra V3 Card.png',
+        importedWorldbookIds: ['Orbital Codex'],
+        reusedIds: { character: '', worldbooks: [] },
+        skippedIds: [],
+        notices: [],
+        recommendedWorkOptions: {
+            useWritingTiming: true,
+            useWritingWorldInfo: true,
+            basicCharactersOnly: false,
+        },
+        ...overrides,
+    };
+}
+
+function createHarness({ startDraft, onImported, refreshLibrary } = {}) {
+    const panel = { innerHTML: '' };
+    const details = { open: false };
+    const toasts = [];
+    const ctx = {
+        state: { me: { handle: 'tester' }, characters: [], worldbooks: [] },
+        showToast(title, body) {
+            toasts.push({ title, body });
+        },
+        render() {},
+        writing: {},
+    };
+    const view = { busy: '' };
+    const find = selector => {
+        if (selector === '[data-bridge="panel"]') return panel;
+        if (selector === '[data-bridge="details"]') return details;
+        return null;
+    };
+    const bridge = createBridge({
+        ctx,
+        find,
+        view,
+        startDraft,
+        onImported,
+        refreshLibrary: refreshLibrary ?? (async () => {}),
+    });
+    return { bridge, panel, details, toasts, ctx, view };
+}
+
+async function pickFile(bridge, file = makeFakeFile()) {
+    const input = { files: [file], value: 'fake' };
+    await bridge.handleFile(input);
+}
+
+// ============================================================================
+// 1. buildBridgeWorkDraft & describeBridgeError (L0 Pure Unit Tests)
+// ============================================================================
+
+describe('buildBridgeWorkDraft', () => {
+    test('handles null, undefined, and empty receipt safely', () => {
+        const expected = {
+            title: '',
+            characterIds: [],
+            worldbookIds: [],
+            useWritingTiming: false,
+            useWritingWorldInfo: false,
+            basicCharactersOnly: false,
+        };
+        assert.deepEqual(buildBridgeWorkDraft(null), expected);
+        assert.deepEqual(buildBridgeWorkDraft(undefined), expected);
+        assert.deepEqual(buildBridgeWorkDraft({}), expected);
+    });
+
+    test('handles books-only receipt with no character', () => {
+        const draft = buildBridgeWorkDraft({
+            importedWorldbookIds: ['Book One', 'Book Two'],
+            recommendedWorkOptions: {
+                useWritingWorldInfo: true,
+                useWritingTiming: false,
+            },
+        });
+        assert.deepEqual(draft, {
+            title: '',
+            characterIds: [],
+            worldbookIds: ['Book One', 'Book Two'],
+            useWritingTiming: false,
+            useWritingWorldInfo: true,
+            basicCharactersOnly: false,
+        });
+    });
+
+    test('deduplicates book IDs preserving insertion order and trimming whitespace', () => {
+        const draft = buildBridgeWorkDraft({
+            importedWorldbookIds: ['Alpha', ' Beta ', 'Alpha', '', 'Gamma', 'Beta'],
+        });
+        assert.deepEqual(draft.worldbookIds, ['Alpha', 'Beta', 'Gamma']);
+    });
+
+    test('filters skippedIds with character:/worldbook: prefixes and .png stem stripping', () => {
+        const draft1 = buildBridgeWorkDraft({
+            importedCharacterId: 'Astra V3 Card.png',
+            importedWorldbookIds: ['Orbital Codex', 'External Star Atlas', 'Kept Book'],
+            skippedIds: ['character:Astra V3 Card', 'worldbook:External Star Atlas'],
+        });
+        assert.deepEqual(draft1.characterIds, []);
+        assert.deepEqual(draft1.worldbookIds, ['Orbital Codex', 'Kept Book']);
+
+        const draft2 = buildBridgeWorkDraft({
+            importedCharacterId: 'Lyra.PNG',
+            importedWorldbookIds: ['Chronicle'],
+            skippedIds: ['Lyra', 'Chronicle'],
+        });
+        assert.deepEqual(draft2.characterIds, []);
+        assert.deepEqual(draft2.worldbookIds, []);
+
+        const draft3 = buildBridgeWorkDraft({
+            importedCharacterId: 'Nova',
+            importedWorldbookIds: [],
+            skippedIds: ['character:Nova.png'],
+        });
+        assert.deepEqual(draft3.characterIds, []);
+    });
+
+    test('preserves reusedIds when not skipped and excludes them if skipped', () => {
+        const receipt = {
+            importedCharacterId: 'Lyra.png',
+            importedWorldbookIds: ['Reused Book', 'New Book'],
+            reusedIds: {
+                character: 'Lyra.png',
+                worldbooks: ['Reused Book'],
+            },
+            skippedIds: [],
+        };
+        const kept = buildBridgeWorkDraft(receipt);
+        assert.deepEqual(kept.characterIds, ['Lyra.png']);
+        assert.deepEqual(kept.worldbookIds, ['Reused Book', 'New Book']);
+
+        const skippedReused = buildBridgeWorkDraft({
+            ...receipt,
+            skippedIds: ['worldbook:Reused Book'],
+        });
+        assert.deepEqual(skippedReused.characterIds, ['Lyra.png']);
+        assert.deepEqual(skippedReused.worldbookIds, ['New Book']);
+    });
+
+    test('explicit basicCharactersOnly: false overrides recommendedWorkOptions.basicCharactersOnly: true', () => {
+        const receipt = {
+            importedCharacterId: 'Astra.png',
+            recommendedWorkOptions: {
+                basicCharactersOnly: true,
+                useWritingTiming: true,
+                useWritingWorldInfo: true,
+            },
+        };
+        assert.equal(buildBridgeWorkDraft(receipt).basicCharactersOnly, true);
+        assert.equal(buildBridgeWorkDraft(receipt, { basicCharactersOnly: false }).basicCharactersOnly, false);
+        assert.equal(
+            buildBridgeWorkDraft(
+                { recommendedWorkOptions: { basicCharactersOnly: false } },
+                { basicCharactersOnly: true },
+            ).basicCharactersOnly,
+            true,
+        );
+    });
+
+    test('maps useWritingTiming and useWritingWorldInfo flags accurately', () => {
+        const draft = buildBridgeWorkDraft({
+            recommendedWorkOptions: {
+                useWritingTiming: true,
+                useWritingWorldInfo: false,
+            },
+        });
+        assert.equal(draft.useWritingTiming, true);
+        assert.equal(draft.useWritingWorldInfo, false);
+    });
+
+    test('does not mutate deep-frozen input receipt', () => {
+        const frozenReceipt = deepFreeze({
+            importedCharacterId: 'Astra V3 Card.png',
+            importedWorldbookIds: ['Orbital Codex', 'Orbital Codex', 'Star Atlas'],
+            reusedIds: { character: 'Astra V3 Card.png', worldbooks: ['Orbital Codex'] },
+            skippedIds: ['worldbook:Star Atlas'],
+            recommendedWorkOptions: {
+                useWritingTiming: true,
+                useWritingWorldInfo: true,
+                basicCharactersOnly: true,
+            },
+        });
+
+        const draft = buildBridgeWorkDraft(frozenReceipt, { basicCharactersOnly: false });
+        assert.deepEqual(draft, {
+            title: '',
+            characterIds: ['Astra V3 Card.png'],
+            worldbookIds: ['Orbital Codex'],
+            useWritingTiming: true,
+            useWritingWorldInfo: true,
+            basicCharactersOnly: false,
+        });
+        // Mutating returned arrays must not affect frozen input
+        draft.characterIds.push('Mutated.png');
+        draft.worldbookIds.push('Mutated Book');
+        assert.deepEqual(frozenReceipt.importedWorldbookIds, ['Orbital Codex', 'Orbital Codex', 'Star Atlas']);
+    });
+});
+
+describe('describeBridgeError', () => {
+    test('status 404 reports unconfirmed receipt without claiming uncommitted', () => {
+        const msg = describeBridgeError({ status: 404, message: 'Receipt not found' });
+        assert.match(msg, /尚未确认|未确认/);
+        assert.doesNotMatch(msg, /说明此前未写入|此前写入尚未完成|未写入酒馆库/);
+    });
+});
+
+// ============================================================================
+// 2. createBridge M4: Receipt Preservation on Cancelled / Missing startDraft
+// ============================================================================
+
+describe('createBridge M4: receipt preservation', () => {
+    test('preserves receipt when startDraft is missing/undefined', async () => {
+        let commitCount = 0;
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-1' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitCount += 1;
+                return makeJsonResponse(200, makeReceiptPayload());
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const { bridge, panel } = createHarness({ startDraft: undefined });
+        await pickFile(bridge);
+        await bridge.handleAction('confirm');
+
+        assert.equal(commitCount, 1);
+        assert.match(panel.innerHTML, /data-bridge-action="create-work"/);
+
+        await bridge.handleAction('create-work');
+        // Receipt & button must remain intact when startDraft is missing
+        assert.match(panel.innerHTML, /writing-bridge-receipt/);
+        assert.match(panel.innerHTML, /data-bridge-action="create-work"/);
+        assert.equal(commitCount, 1);
+    });
+
+    test('preserves receipt on cancelled startDraft, then switches once on confirm without re-committing', async () => {
+        let commitCount = 0;
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-2' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitCount += 1;
+                return makeJsonResponse(200, makeReceiptPayload());
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        let confirmNext = false;
+        const switchedDrafts = [];
+        let harness;
+        harness = createHarness({
+            startDraft(draft) {
+                if (!confirmNext) return false;
+                switchedDrafts.push(draft);
+                harness.bridge.reset();
+                return true;
+            },
+        });
+
+        await pickFile(harness.bridge);
+        await harness.bridge.handleAction('confirm');
+        assert.equal(commitCount, 1);
+        assert.match(harness.panel.innerHTML, /data-bridge-action="create-work"/);
+
+        // First click: user cancels confirm dialog -> startDraft returns false without reset
+        await harness.bridge.handleAction('create-work');
+        assert.equal(switchedDrafts.length, 0);
+        assert.equal(commitCount, 1);
+        assert.match(harness.panel.innerHTML, /writing-bridge-receipt/);
+        assert.match(harness.panel.innerHTML, /data-bridge-action="create-work"/);
+
+        // Second click: user confirms -> switches cleanly ONCE, commit count stays 1
+        confirmNext = true;
+        await harness.bridge.handleAction('create-work');
+        assert.equal(switchedDrafts.length, 1);
+        assert.deepEqual(switchedDrafts[0].characterIds, ['Astra V3 Card.png']);
+        assert.deepEqual(switchedDrafts[0].worldbookIds, ['Orbital Codex']);
+        assert.equal(commitCount, 1);
+        assert.equal(harness.panel.innerHTML, '');
+    });
+});
+
+// ============================================================================
+// 3. createBridge M6: Network-Drop, 404 Unconfirmed Recovery, and Race Guards
+// ============================================================================
+
+describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards', () => {
+    for (const failureKind of ['network', 'timeout', 'http503']) {
+        test(`commit ${failureKind} failure keeps clientRequestId, 404 recover stays unconfirmed, then 200 recover succeeds with exact same ID`, async () => {
+            const commitRequestIds = [];
+            const recoverRequestIds = [];
+            let recoverCalls = 0;
+
+            globalThis.fetch = async (url, init = {}) => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-3' });
+                if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+                if (url === `${BRIDGE_BASE}/commit`) {
+                    const parsed = JSON.parse(init.body);
+                    commitRequestIds.push(parsed.clientRequestId);
+                    if (failureKind === 'network') {
+                        throw new TypeError('Failed to fetch');
+                    }
+                    if (failureKind === 'timeout') {
+                        const err = new Error('The operation timed out');
+                        err.name = 'TimeoutError';
+                        throw err;
+                    }
+                    return makeJsonResponse(503, { error: { code: 'service-unavailable', message: 'Upstream temporarily unavailable' } });
+                }
+                if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                    const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                    recoverRequestIds.push(reqId);
+                    recoverCalls += 1;
+                    if (recoverCalls === 1) {
+                        return makeJsonResponse(404, { error: { code: 'receipt-not-found', message: 'Receipt not found' } });
+                    }
+                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                }
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            const { bridge, panel } = createHarness();
+            await pickFile(bridge);
+            await bridge.handleAction('confirm');
+
+            assert.equal(commitRequestIds.length, 1);
+            const originalReqId = commitRequestIds[0];
+            assert.ok(originalReqId.startsWith('br_'));
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+
+            // First recover returns 404 -> MUST keep same clientRequestId, keep recover button, show "未确认"
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [originalReqId]);
+            assert.equal(commitRequestIds.length, 1, '404 recover must not trigger a new commit');
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/, 'recover button must remain available after 404');
+            assert.match(panel.innerHTML, /尚未确认|未确认/);
+            assert.doesNotMatch(panel.innerHTML, /说明此前未写入|未写入酒馆库/);
+
+            // Second recover returns 200 -> queries EXACT same clientRequestId and shows receipt!
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [originalReqId, originalReqId]);
+            assert.equal(commitRequestIds.length, 1);
+            assert.match(panel.innerHTML, /writing-bridge-receipt/);
+            assert.match(panel.innerHTML, /Astra V3 Card\.png/);
+        });
+    }
+
+    test('runRecover handles 403, 409, and 429 safely without duplicate commit', async () => {
+        for (const status of [403, 409, 429]) {
+            let commitCount = 0;
+            let recoverCount = 0;
+            globalThis.fetch = async url => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-4' });
+                if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+                if (url === `${BRIDGE_BASE}/commit`) {
+                    commitCount += 1;
+                    throw new TypeError('network down');
+                }
+                if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                    recoverCount += 1;
+                    return makeJsonResponse(status, { error: { code: `err-${status}`, message: `HTTP ${status}` } });
+                }
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            const { bridge, panel } = createHarness();
+            await pickFile(bridge);
+            await bridge.handleAction('confirm');
+            await bridge.handleAction('recover');
+
+            assert.equal(commitCount, 1);
+            assert.equal(recoverCount, 1);
+            assert.match(panel.innerHTML, /data-bridge="error"/);
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+        }
+    });
+
+    test('double-click while busy is ignored (only 1 commit request sent)', async () => {
+        let commitCount = 0;
+        const commitDeferred = makeDeferred();
+
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-5' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitCount += 1;
+                return commitDeferred.promise;
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const { bridge, panel } = createHarness();
+        await pickFile(bridge);
+
+        const firstClick = bridge.handleAction('confirm');
+        const secondClick = bridge.handleAction('confirm');
+        assert.equal(bridge.pending, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(commitCount, 1);
+
+        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload()));
+        await Promise.all([firstClick, secondClick]);
+
+        assert.equal(commitCount, 1);
+        assert.equal(bridge.pending, false);
+        assert.match(panel.innerHTML, /writing-bridge-receipt/);
+    });
+
+    test('late commit response and late refreshLibrary after reset() are ignored and never overwrite UI', async () => {
+        const commitDeferred = makeDeferred();
+        const refreshDeferred = makeDeferred();
+        let importedCalls = 0;
+
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-6' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) return commitDeferred.promise;
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        // Case A: reset() while commit is in flight
+        const h1 = createHarness({
+            onImported() { importedCalls += 1; },
+        });
+        await pickFile(h1.bridge);
+        const p1 = h1.bridge.handleAction('confirm');
+        h1.bridge.reset();
+        assert.equal(h1.panel.innerHTML, '');
+        commitDeferred.resolve(makeJsonResponse(200, makeReceiptPayload()));
+        await p1;
+        assert.equal(h1.panel.innerHTML, '');
+        assert.equal(importedCalls, 0);
+
+        // Case B: reset() while refreshLibrary() is in flight inside finishWithReceipt
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-7' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const h2 = createHarness({
+            onImported() { importedCalls += 1; },
+            refreshLibrary: () => refreshDeferred.promise,
+        });
+        await pickFile(h2.bridge);
+        const p2 = h2.bridge.handleAction('confirm');
+        // Wait a microtask so commit resolves and enters refreshLibrary()
+        await Promise.resolve();
+        await Promise.resolve();
+        h2.bridge.reset();
+        assert.equal(h2.panel.innerHTML, '');
+        refreshDeferred.resolve();
+        await p2;
+        assert.equal(h2.panel.innerHTML, '');
+        assert.equal(importedCalls, 0);
+    });
+
+    test('refreshLibrary failure during finishWithReceipt still displays committed receipt with non-fatal notice', async () => {
+        let importedReceipt = null;
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-8' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const { bridge, panel, toasts } = createHarness({
+            onImported(receipt) { importedReceipt = receipt; },
+            refreshLibrary: async () => {
+                throw new Error('Library refresh boom');
+            },
+        });
+
+        await pickFile(bridge);
+        await bridge.handleAction('confirm');
+
+        assert.equal(bridge.pending, false);
+        assert.ok(importedReceipt, 'onImported should still receive receipt');
+        assert.match(panel.innerHTML, /writing-bridge-receipt/);
+        assert.match(panel.innerHTML, /Astra V3 Card\.png/);
+        assert.match(panel.innerHTML, /data-bridge-action="create-work"/);
+        assert.match(panel.innerHTML, /刷新素材列表失败/);
+        assert.equal(toasts.length, 1);
+        assert.equal(toasts[0].title, '素材已导入');
+    });
+});

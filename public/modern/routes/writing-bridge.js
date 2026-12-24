@@ -40,7 +40,8 @@ function cloneDecisions(decisions) {
     return out;
 }
 
-export function createBridge({ ctx, find, view, startDraft, onImported = undefined, pendingChanged = undefined }) {
+export function createBridge({ ctx, find, view, startDraft, onImported = undefined, pendingChanged = undefined, refreshLibrary = undefined }) {
+    let runGeneration = 0;
     const state = {
         file: null,
         fileName: '',
@@ -113,6 +114,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
     }
 
     function clearState() {
+        runGeneration += 1;
         cancelInFlight();
         state.file = null;
         state.fileName = '';
@@ -141,23 +143,22 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
     }
 
     async function refreshModernLibrary() {
+        if (typeof refreshLibrary === 'function') {
+            await refreshLibrary();
+            return;
+        }
         const account = ctx.state?.me?.handle;
         const sameAccount = () => !account || account === ctx.state?.me?.handle;
-        try {
-            if (typeof ctx.writing?.extractLibrary === 'function') {
-                const latest = await ctx.writing.extractLibrary();
-                if (!sameAccount()) return;
-                Object.assign(ctx.state, {
-                    characters: [...latest.characters],
-                    worldbooks: [...latest.worldbooks],
-                });
-                ctx.render?.();
-            } else if (typeof ctx.loadData === 'function') {
-                await ctx.loadData({ silent: true, notify: false });
-            }
-        } catch {
-            // Library write already succeeded; surface gentle notice in toast if refresh failed.
-            ctx.showToast?.('素材已导入', '刷新素材列表失败，请点击页面顶部的刷新按钮重试。');
+        if (typeof ctx.writing?.extractLibrary === 'function') {
+            const latest = await ctx.writing.extractLibrary();
+            if (!sameAccount()) return;
+            Object.assign(ctx.state, {
+                characters: [...latest.characters],
+                worldbooks: [...latest.worldbooks],
+            });
+            ctx.render?.();
+        } else if (typeof ctx.loadData === 'function') {
+            await ctx.loadData({ silent: true, notify: false });
         }
     }
 
@@ -187,6 +188,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         }
 
         cancelInFlight();
+        const generation = ++runGeneration;
         const controller = new AbortController();
         state.abortController = controller;
         state.busy = 'preview';
@@ -204,7 +206,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
                 options: state.options,
                 signal: controller.signal,
             });
-            if (state.abortController !== controller) return;
+            if (generation !== runGeneration || state.abortController !== controller) return;
             state.preview = result;
             state.options = { ...defaultOptions(), ...(result.options || {}) };
             // Preserve user's UI decisions (including 'cancel' or rename drafts) merged with server normalized decisions.
@@ -222,14 +224,14 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
             state.status = '';
             state.error = '';
         } catch (error) {
-            if (state.abortController !== controller || error?.name === 'AbortError') return;
+            if (generation !== runGeneration || state.abortController !== controller || error?.name === 'AbortError') return;
             if (!isRepreview) {
                 state.preview = null;
             }
             state.status = '';
             state.error = describeBridgeError(error);
         } finally {
-            if (state.abortController === controller) {
+            if (generation === runGeneration && state.abortController === controller) {
                 state.abortController = null;
                 state.busy = '';
                 pendingChanged?.();
@@ -238,22 +240,42 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         }
     }
 
-    async function finishWithReceipt(receipt) {
-        state.receipt = receipt;
+    async function finishWithReceipt(receipt, generation) {
+        if (generation !== runGeneration) return;
+        let displayReceipt = receipt;
+        let refreshFailed = false;
+        try {
+            await refreshModernLibrary();
+        } catch {
+            refreshFailed = true;
+        }
+        if (generation !== runGeneration) return;
+        state.busy = '';
+        if (refreshFailed) {
+            const refreshNotice = '素材已导入酒馆库，但刷新素材列表失败，可点击页面顶部刷新按钮重试。';
+            const prevNotices = Array.isArray(receipt?.notices) ? receipt.notices : [];
+            displayReceipt = {
+                ...receipt,
+                notices: prevNotices.includes(refreshNotice) ? prevNotices : [...prevNotices, refreshNotice],
+            };
+            ctx.showToast?.('素材已导入', '刷新素材列表失败，请点击页面顶部的刷新按钮重试。');
+        }
+        state.receipt = displayReceipt;
         state.preview = null;
         state.staleOptions = false;
         state.pendingClientRequestId = '';
         state.recoverableClientRequestId = '';
         state.status = '';
         state.error = '';
-        await refreshModernLibrary();
-        onImported?.(receipt);
+        pendingChanged?.();
+        onImported?.(displayReceipt);
         renderPanel();
     }
 
     async function runCommit() {
         if (!state.preview || !state.preview.canCommit || state.staleOptions || state.busy) return;
         cancelInFlight();
+        const generation = ++runGeneration;
         const controller = new AbortController();
         const clientRequestId = state.pendingClientRequestId || createBridgeClientRequestId();
         state.pendingClientRequestId = clientRequestId;
@@ -272,13 +294,11 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
                 options: state.preview.options,
                 signal: controller.signal,
             });
-            if (state.abortController !== controller) return;
+            if (generation !== runGeneration || state.abortController !== controller) return;
             state.abortController = null;
-            state.busy = '';
-            pendingChanged?.();
-            await finishWithReceipt(receipt);
+            await finishWithReceipt(receipt, generation);
         } catch (error) {
-            if (state.abortController !== controller || error?.name === 'AbortError') return;
+            if (generation !== runGeneration || state.abortController !== controller || error?.name === 'AbortError') return;
             state.abortController = null;
             state.busy = '';
             pendingChanged?.();
@@ -287,6 +307,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
             // Enable read-only receipt recovery on lost-response network/timeout/5xx failures.
             if (error?.networkError || (typeof error?.status === 'number' && error.status >= 500)) {
                 state.recoverableClientRequestId = clientRequestId;
+                state.pendingClientRequestId = clientRequestId;
             } else {
                 // Token consumed/expired/plan mismatch/snapshot changed -> clear pending ID so next commit uses a new preview.
                 state.pendingClientRequestId = '';
@@ -302,6 +323,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         const reqId = state.recoverableClientRequestId;
         if (!reqId || state.busy) return;
         cancelInFlight();
+        const generation = ++runGeneration;
         const controller = new AbortController();
         state.abortController = controller;
         state.busy = 'recover';
@@ -312,22 +334,19 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
 
         try {
             const receipt = await readBridgeReceipt(reqId, { signal: controller.signal });
-            if (state.abortController !== controller) return;
+            if (generation !== runGeneration || state.abortController !== controller) return;
             state.abortController = null;
-            state.busy = '';
-            pendingChanged?.();
-            await finishWithReceipt(receipt);
+            await finishWithReceipt(receipt, generation);
         } catch (error) {
-            if (state.abortController !== controller || error?.name === 'AbortError') return;
+            if (generation !== runGeneration || state.abortController !== controller || error?.name === 'AbortError') return;
             state.abortController = null;
             state.busy = '';
             pendingChanged?.();
             state.status = '';
             if (error?.status === 404) {
-                state.recoverableClientRequestId = '';
-                state.pendingClientRequestId = '';
-                state.staleOptions = true;
-                state.error = '服务器未找到该次导入回执，说明此前未写入酒馆库。请点击「应用选项并重新预检」后再确认导入。';
+                state.recoverableClientRequestId = reqId;
+                state.pendingClientRequestId = state.pendingClientRequestId || reqId;
+                state.error = '尚未确认该次导入回执（未找到已落盘回执），请先核对酒馆库或稍后再次点击「检查导入结果」，不要直接新建重复提交。';
             } else {
                 state.error = describeBridgeError(error);
             }
@@ -445,7 +464,6 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
             const draft = buildBridgeWorkDraft(state.receipt, {
                 basicCharactersOnly: state.receipt.recommendedWorkOptions?.basicCharactersOnly,
             });
-            reset();
             startDraft?.(draft);
             return true;
         }

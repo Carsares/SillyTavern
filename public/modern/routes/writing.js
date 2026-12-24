@@ -655,14 +655,14 @@ function createWorkspace(ctx, ownerDocument) {
 
     function startDraftFromBridge(draft) {
         if (view.draft?.id) {
-            if (taskBlocks('新建作品')) return;
+            if (taskBlocks('新建作品')) return false;
             const losing = [
                 timeline.pending && '未确认的记忆',
                 view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
                 rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
                 extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检',
             ].filter(Boolean).join('、');
-            if (losing && !window.confirm(`当前作品还有${losing}，确定放弃并新建作品吗？`)) return;
+            if (losing && !window.confirm(`当前作品还有${losing}，确定放弃并新建作品吗？`)) return false;
         }
         const work = newWork();
         work.title = typeof draft?.title === 'string' ? draft.title : '';
@@ -674,6 +674,7 @@ function createWorkspace(ctx, ownerDocument) {
         work.useWritingWorldInfo = Boolean(draft?.useWritingWorldInfo);
         work.basicCharactersOnly = Boolean(draft?.basicCharactersOnly);
         showWork(work);
+        return true;
     }
 
     function showWork(work, notices = []) {
