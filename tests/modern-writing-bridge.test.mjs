@@ -693,6 +693,8 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.equal(pBadRename.books[0].conflictType, 'rename-target-exists');
 
         // 3) Skip embedded book & rename linked book -> canCommit=true; card MUST NOT bind local SharedBook!
+        // Because linked:0 ("sharedbook") matches extensions.world ("SharedBook") by collision key and was renamed,
+        // extensions.world is rewritten to the renamed active linked book ("Nova Linked Lore"), never local SharedBook.
         const pSkip = planBridgeImport(raw, dirs, {
             decisions: {
                 books: {
@@ -708,7 +710,7 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.ok(charWrite);
         const writtenCard = JSON.parse(readCard(charWrite.bytes));
         assert.equal(writtenCard.data.character_book, undefined);
-        assert.equal(writtenCard.data.extensions.world, undefined);
+        assert.equal(writtenCard.data.extensions.world, 'Nova Linked Lore');
         assert.equal(writtenCard.data.extensions.customTag, 'keep-me');
 
         // 4) stripCharacterExtras strips extensions & character_book; basicCharactersOnly keeps card intact!
@@ -835,5 +837,200 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         assert.equal(fs.existsSync(committedKeepPath), true);
         assert.equal(fs.existsSync(crashedTxDir), false);
         assert.equal(fs.existsSync(doneTxDir), false);
+    });
+
+    test('reconciles extensions.world when embedded book is skipped with omitted or differing name', t => {
+        const dirs = makeTempUserDirs(t);
+
+        // Case 1: embedded character_book.name omitted (uses fallback name) while extensions.world points elsewhere
+        const omittedNameBundle = makeMinimalCharacterBundle({
+            bundleKind: 'character-with-books',
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                spec: 'chara_card_v3',
+                spec_version: '3.0',
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'FallbackHero',
+                    character_book: {
+                        scan_depth: 4,
+                        recursive_scanning: false,
+                        entries: [makeEntry({ keys: ['moon'], content: 'Embedded lore.' })],
+                    },
+                    extensions: { world: 'PreExistingLocalBook', keepField: 1 },
+                },
+            },
+        });
+        const pOmitted = planBridgeImport(Buffer.from(JSON.stringify(omittedNameBundle), 'utf8'), dirs, {
+            decisions: { books: { 'embedded:0': { action: 'skip' } } },
+        });
+        assert.equal(pOmitted.canCommit, true);
+        const cardOmitted = JSON.parse(readCard(pOmitted.plan.filesToWrite.find(f => f.kind === 'character').bytes));
+        assert.equal(cardOmitted.data.character_book, undefined);
+        assert.equal('world' in cardOmitted.data.extensions, false);
+        assert.equal(cardOmitted.data.extensions.keepField, 1);
+
+        // Case 2: embedded character_book.name differs from character.data.extensions.world
+        const differingNameBundle = makeMinimalCharacterBundle({
+            bundleKind: 'character-with-books',
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                spec: 'chara_card_v3',
+                spec_version: '3.0',
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'DifferingHero',
+                    character_book: {
+                        name: 'ActualEmbeddedBook',
+                        scan_depth: 4,
+                        recursive_scanning: false,
+                        entries: [makeEntry({ keys: ['sun'], content: 'Embedded lore.' })],
+                    },
+                    extensions: { world: 'DifferentLocalWorld', keepField: 2 },
+                },
+            },
+        });
+        const pDiff = planBridgeImport(Buffer.from(JSON.stringify(differingNameBundle), 'utf8'), dirs, {
+            decisions: { books: { 'embedded:0': { action: 'skip' } } },
+        });
+        assert.equal(pDiff.canCommit, true);
+        const cardDiff = JSON.parse(readCard(pDiff.plan.filesToWrite.find(f => f.kind === 'character').bytes));
+        assert.equal(cardDiff.data.character_book, undefined);
+        assert.equal('world' in cardDiff.data.extensions, false);
+        assert.equal(cardDiff.data.extensions.keepField, 2);
+    });
+
+    test('rewrites extensions.world to renamed linked book targetName on local conflict', t => {
+        const dirs = makeTempUserDirs(t);
+
+        fs.writeFileSync(path.join(dirs.worlds, 'StarAtlas.json'), JSON.stringify({
+            name: 'StarAtlas',
+            scan_depth: 4,
+            recursive_scanning: false,
+            entries: { 0: { key: ['old'], content: 'Pre-existing local atlas', position: 1 } },
+        }));
+
+        const linkedRenameBundle = makeMinimalCharacterBundle({
+            bundleKind: 'character-with-books',
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'Navigator',
+                    extensions: { world: 'StarAtlas', note: 'linked-only' },
+                },
+            },
+            linkedLorebooks: [
+                {
+                    id: 'atlas-1',
+                    name: 'StarAtlas',
+                    scan_depth: 4,
+                    recursive_scanning: false,
+                    entries: [makeEntry({ keys: ['nebula'], content: 'Incoming atlas entry' })],
+                },
+            ],
+        });
+
+        const planned = planBridgeImport(Buffer.from(JSON.stringify(linkedRenameBundle), 'utf8'), dirs, {
+            decisions: {
+                books: {
+                    'linked:0': { action: 'rename', targetName: 'StarAtlas Imported' },
+                },
+            },
+        });
+        assert.equal(planned.canCommit, true);
+        assert.deepEqual(planned.plan.importedWorldbookIds, ['StarAtlas Imported']);
+        const charWrite = planned.plan.filesToWrite.find(f => f.kind === 'character');
+        assert.ok(charWrite);
+        const writtenCard = JSON.parse(readCard(charWrite.bytes));
+        assert.equal(writtenCard.data.extensions.world, 'StarAtlas Imported');
+        assert.equal(writtenCard.data.extensions.note, 'linked-only');
+    });
+
+    test('removes dangling extensions.world and reconciles mixed active/skipped/dangling extensions.extra_worlds', t => {
+        const dirs = makeTempUserDirs(t);
+
+        // 1) Character-only bundle with dangling/unshipped world and extra_worlds -> both removed
+        const danglingBundle = makeMinimalCharacterBundle({
+            bundleKind: 'character',
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'SoloTraveler',
+                    extensions: {
+                        world: 'UnshippedLocalWorld',
+                        extra_worlds: ['GhostBookA', 'GhostBookB'],
+                        custom: 'preserved',
+                    },
+                },
+            },
+        });
+        const pDangling = planBridgeImport(Buffer.from(JSON.stringify(danglingBundle), 'utf8'), dirs);
+        assert.equal(pDangling.canCommit, true);
+        const cardDangling = JSON.parse(readCard(pDangling.plan.filesToWrite.find(f => f.kind === 'character').bytes));
+        assert.equal('world' in cardDangling.data.extensions, false);
+        assert.equal('extra_worlds' in cardDangling.data.extensions, false);
+        assert.equal(cardDangling.data.extensions.custom, 'preserved');
+
+        // 2) Mixed active (renamed + duplicate reference), skipped, and dangling entries in extra_worlds
+        const mixedBundle = makeMinimalCharacterBundle({
+            bundleKind: 'character-with-books',
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                spec: 'chara_card_v3',
+                spec_version: '3.0',
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'Archivist',
+                    character_book: {
+                        name: 'EmbeddedCodex',
+                        scan_depth: 4,
+                        recursive_scanning: false,
+                        entries: [makeEntry({ keys: ['codex'], content: 'Codex content' })],
+                    },
+                    extensions: {
+                        world: 'EmbeddedCodex',
+                        extra_worlds: ['ActiveBook', 'SkippedBook', 'DanglingBook', 'activebook', 'EmbeddedCodex'],
+                    },
+                },
+            },
+            linkedLorebooks: [
+                {
+                    id: 'b-active',
+                    name: 'ActiveBook',
+                    scan_depth: 4,
+                    recursive_scanning: false,
+                    entries: [makeEntry({ keys: ['a'], content: 'Active content' })],
+                },
+                {
+                    id: 'b-skipped',
+                    name: 'SkippedBook',
+                    scan_depth: 4,
+                    recursive_scanning: false,
+                    entries: [makeEntry({ keys: ['s'], content: 'Skipped content' })],
+                },
+            ],
+        });
+        const pMixed = planBridgeImport(Buffer.from(JSON.stringify(mixedBundle), 'utf8'), dirs, {
+            decisions: {
+                books: {
+                    'embedded:0': { action: 'rename', targetName: 'EmbeddedCodex V2' },
+                    'linked:0': { action: 'rename', targetName: 'ActiveBook Renamed' },
+                    'linked:1': { action: 'skip' },
+                },
+            },
+        });
+        assert.equal(pMixed.canCommit, true);
+        const cardMixed = JSON.parse(readCard(pMixed.plan.filesToWrite.find(f => f.kind === 'character').bytes));
+        assert.equal(cardMixed.data.extensions.world, 'EmbeddedCodex V2');
+        assert.deepEqual(cardMixed.data.extensions.extra_worlds, ['ActiveBook Renamed', 'EmbeddedCodex V2']);
+    });
+
+    test('sanitizeBridgeName rejects names that sanitize into forbidden keys such as "__proto__:"', () => {
+        assert.throws(
+            () => sanitizeBridgeName('__proto__:', 'test'),
+            err => err instanceof BridgeError && err.status === 422 && err.code === 'invalid-bridge-name',
+        );
     });
 });

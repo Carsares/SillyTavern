@@ -471,6 +471,9 @@ export function sanitizeBridgeName(rawName, field = 'name') {
     if (!sanitized || sanitized === '.' || sanitized === '..' || sanitized.includes('..')) {
         throw new BridgeError(422, 'invalid-name', `净化后的文件名为空或非法（${field}）。`, { field });
     }
+    if (FORBIDDEN_KEYS.has(sanitized) || FORBIDDEN_KEYS.has(sanitized.toLowerCase())) {
+        throw new BridgeError(422, 'invalid-bridge-name', `净化后的名称属于禁止键名（${field}）。`, { field });
+    }
     if (Buffer.byteLength(sanitized, 'utf8') > 200) {
         throw new BridgeError(422, 'invalid-name', `文件名超过字节长度限制（${field}）。`, { field });
     }
@@ -1650,7 +1653,8 @@ function scanUserLibrary(directories) {
     const existingCharacters = new Map();
     const characterEntries = [];
     if (charactersDir && fs.existsSync(charactersDir)) {
-        const entries = fs.readdirSync(charactersDir, { withFileTypes: true });
+        const entries = fs.readdirSync(charactersDir, { withFileTypes: true })
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
         for (const entry of entries) {
             if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.png')) continue;
             const fullPath = path.join(charactersDir, entry.name);
@@ -1682,7 +1686,8 @@ function scanUserLibrary(directories) {
     const existingWorlds = new Map();
     const worldEntries = [];
     if (worldsDir && fs.existsSync(worldsDir)) {
-        const entries = fs.readdirSync(worldsDir, { withFileTypes: true });
+        const entries = fs.readdirSync(worldsDir, { withFileTypes: true })
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
         for (const entry of entries) {
             if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) continue;
             const fullPath = path.join(worldsDir, entry.name);
@@ -1754,7 +1759,6 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
     // 1. Resolve books FIRST so we know whether the embedded book was created, reused, renamed, stripped, or skipped!
     const claimedBookKeys = new Map();
     const plannedBooks = [];
-    const skippedBookCollisionKeys = new Set();
     let embeddedPlanned = null;
 
     const resolveBookDecision = book => {
@@ -1802,7 +1806,6 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
             };
             plannedBooks.push(planItem);
             embeddedPlanned = planItem;
-            skippedBookCollisionKeys.add(normalizeCollisionKey(book.sanitizedName));
             skippedIds.push(`worldbook:${book.bookKey}`);
             continue;
         }
@@ -1844,7 +1847,6 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
             };
             plannedBooks.push(planItem);
             if (book.source === 'embedded') embeddedPlanned = planItem;
-            skippedBookCollisionKeys.add(normalizeCollisionKey(book.sanitizedName));
             skippedIds.push(`worldbook:${book.bookKey}`);
             notices.push(`已跳过世界书《${book.originalName}》，不会绑定本地同名世界书。`);
             continue;
@@ -1949,6 +1951,30 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
     }
 
     // 2. Resolve character card (incorporating embedded book decision & stripCharacterExtras)
+    const activeLinkedBookNameByKey = new Map();
+    const activeAllBookNameByKey = new Map();
+    for (const b of plannedBooks) {
+        if (b.status !== 'create' && b.status !== 'identical') continue;
+        const sanitizedKey = normalizeCollisionKey(b.sanitizedName);
+        if (sanitizedKey && !activeAllBookNameByKey.has(sanitizedKey)) {
+            activeAllBookNameByKey.set(sanitizedKey, b.finalName);
+        }
+        const originalKey = typeof b.originalName === 'string' && b.originalName.trim()
+            ? normalizeCollisionKey(b.originalName)
+            : '';
+        if (originalKey && !activeAllBookNameByKey.has(originalKey)) {
+            activeAllBookNameByKey.set(originalKey, b.finalName);
+        }
+        if (b.source === 'linked') {
+            if (sanitizedKey && !activeLinkedBookNameByKey.has(sanitizedKey)) {
+                activeLinkedBookNameByKey.set(sanitizedKey, b.finalName);
+            }
+            if (originalKey && !activeLinkedBookNameByKey.has(originalKey)) {
+                activeLinkedBookNameByKey.set(originalKey, b.finalName);
+            }
+        }
+    }
+
     let plannedCharacter = null;
     if (validated.character) {
         const ch = validated.character;
@@ -1958,13 +1984,40 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
         // Build final card payload to write
         const finalExtensions = options.stripCharacterExtras ? {} : { ...ch.rawExtensions };
         if (!options.stripCharacterExtras) {
-            if (typeof finalExtensions.world === 'string' && finalExtensions.world.trim()) {
-                if (skippedBookCollisionKeys.has(normalizeCollisionKey(finalExtensions.world))) {
-                    delete finalExtensions.world;
-                }
-            }
             if (embeddedPlanned && (embeddedPlanned.status === 'create' || embeddedPlanned.status === 'identical')) {
                 finalExtensions.world = embeddedPlanned.finalName;
+            } else if (typeof finalExtensions.world === 'string' && finalExtensions.world.trim()) {
+                const wk = normalizeCollisionKey(finalExtensions.world);
+                const matchedFinalName = activeLinkedBookNameByKey.get(wk);
+                if (matchedFinalName) {
+                    finalExtensions.world = matchedFinalName;
+                } else {
+                    delete finalExtensions.world;
+                }
+            } else if ('world' in finalExtensions) {
+                delete finalExtensions.world;
+            }
+
+            if ('extra_worlds' in finalExtensions) {
+                if (Array.isArray(finalExtensions.extra_worlds)) {
+                    const remapped = [];
+                    const seen = new Set();
+                    for (const entry of finalExtensions.extra_worlds) {
+                        if (typeof entry !== 'string' || !entry.trim()) continue;
+                        const matched = activeAllBookNameByKey.get(normalizeCollisionKey(entry));
+                        if (matched && !seen.has(matched)) {
+                            seen.add(matched);
+                            remapped.push(matched);
+                        }
+                    }
+                    if (remapped.length > 0) {
+                        finalExtensions.extra_worlds = remapped;
+                    } else {
+                        delete finalExtensions.extra_worlds;
+                    }
+                } else {
+                    delete finalExtensions.extra_worlds;
+                }
             }
         }
 
@@ -2886,6 +2939,7 @@ export function createBridgeRouter(_services, options = {}) {
                         };
                         writeJsonAtomicFsyncSync(journalPath, journal);
 
+                        const placedFiles = [];
                         try {
                             for (const file of stagedFiles) {
                                 writeFileFsyncSync(file.stagedPath, file.bytes);
@@ -2900,6 +2954,7 @@ export function createBridgeRouter(_services, options = {}) {
                                     await onBeforeCommitFile({ index: i, file, txId });
                                 }
                                 fs.linkSync(file.stagedPath, file.finalPath);
+                                placedFiles.push(file);
                                 fsyncDirBestEffort(file.targetDir);
                             }
 
@@ -2907,7 +2962,8 @@ export function createBridgeRouter(_services, options = {}) {
                             writeJsonAtomicFsyncSync(journalPath, journal);
                         } catch (commitErr) {
                             // Roll back ONLY files placed by THIS tx matching exact SHA-256
-                            for (const file of stagedFiles) {
+                            for (let i = placedFiles.length - 1; i >= 0; i--) {
+                                const file = placedFiles[i];
                                 removeCommittedFileIfHashMatches(userRoot, file.finalPath, file.sha256);
                             }
                             try {
