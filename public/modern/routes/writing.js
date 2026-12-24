@@ -197,6 +197,7 @@ function createWorkspace(ctx, ownerDocument) {
     let unloadGuarded = false;
     let activeScene;
     let edits = 0;
+    let workspaceGeneration = 0;
     let listRequest;
     let connectionLoading = false;
     let connectionError = '';
@@ -479,25 +480,29 @@ function createWorkspace(ctx, ownerDocument) {
 
     async function loadWorks() {
         if (listRequest || view.draft) return;
+        const generation = workspaceGeneration;
         const request = api.works();
         listRequest = request;
         view.error = '';
         updateFeedback();
         try {
             const works = await request;
-            if (request === listRequest) view.works = works;
+            if (request === listRequest && generation === workspaceGeneration) view.works = works;
         } catch (error) {
-            if (request === listRequest) view.error = writingProblem(error).message;
+            if (request === listRequest && generation === workspaceGeneration) view.error = writingProblem(error).message;
         } finally {
             if (request === listRequest) {
                 listRequest = null;
-                showWorks();
-                updateFeedback();
+                if (generation === workspaceGeneration) {
+                    showWorks();
+                    updateFeedback();
+                }
             }
         }
     }
 
     function showList() {
+        workspaceGeneration += 1;
         transfer.reset();
         bridge.reset();
         workflow.dispose();
@@ -654,6 +659,10 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function startDraftFromBridge(draft) {
+        if (view.busy) {
+            ctx.showToast?.('请稍候', '当前作品操作正在进行，完成后再新建作品。');
+            return false;
+        }
         if (view.draft?.id) {
             if (taskBlocks('新建作品')) return false;
             const losing = [
@@ -678,6 +687,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function showWork(work, notices = []) {
+        workspaceGeneration += 1;
         transfer.reset();
         bridge.reset();
         workflow.dispose();
@@ -735,13 +745,15 @@ function createWorkspace(ctx, ownerDocument) {
     async function run(action, task) {
         if (view.busy) return;
         const submitted = edits;
+        const generation = workspaceGeneration;
         view.busy = action;
         view.error = '';
         view.preview = null;
         updateFeedback();
         try {
-            await task(submitted);
+            await task(submitted, generation);
         } catch (error) {
+            if (generation !== workspaceGeneration) return;
             if (action === 'preview' && edits !== submitted) return;
             const problem = writingProblem(error);
             view.error = problem.message;
@@ -752,7 +764,7 @@ function createWorkspace(ctx, ownerDocument) {
         } finally {
             view.busy = '';
             updateFeedback();
-            if (action === 'save' && view.conflict && root.isConnected && state.route === 'writing') {
+            if (generation === workspaceGeneration && action === 'save' && view.conflict && root.isConnected && state.route === 'writing') {
                 find('[data-writing-feedback]').scrollIntoView({ block: 'start', behavior: 'instant' });
                 button('compare').scrollIntoView({ block: 'nearest', behavior: 'instant' });
             }
@@ -774,15 +786,18 @@ function createWorkspace(ctx, ownerDocument) {
         }
         // 发送时冻结一份，保存期间继续编辑的内容仍留在原控件和草稿内。
         const sent = structuredClone(draft);
-        await run(action, async submitted => {
+        await run(action, async (submitted, generation) => {
             if (action === 'preview') {
                 const result = await api.preview(sent);
-                if (edits === submitted) view.preview = result;
+                if (generation !== workspaceGeneration || edits !== submitted) return;
+                view.preview = result;
             } else if (action === 'create') {
                 const { work, notices } = await api.create(sent);
+                if (generation !== workspaceGeneration) return;
                 showWork(work, notices);
             } else {
                 const saved = await api.save(sent);
+                if (generation !== workspaceGeneration) return;
                 draft.contentRevision = saved.contentRevision;
                 draft.baseline = saved.baseline;
                 draft.savedConnectionId = saved.connectionId;
@@ -868,7 +883,11 @@ function createWorkspace(ctx, ownerDocument) {
         } else if (writingTab) {
             showTab(writingTab);
         } else if (writingOpen) {
-            await run('open', async () => showWork(await api.open(writingOpen)));
+            await run('open', async (_submitted, generation) => {
+                const work = await api.open(writingOpen);
+                if (generation !== workspaceGeneration) return;
+                showWork(work);
+            });
         } else if (writingScene) {
             chooseScene(target);
         } else if (writingMore) {
@@ -906,8 +925,10 @@ function createWorkspace(ctx, ownerDocument) {
             showList();
             root.scrollIntoView?.({ block: 'start' });
         } else if (action === 'compare') {
-            await run('compare', async () => {
-                view.remote = await api.open(view.draft.id);
+            await run('compare', async (_submitted, generation) => {
+                const remote = await api.open(view.draft.id);
+                if (generation !== workspaceGeneration) return;
+                view.remote = remote;
                 view.error = '请对照服务器版本，选择要保留的内容。';
             });
         } else if (action === 'use-remote') {
@@ -1017,6 +1038,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function dispose() {
+        workspaceGeneration += 1;
         editorSize?.disconnect();
         if (editorSize) window.removeEventListener('resize', revealManuscript);
         transfer.reset();

@@ -7,11 +7,18 @@ import {
     describeBridgeError,
 } from '../public/modern/actions/writing-bridge.js';
 import { createBridge } from '../public/modern/routes/writing-bridge.js';
+import { createWritingRoute } from '../public/modern/routes/writing.js';
 
 const ORIGINAL_FETCH = globalThis.fetch;
+const ORIGINAL_WINDOW = globalThis.window;
 
 afterEach(() => {
     globalThis.fetch = ORIGINAL_FETCH;
+    if (ORIGINAL_WINDOW === undefined) {
+        delete globalThis.window;
+    } else {
+        globalThis.window = ORIGINAL_WINDOW;
+    }
 });
 
 function deepFreeze(value) {
@@ -308,6 +315,17 @@ describe('describeBridgeError', () => {
         assert.match(msg, /尚未确认|未确认/);
         assert.doesNotMatch(msg, /说明此前未写入|此前写入尚未完成|未写入酒馆库/);
     });
+
+    test('status 408 and uncertainCommit instruct user to check receipt without re-submitting', () => {
+        const msg408 = describeBridgeError({ status: 408, uncertainCommit: true, message: 'Request Timeout' });
+        assert.match(msg408, /408|超时/);
+        assert.match(msg408, /检查导入结果/);
+        assert.match(msg408, /不要.*重复提交/);
+
+        const msgUncertain = describeBridgeError({ uncertainCommit: true, status: 200, code: 'invalid-response-body', message: 'Bad body' });
+        assert.match(msgUncertain, /检查导入结果/);
+        assert.match(msgUncertain, /不要.*重复提交/);
+    });
 });
 
 // ============================================================================
@@ -592,5 +610,369 @@ describe('createBridge M6: network-drop 404 unconfirmed recovery & race guards',
         assert.match(panel.innerHTML, /刷新素材列表失败/);
         assert.equal(toasts.length, 1);
         assert.equal(toasts[0].title, '素材已导入');
+    });
+
+    test('B6: response.text() rejecting with TypeError on HTTP 200 is treated as uncertain commit and recovers with exact same clientRequestId', async () => {
+        const commitRequestIds = [];
+        const recoverRequestIds = [];
+
+        globalThis.fetch = async (url, init = {}) => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-b6-1' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitRequestIds.push(JSON.parse(init.body).clientRequestId);
+                return {
+                    ok: true,
+                    status: 200,
+                    async text() {
+                        throw new TypeError('network stream aborted mid-body');
+                    },
+                };
+            }
+            if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                recoverRequestIds.push(reqId);
+                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const { bridge, panel } = createHarness();
+        await pickFile(bridge);
+        await bridge.handleAction('confirm');
+
+        assert.equal(commitRequestIds.length, 1);
+        assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+        assert.match(panel.innerHTML, /检查导入结果/);
+
+        await bridge.handleAction('recover');
+        assert.deepEqual(recoverRequestIds, [commitRequestIds[0]]);
+        assert.equal(commitRequestIds.length, 1);
+        assert.match(panel.innerHTML, /writing-bridge-receipt/);
+        assert.match(panel.innerHTML, /Astra V3 Card\.png/);
+    });
+
+    for (const [label, rawBody] of [
+        ['truncated JSON', '{"receiptId":"rcpt_001","importedCharacterId":'],
+        ['empty 200 body', ''],
+        ['non-object JSON array', '["not-an-object"]'],
+    ]) {
+        test(`B6: HTTP 200 with ${label} is treated as uncertain commit, exposes recover button, and recovers with exact same clientRequestId`, async () => {
+            const commitRequestIds = [];
+            const recoverRequestIds = [];
+
+            globalThis.fetch = async (url, init = {}) => {
+                if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-b6-2' });
+                if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+                if (url === `${BRIDGE_BASE}/commit`) {
+                    commitRequestIds.push(JSON.parse(init.body).clientRequestId);
+                    return makeJsonResponse(200, rawBody);
+                }
+                if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                    const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                    recoverRequestIds.push(reqId);
+                    return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+                }
+                throw new Error(`Unexpected URL: ${url}`);
+            };
+
+            const { bridge, panel } = createHarness();
+            await pickFile(bridge);
+            await bridge.handleAction('confirm');
+
+            assert.equal(commitRequestIds.length, 1);
+            assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+            assert.match(panel.innerHTML, /检查导入结果/);
+
+            await bridge.handleAction('recover');
+            assert.deepEqual(recoverRequestIds, [commitRequestIds[0]]);
+            assert.equal(commitRequestIds.length, 1);
+            assert.match(panel.innerHTML, /writing-bridge-receipt/);
+        });
+    }
+
+    test('B6: HTTP 408 Request Timeout is treated as uncertain commit, retains clientRequestId, and recovers cleanly', async () => {
+        const commitRequestIds = [];
+        const recoverRequestIds = [];
+
+        globalThis.fetch = async (url, init = {}) => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-b6-408' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitRequestIds.push(JSON.parse(init.body).clientRequestId);
+                return makeJsonResponse(408, { error: { code: 'request-timeout', message: 'Request Timeout' } });
+            }
+            if (url.startsWith(`${BRIDGE_BASE}/receipt/`)) {
+                const reqId = decodeURIComponent(url.slice(`${BRIDGE_BASE}/receipt/`.length));
+                recoverRequestIds.push(reqId);
+                return makeJsonResponse(200, makeReceiptPayload({ receiptId: `rcpt_${reqId}` }));
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const { bridge, panel } = createHarness();
+        await pickFile(bridge);
+        await bridge.handleAction('confirm');
+
+        assert.equal(commitRequestIds.length, 1);
+        assert.match(panel.innerHTML, /data-bridge-action="recover"/);
+        assert.match(panel.innerHTML, /408|超时/);
+
+        await bridge.handleAction('recover');
+        assert.deepEqual(recoverRequestIds, [commitRequestIds[0]]);
+        assert.equal(commitRequestIds.length, 1);
+        assert.match(panel.innerHTML, /writing-bridge-receipt/);
+    });
+
+    test('Non-blocking #4: reset() during default extractLibrary() prevents stale library fetch from mutating ctx.state or re-rendering', async () => {
+        const extractDeferred = makeDeferred();
+        let renderCalls = 0;
+
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-nb4' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) return makeJsonResponse(200, makeReceiptPayload());
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const panel = { innerHTML: '' };
+        const details = { open: false };
+        const ctx = {
+            state: { me: { handle: 'tester' }, characters: ['existing-char'], worldbooks: ['existing-book'] },
+            showToast() {},
+            render() { renderCalls += 1; },
+            writing: {
+                extractLibrary: () => extractDeferred.promise,
+            },
+        };
+        const bridge = createBridge({
+            ctx,
+            find: sel => (sel === '[data-bridge="panel"]' ? panel : sel === '[data-bridge="details"]' ? details : null),
+            view: { busy: '' },
+        });
+
+        await pickFile(bridge);
+        const commitPromise = bridge.handleAction('confirm');
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Reset while extractLibrary() is in flight
+        bridge.reset();
+        extractDeferred.resolve({
+            characters: ['stale-char'],
+            worldbooks: ['stale-book'],
+        });
+        await commitPromise;
+
+        assert.deepEqual(ctx.state.characters, ['existing-char']);
+        assert.deepEqual(ctx.state.worldbooks, ['existing-book']);
+        assert.equal(renderCalls, 0);
+        assert.equal(panel.innerHTML, '');
+    });
+});
+
+// ============================================================================
+// 4. B7: Block receipt-to-draft transition when view.busy is active on work list
+// ============================================================================
+
+describe('B7: writing route blocks startDraftFromBridge while view.busy is active and guards workspace transitions', () => {
+    function createMockElement(tag = 'div') {
+        const attrs = new Map();
+        const children = new Map();
+        const classSet = new Set();
+        const el = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            dataset: {},
+            value: '',
+            textContent: '',
+            innerHTML: '',
+            hidden: false,
+            disabled: false,
+            checked: false,
+            open: false,
+            isConnected: false,
+            parentNode: null,
+            style: { setProperty() {} },
+            classList: {
+                toggle(name, force) {
+                    if (force === undefined) {
+                        if (classSet.has(name)) classSet.delete(name);
+                        else classSet.add(name);
+                    } else if (force) {
+                        classSet.add(name);
+                    } else {
+                        classSet.delete(name);
+                    }
+                },
+                add(name) { classSet.add(name); },
+                remove(name) { classSet.delete(name); },
+                contains(name) { return classSet.has(name); },
+            },
+            get firstChild() {
+                return el.innerHTML ? {} : null;
+            },
+            setAttribute(name, value) { attrs.set(name, String(value)); },
+            getAttribute(name) { return attrs.get(name) ?? null; },
+            hasAttribute(name) { return attrs.has(name); },
+            removeAttribute(name) { attrs.delete(name); },
+            addEventListener() {},
+            removeEventListener() {},
+            focus() {},
+            scrollIntoView() {},
+            closest() { return null; },
+            contains() { return true; },
+            replaceChildren(child) {
+                child.parentNode = el;
+            },
+            querySelector(selector) {
+                if (!children.has(selector)) {
+                    children.set(selector, createMockElement());
+                }
+                return children.get(selector);
+            },
+            querySelectorAll() {
+                return [];
+            },
+        };
+        return el;
+    }
+
+    test('blocks create-work when view.busy is active on work list (no open draft), preserving receipt, then succeeds once when busy clears', async () => {
+        globalThis.window = {
+            addEventListener() {},
+            removeEventListener() {},
+            confirm: () => true,
+            matchMedia: () => ({ matches: false }),
+        };
+
+        let commitCount = 0;
+        const openDeferred = makeDeferred();
+
+        globalThis.fetch = async url => {
+            if (url === '/csrf-token') return makeJsonResponse(200, { token: 'csrf-b7' });
+            if (url === `${BRIDGE_BASE}/preview`) return makeJsonResponse(200, makePreviewPayload());
+            if (url === `${BRIDGE_BASE}/commit`) {
+                commitCount += 1;
+                return makeJsonResponse(200, makeReceiptPayload());
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const rootDoc = {
+            activeElement: null,
+            createElement: tag => createMockElement(tag),
+        };
+        const content = createMockElement('main');
+        content.ownerDocument = rootDoc;
+
+        const toasts = [];
+        const ctx = {
+            state: {
+                loaded: true,
+                route: 'writing',
+                me: { handle: 'tester' },
+                characters: [],
+                worldbooks: [],
+                settings: {},
+                settingsBundle: {},
+            },
+            pageHead: () => '',
+            getProviderInfo: () => ({}),
+            showToast(title, body) {
+                toasts.push({ title, body });
+            },
+            render() {},
+            writing: {
+                works: async () => [{ id: 'w-1', title: '已有作品', kind: 'original', sceneCount: 1 }],
+                open: () => openDeferred.promise,
+                connections: async () => [],
+                extractLibrary: async () => ({ characters: ['Astra V3 Card.png'], worldbooks: ['Orbital Codex'] }),
+            },
+        };
+
+        const route = createWritingRoute(ctx);
+        route.render(content, '');
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Find the mounted workspace root via content.replaceChildren spy
+        // We capture root by intercepting replaceChildren
+        let workspaceRoot = null;
+        const content2 = createMockElement('main');
+        content2.ownerDocument = rootDoc;
+        content2.replaceChildren = node => {
+            workspaceRoot = node;
+            node.parentNode = content2;
+        };
+        route.render(content2, '');
+        assert.ok(workspaceRoot);
+
+        // Import & commit bridge bundle on the work list screen (view.draft is null)
+        await route.handleChange({
+            target: {
+                dataset: { bridgeFile: '' },
+                files: [makeFakeFile()],
+                value: 'fake',
+            },
+        });
+        await route.handleClick({
+            target: {
+                closest: () => ({
+                    dataset: { bridgeAction: 'confirm' },
+                    hasAttribute: () => false,
+                }),
+            },
+        });
+
+        assert.equal(commitCount, 1);
+        const bridgePanel = workspaceRoot.querySelector('[data-bridge="panel"]');
+        assert.match(bridgePanel.innerHTML, /writing-bridge-receipt/);
+        assert.match(bridgePanel.innerHTML, /data-bridge-action="create-work"/);
+
+        // Start opening a work on the work list -> view.busy === 'open', view.draft is STILL null!
+        const openClick = route.handleClick({
+            target: {
+                closest: () => ({
+                    dataset: { writingOpen: 'w-1' },
+                    hasAttribute: () => false,
+                }),
+            },
+        });
+
+        // While view.busy is active, click「用导入素材新建作品」-> MUST be rejected, keeping receipt intact!
+        await route.handleClick({
+            target: {
+                closest: () => ({
+                    dataset: { bridgeAction: 'create-work' },
+                    hasAttribute: () => false,
+                }),
+            },
+        });
+
+        assert.ok(toasts.some(t => t.title === '请稍候' && /当前作品操作正在进行/.test(t.body)));
+        assert.match(bridgePanel.innerHTML, /writing-bridge-receipt/);
+        assert.match(bridgePanel.innerHTML, /data-bridge-action="create-work"/);
+        assert.equal(commitCount, 1);
+
+        // Let open fail so we stay on work list and view.busy clears cleanly
+        openDeferred.reject(new Error('open cancelled'));
+        await openClick;
+
+        // Now view.busy is clear -> clicking「用导入素材新建作品」succeeds cleanly ONCE without re-committing!
+        await route.handleClick({
+            target: {
+                closest: () => ({
+                    dataset: { bridgeAction: 'create-work' },
+                    hasAttribute: () => false,
+                }),
+            },
+        });
+
+        assert.equal(commitCount, 1);
+        // showWork() resets bridge panel and switches page to New Work form
+        assert.equal(bridgePanel.innerHTML, '');
+        const page = workspaceRoot.querySelector('[data-writing-page]');
+        assert.match(page.innerHTML, /data-writing-action="create"/);
     });
 });

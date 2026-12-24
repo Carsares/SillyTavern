@@ -3,7 +3,7 @@ import express from 'express';
 import { createConversationServices } from './composition/index.js';
 import { createRouter } from './api/index.js';
 import { createWorkspaceRouter } from './workspace-resources.js';
-import { createBridgeState } from './workspace/bridge.js';
+import { createBridgeRouter, createBridgeState } from './workspace/bridge.js';
 
 function createHostedRouter(services, options = {}) {
     const router = express.Router();
@@ -18,6 +18,8 @@ export function createConversationHost({ createServices = createConversationServ
     const changing = new Set();
     const changes = new Set();
     const bridgeState = createBridgeState();
+    const bridgeMount = express.Router();
+    bridgeMount.use('/workspace/writing/bridge', createBridgeRouter(null, { csrfEnabled, bridgeState }));
     let closing;
     const middleware = (req, res, next) => {
         if (closing) return res.status(503).json({ error: { code: 'shutting-down', message: 'Server is stopping' } });
@@ -26,6 +28,10 @@ export function createConversationHost({ createServices = createConversationServ
         // Do not trust a body/query user ID: the application has already resolved the signed-in user.
         const directory = path.join(root, 'conversation-v1');
         if (changing.has(directory)) return res.status(503).json({ error: { code: 'workspace-changing', message: 'Account data is being changed; reload after it finishes' } });
+        const lowerPath = typeof req.path === 'string' ? req.path.toLowerCase() : '';
+        if (lowerPath === '/workspace/writing/bridge' || lowerPath.startsWith('/workspace/writing/bridge/')) {
+            return bridgeMount(req, res, next);
+        }
         try {
             if (!users.has(directory)) {
                 const services = createServices({ directory });

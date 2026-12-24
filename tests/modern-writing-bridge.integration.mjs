@@ -886,6 +886,37 @@ describe('L1 Track M-Bridge real isolated stack', { timeout: 120_000 }, () => {
         const statuses = [r1.status, r2.status].sort((a, b) => a - b);
         assert.deepEqual(statuses, [200, 409]);
     });
+
+    test('g) B5 cold-host read-only receipt check: GET /receipt/:id returns 404 without creating conversation-v1 or .bridge-staging', async () => {
+        const coldSrv = await startIsolatedServer();
+        try {
+            const convDir = path.join(coldSrv.userDataRoot, 'conversation-v1');
+            const stagingDir = path.join(coldSrv.userDataRoot, '.bridge-staging');
+
+            assert.equal(fs.existsSync(convDir), false, 'Precondition: conversation-v1 must not exist on fresh cold host');
+            assert.equal(fs.existsSync(stagingDir), false, 'Precondition: .bridge-staging must not exist on fresh cold host');
+
+            const { cookie } = await fetchCsrfSession(coldSrv.port);
+            const res = await rawHttpRequest({
+                port: coldSrv.port,
+                method: 'GET',
+                urlPath: `${BRIDGE_BASE}/receipt/cold-host-check-1`,
+                headers: {
+                    'Host': `127.0.0.1:${coldSrv.port}`,
+                    'Origin': `http://127.0.0.1:${coldSrv.port}`,
+                    'Sec-Fetch-Site': 'same-origin',
+                    'Cookie': cookie,
+                },
+            });
+
+            assert.equal(res.status, 404, res.text);
+            assert.equal(res.json?.error?.code, 'receipt-not-found');
+            assert.equal(fs.existsSync(convDir), false, 'GET /receipt/:id MUST NOT create conversation-v1 on cold host');
+            assert.equal(fs.existsSync(stagingDir), false, 'GET /receipt/:id MUST NOT create .bridge-staging on cold host');
+        } finally {
+            await coldSrv.close();
+        }
+    });
 });
 
 // ============================================================================

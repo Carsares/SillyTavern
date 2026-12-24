@@ -26,6 +26,16 @@ const BRIDGE_BASE = `${AGENT_API}/workspace/writing/bridge`;
 const SCHEMA_VERSION = 1;
 const FIXED_MODEL = 'grok-4.7';
 const DEFAULT_WAVE3_MANIFEST_PATH = '/tmp/wave3-bridge-contract/manifest.json';
+const EXTERNAL_AGGREGATED_FIXTURE_NAME = 'aggregated-v3-with-book.hp-tavern.json';
+
+const EXPECTED_STAGED_ARTIFACTS = Object.freeze({
+    wire: 'wire.json',
+    resources: 'resources.json',
+    traces: 'traces.json',
+    bridgeReceipt: 'bridge-receipt.json',
+    reportJson: 'report.json',
+    reportMd: 'report.md',
+});
 
 const UNIQUE_WORLD_MARKER = 'BRIDGE_LIVE_WORLD_MARKER_7C91';
 const WORLD_TRIGGER_KEYWORD = '星穹观测台';
@@ -44,7 +54,10 @@ const WORK_BRIEF = '星穹观测台档案管理员阿斯特拉在深夜值守时
 const STANDARD_SECRET_PATTERNS = [
     { name: 'openai-or-sk-key', regex: /\bsk-[A-Za-z0-9_-]{16,}\b/ },
     { name: 'xai-key', regex: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
+    { name: 'tavily-key', regex: /\btvly-[A-Za-z0-9_-]{16,}\b/ },
     { name: 'google-api-key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+    { name: 'github-oauth-token', regex: /\bgho_[A-Za-z0-9]{20,}\b/ },
+    { name: 'github-pat', regex: /\bghp_[A-Za-z0-9]{20,}\b/ },
     { name: 'bearer-token', regex: /\bBearer\s+[A-Za-z0-9._-]{16,}\b/i },
 ];
 
@@ -209,17 +222,29 @@ function buildSyntheticIsomorphicV1Bundle() {
     };
 }
 
-function verifyExternalManifestStrict(dir, manifest) {
+function verifyExternalManifestStrict(dir, manifest, requiredFilename = EXTERNAL_AGGREGATED_FIXTURE_NAME) {
     assert.equal(manifest.schema, BRIDGE_SCHEMA, 'External manifest schema mismatch');
     assert.equal(manifest.schemaVersion, BRIDGE_SCHEMA_VERSION, 'External manifest schemaVersion mismatch');
     assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, 'External manifest missing files list');
+    const verifiedFiles = new Map();
     for (const item of manifest.files) {
         assert.ok(typeof item?.name === 'string' && item.name.length > 0, 'Manifest entry missing name');
+        assert.equal(verifiedFiles.has(item.name), false, `Duplicate manifest entry for ${item.name}`);
+        assert.ok(typeof item?.bytes === 'number' && Number.isInteger(item.bytes) && item.bytes >= 0,
+            `${item.name} manifest entry missing valid byte length`);
+        assert.ok(typeof item?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(item.sha256),
+            `${item.name} manifest entry missing valid sha256`);
         const filePath = path.join(dir, item.name);
         const raw = fsSync.readFileSync(filePath);
         assert.equal(raw.length, item.bytes, `${item.name} byte length mismatch`);
         assert.equal(sha256Hex(raw), item.sha256, `${item.name} sha256 mismatch`);
+        verifiedFiles.set(item.name, { entry: item, buffer: raw });
     }
+    const requiredRecord = verifiedFiles.get(requiredFilename);
+    assert.ok(requiredRecord, `External manifest.files must explicitly include ${requiredFilename}`);
+    assert.equal(requiredRecord.buffer.length, requiredRecord.entry.bytes, `${requiredFilename} consumed buffer byte length mismatch`);
+    assert.equal(sha256Hex(requiredRecord.buffer), requiredRecord.entry.sha256, `${requiredFilename} consumed buffer sha256 mismatch`);
+    return requiredRecord;
 }
 
 function ensureBundleMeetsLiveContract(bundle) {
@@ -284,11 +309,10 @@ function resolveLiveContractBundle() {
         const manifestBytes = fsSync.readFileSync(manifestPath);
         const externalManifestSha256 = sha256Hex(manifestBytes);
         const manifest = JSON.parse(manifestBytes.toString('utf8'));
-        verifyExternalManifestStrict(dir, manifest);
+        const verifiedAgg = verifyExternalManifestStrict(dir, manifest, EXTERNAL_AGGREGATED_FIXTURE_NAME);
 
-        const aggPath = path.join(dir, 'aggregated-v3-with-book.hp-tavern.json');
-        assert.ok(fsSync.existsSync(aggPath), `External manifest missing aggregated-v3-with-book.hp-tavern.json at ${aggPath}`);
-        const parsed = JSON.parse(fsSync.readFileSync(aggPath, 'utf8'));
+        // Parse directly from the exact manifest-verified buffer (no second read / TOCTOU).
+        const parsed = JSON.parse(verifiedAgg.buffer.toString('utf8'));
         const { bundle, augmentedZeroDelayLorebook } = ensureBundleMeetsLiveContract(parsed);
         return {
             sourceMode: 'external-manifest',
@@ -319,8 +343,41 @@ async function pollTurn(client, turnId, timeoutMs = 180_000) {
     throw new Error(`Live turn ${turnId} timed out after ${timeoutMs}ms`);
 }
 
+function isKnownDisposableSqliteStoreFile(relPath) {
+    // Explicit documented exclusion: ONLY the disposable per-test SQLite conversation store
+    // (and its SQLite WAL/SHM/journal sidecars) legitimately holds the random disposable
+    // WAVE_CREDENTIAL UUID on disk. GROK_API_KEY and standard secret patterns are NEVER excluded.
+    const normalized = relPath.split(path.sep).join('/');
+    return /(?:^|\/)conversation-v1\/store\.sqlite(?:-wal|-shm|-journal)?$/.test(normalized);
+}
+
+function scanBufferForSecretsAndPatterns(input, secretValues, label) {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+    const secretLeaks = [];
+    for (const [idx, value] of secretValues.entries()) {
+        if (typeof value !== 'string' || value.length === 0) continue;
+        const offset = buf.indexOf(Buffer.from(value, 'utf8'));
+        if (offset >= 0) {
+            secretLeaks.push({ target: label, secretIndex: idx, offset });
+        }
+    }
+    const latin1 = buf.toString('latin1');
+    const patternHits = [];
+    for (const { name, regex } of STANDARD_SECRET_PATTERNS) {
+        if (regex.test(latin1)) {
+            patternHits.push({ target: label, pattern: name });
+        }
+    }
+    return {
+        ok: secretLeaks.length === 0 && patternHits.length === 0,
+        secretLeaks,
+        patternHits,
+    };
+}
+
 async function scanDirectoryForSecretPatterns(dir) {
     const hits = [];
+    const scannedFilePaths = [];
     let scannedFiles = 0;
 
     async function walk(current) {
@@ -334,10 +391,13 @@ async function scanDirectoryForSecretPatterns(dir) {
                 await walk(fullPath);
             } else {
                 scannedFiles++;
-                const text = await fs.readFile(fullPath, 'utf8');
+                const relPath = path.relative(dir, fullPath).split(path.sep).join('/');
+                scannedFilePaths.push(relPath);
+                const raw = await fs.readFile(fullPath);
+                const text = raw.toString('latin1');
                 for (const { name, regex } of STANDARD_SECRET_PATTERNS) {
                     if (regex.test(text)) {
-                        hits.push({ file: path.relative(dir, fullPath), pattern: name });
+                        hits.push({ file: relPath, pattern: name });
                     }
                 }
             }
@@ -345,7 +405,72 @@ async function scanDirectoryForSecretPatterns(dir) {
     }
 
     await walk(dir);
-    return { ok: hits.length === 0, scannedFiles, hits };
+    scannedFilePaths.sort();
+    return { ok: hits.length === 0, scannedFiles, scannedFilePaths, hits };
+}
+
+async function scanServerTmpDir(tmpDir, { grokApiKey, disposableCredentials = [], otherSecrets = [] }) {
+    const alwaysForbidden = [grokApiKey, ...otherSecrets]
+        .filter(s => typeof s === 'string' && s.length > 0)
+        .map((value, idx) => ({ idx, kind: value === grokApiKey ? 'grokApiKey' : 'sessionSecret', buf: Buffer.from(value, 'utf8') }));
+    const disposableNeedles = disposableCredentials
+        .filter(s => typeof s === 'string' && s.length > 0)
+        .map((value, idx) => ({ idx, kind: 'disposableCredential', buf: Buffer.from(value, 'utf8') }));
+
+    const secretLeaks = [];
+    const patternHits = [];
+    let scannedFiles = 0;
+
+    async function walk(current) {
+        const entries = await fs.readdir(current, { withFileTypes: true });
+        for (const entry of entries) {
+            const fullPath = path.join(current, entry.name);
+            if (!entry.isFile() && !entry.isDirectory()) {
+                throw new Error(`Unsafe server tmpDir entry during secret scan: ${fullPath}`);
+            }
+            if (entry.isDirectory()) {
+                await walk(fullPath);
+            } else {
+                scannedFiles++;
+                const relPath = path.relative(tmpDir, fullPath).split(path.sep).join('/');
+                const raw = await fs.readFile(fullPath);
+
+                // 1. Always scan for GROK_API_KEY and any non-disposable secrets (NEVER excluded).
+                for (const { idx, kind, buf } of alwaysForbidden) {
+                    const offset = raw.indexOf(buf);
+                    if (offset >= 0) {
+                        secretLeaks.push({ file: relPath, kind, secretIndex: idx, offset });
+                    }
+                }
+
+                // 2. Always scan for ALL standard secret patterns (NEVER excluded).
+                const text = raw.toString('latin1');
+                for (const { name, regex } of STANDARD_SECRET_PATTERNS) {
+                    if (regex.test(text)) {
+                        patternHits.push({ file: relPath, pattern: name });
+                    }
+                }
+
+                // 3. Scan for disposable WAVE_CREDENTIAL UUID everywhere EXCEPT the known disposable SQLite store file.
+                if (!isKnownDisposableSqliteStoreFile(relPath)) {
+                    for (const { idx, kind, buf } of disposableNeedles) {
+                        const offset = raw.indexOf(buf);
+                        if (offset >= 0) {
+                            secretLeaks.push({ file: relPath, kind, secretIndex: idx, offset });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    await walk(tmpDir);
+    return {
+        ok: secretLeaks.length === 0 && patternHits.length === 0,
+        scannedFiles,
+        secretLeaks,
+        patternHits,
+    };
 }
 
 function renderMarkdownReport(report) {
@@ -363,6 +488,7 @@ function renderMarkdownReport(report) {
         `- **Wire Marker Hit**: \`${report.wireMarkerHit}\` (\`${report.wireMarker}\`)`,
         `- **Worldbook Projection**: tavern=\`${report.worldbookProjection?.tavern}\`, delay=\`${report.worldbookProjection?.timedEntry?.delay}\`, duration=\`${report.worldbookProjection?.timedEntry?.duration}\`, cooldown=\`${report.worldbookProjection?.timedEntry?.cooldown}\`, regex=\`${report.worldbookProjection?.regexPattern}\` (confirmed=\`${report.worldbookProjection?.regexConfirmed}\`)`,
         `- **Secret Scan**: \`${report.secretScanOk ? 'PASS' : 'FAIL'}\``,
+        `- **Scan Coverage**: staged=\`${report.scanCoverage?.stagedArtifactsScanned ?? 0}\`, serverTmp=\`${report.scanCoverage?.serverTmpFilesScanned ?? 0}\`, categories=\`${(report.scanCoverage?.categoriesVerified ?? []).join(',') || 'none'}\`, finalizedRescanned=\`${report.scanCoverage?.finalizedReportRescanned === true}\``,
         '',
         '## Bridge Import Summary',
         '',
@@ -443,6 +569,7 @@ describe('Wave 3 Item 23: single-round live bridge closed-loop regression', { sk
         let session = null;
         let server = null;
         let workId = null;
+        let bridgeReceiptText = null;
         let secretScanOk = false;
 
         try {
@@ -511,6 +638,7 @@ describe('Wave 3 Item 23: single-round live bridge closed-loop regression', { sk
             assert.equal(receiptRes.status, 200, `GET bridge receipt failed: ${receiptRes.status} ${receiptRes.text}`);
             assert.equal(receiptRes.data?.receiptId, receiptId, 'Receipt lookup must return exact same receiptId');
             assert.deepEqual(receiptRes.data, commitRes.data, 'Receipt payload must match commit response');
+            bridgeReceiptText = receiptRes.text;
 
             reportState.bridge = {
                 previewBlockedCount: prev1.data.blockedEntries.length,
@@ -805,85 +933,220 @@ describe('Wave 3 Item 23: single-round live bridge closed-loop regression', { sk
         } finally {
             const scanTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'item23-secret-scan-'));
             try {
-                const secretsToScan = [...new Set([
-                    ...(session?.secrets ?? []),
+                const disposableCredentials = [session?.credential].filter(s => typeof s === 'string' && s.length > 0);
+                const secretInventory = [...new Set([
                     grokApiKey,
+                    ...disposableCredentials,
+                    ...(session?.secrets ?? []),
                 ].filter(s => typeof s === 'string' && s.length > 0))];
+                const otherSecrets = secretInventory.filter(
+                    s => s !== grokApiKey && !disposableCredentials.includes(s),
+                );
+
+                const collectedCategories = {
+                    wire: false,
+                    resources: false,
+                    traces: false,
+                    bridgeReceipt: false,
+                    reportJson: false,
+                    reportMd: false,
+                };
+                const collectionErrors = [];
 
                 // Stage all readable artifacts & wire payloads BEFORE closing server (server.close clears server.wire).
                 if (server) {
-                    await fs.writeFile(
-                        path.join(scanTempDir, 'wire-requests.json'),
-                        JSON.stringify(server.wire, null, 2),
-                        'utf8',
-                    );
+                    if (Array.isArray(server.wire)) {
+                        await fs.writeFile(
+                            path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.wire),
+                            JSON.stringify(server.wire, null, 2),
+                            'utf8',
+                        );
+                        collectedCategories.wire = true;
+                    } else {
+                        collectionErrors.push('wire: server.wire unavailable');
+                    }
+
                     try {
                         const resResources = await server.client.get(`${AGENT_API}/resources`);
-                        if (resResources.ok) {
-                            await fs.writeFile(path.join(scanTempDir, 'resources.json'), resResources.text, 'utf8');
+                        if (resResources.status >= 200 && resResources.status < 300) {
+                            JSON.parse(resResources.text);
+                            await fs.writeFile(
+                                path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.resources),
+                                resResources.text,
+                                'utf8',
+                            );
+                            collectedCategories.resources = true;
+                        } else {
+                            collectionErrors.push(`resources: HTTP ${resResources.status}`);
+                            if (typeof resResources.text === 'string' && resResources.text.length > 0) {
+                                await fs.writeFile(path.join(scanTempDir, 'resources-error.txt'), resResources.text, 'utf8');
+                            }
                         }
-                    } catch {
-                        // Best-effort capture if server failed before ready.
+                    } catch (err) {
+                        collectionErrors.push(`resources: ${err?.message || String(err)}`);
                     }
+
                     if (workId) {
                         try {
                             const resTraces = await server.client.get(`${AGENT_API}/conversations/${workId}/traces`);
-                            if (resTraces.ok) {
-                                await fs.writeFile(path.join(scanTempDir, 'traces.json'), resTraces.text, 'utf8');
+                            if (resTraces.status >= 200 && resTraces.status < 300) {
+                                JSON.parse(resTraces.text);
+                                await fs.writeFile(
+                                    path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.traces),
+                                    resTraces.text,
+                                    'utf8',
+                                );
+                                collectedCategories.traces = true;
+                            } else {
+                                collectionErrors.push(`traces: HTTP ${resTraces.status}`);
+                                if (typeof resTraces.text === 'string' && resTraces.text.length > 0) {
+                                    await fs.writeFile(path.join(scanTempDir, 'traces-error.txt'), resTraces.text, 'utf8');
+                                }
                             }
-                        } catch {
-                            // Best-effort capture if server failed early.
+                        } catch (err) {
+                            collectionErrors.push(`traces: ${err?.message || String(err)}`);
                         }
+                    } else {
+                        collectionErrors.push('traces: workId unavailable');
                     }
+                } else {
+                    collectionErrors.push('server: isolated server unavailable');
                 }
 
-                // Pass 1: stage report JSON + MD without secretScanOk=true, scan staged artifacts + server dataRoot.
-                const draftReport = { ...reportState };
-                delete draftReport.secretScanOk;
-                await fs.writeFile(path.join(scanTempDir, 'report.json'), JSON.stringify(draftReport, null, 2), 'utf8');
-                await fs.writeFile(path.join(scanTempDir, 'report.md'), renderMarkdownReport({ ...draftReport, secretScanOk: false }), 'utf8');
+                if (typeof bridgeReceiptText === 'string' && bridgeReceiptText.length > 0) {
+                    try {
+                        JSON.parse(bridgeReceiptText);
+                        await fs.writeFile(
+                            path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.bridgeReceipt),
+                            bridgeReceiptText,
+                            'utf8',
+                        );
+                        collectedCategories.bridgeReceipt = true;
+                    } catch (err) {
+                        collectionErrors.push(`bridgeReceipt: invalid JSON (${err?.message || String(err)})`);
+                        await fs.writeFile(path.join(scanTempDir, 'bridge-receipt-error.txt'), bridgeReceiptText, 'utf8');
+                    }
+                } else {
+                    collectionErrors.push('bridgeReceipt: receipt unavailable');
+                }
 
-                const artifactSecretScan = await scanDirectoryForSecrets(scanTempDir, secretsToScan);
+                // Pass 1: stage draft report JSON + MD without secretScanOk=true, scan staged artifacts + server.tmpDir.
+                const draftReport = { ...reportState, artifactCollectionComplete: false };
+                delete draftReport.secretScanOk;
+                await fs.writeFile(
+                    path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.reportJson),
+                    JSON.stringify(draftReport, null, 2),
+                    'utf8',
+                );
+                collectedCategories.reportJson = true;
+                await fs.writeFile(
+                    path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.reportMd),
+                    renderMarkdownReport({ ...draftReport, secretScanOk: false }),
+                    'utf8',
+                );
+                collectedCategories.reportMd = true;
+
+                const artifactCollectionComplete = Object.values(collectedCategories).every(Boolean)
+                    && collectionErrors.length === 0;
+
+                const artifactSecretScan = await scanDirectoryForSecrets(scanTempDir, secretInventory);
                 const artifactPatternScan = await scanDirectoryForSecretPatterns(scanTempDir);
 
-                // Scan isolated server dataRoot & config for the real GROK_API_KEY (never allowed on disk!).
-                let dataRootSecretScan = { ok: true, scannedFiles: 0, leaks: [] };
-                if (server?.tmpDir && fsSync.existsSync(server.tmpDir) && grokApiKey) {
-                    dataRootSecretScan = await scanDirectoryForSecrets(server.tmpDir, [grokApiKey]);
+                // Scan ALL readable files in server.tmpDir recursively against grokApiKey + ALL standard secret patterns
+                // (with explicit documented exclusion ONLY for disposable WAVE_CREDENTIAL UUID in store.sqlite).
+                let serverTmpScan = { ok: true, scannedFiles: 0, secretLeaks: [], patternHits: [] };
+                if (server?.tmpDir && fsSync.existsSync(server.tmpDir)) {
+                    serverTmpScan = await scanServerTmpDir(server.tmpDir, {
+                        grokApiKey,
+                        disposableCredentials,
+                        otherSecrets,
+                    });
                 }
 
-                const allScansClean = artifactSecretScan.ok
-                    && artifactPatternScan.ok
-                    && dataRootSecretScan.ok
-                    && artifactSecretScan.scannedFiles >= 2;
+                const scannedArtifacts = Object.fromEntries(
+                    Object.entries(EXPECTED_STAGED_ARTIFACTS).map(([category, filename]) => [
+                        category,
+                        collectedCategories[category] === true && artifactPatternScan.scannedFilePaths.includes(filename),
+                    ]),
+                );
+                const categoriesVerified = Object.keys(EXPECTED_STAGED_ARTIFACTS).filter(
+                    category => scannedArtifacts[category] === true,
+                );
+                const allExpectedArtifactsScanned = Object.values(scannedArtifacts).every(Boolean)
+                    && artifactSecretScan.scannedFiles === artifactPatternScan.scannedFiles;
 
-                if (!allScansClean) {
+                // Fail closed on ANY secret or pattern hit, even on an already-failing/cancelled run.
+                if (!artifactSecretScan.ok || !artifactPatternScan.ok || !serverTmpScan.ok) {
                     throw new Error(
                         `Secret scan failed: artifacts=${JSON.stringify(artifactSecretScan.leaks)}, `
-                        + `patterns=${JSON.stringify(artifactPatternScan.hits)}, `
-                        + `dataRoot=${JSON.stringify(dataRootSecretScan.leaks)}`,
+                        + `artifactPatterns=${JSON.stringify(artifactPatternScan.hits)}, `
+                        + `serverTmpSecrets=${JSON.stringify(serverTmpScan.secretLeaks)}, `
+                        + `serverTmpPatterns=${JSON.stringify(serverTmpScan.patternHits)}`,
                     );
                 }
 
-                // ONLY set secretScanOk = true AFTER all scans complete with 0 hits!
-                secretScanOk = true;
-                const finalReport = { ...draftReport, secretScanOk: true };
-                const finalJson = JSON.stringify(finalReport, null, 2);
-                const finalMd = renderMarkdownReport(finalReport);
+                // For a passing run, REQUIRE complete artifact collection & full scan coverage (never silently ignore!).
+                if (reportState.passed === true) {
+                    assert.equal(
+                        artifactCollectionComplete,
+                        true,
+                        `Passing run requires complete artifact collection; errors=${JSON.stringify(collectionErrors)}, collected=${JSON.stringify(collectedCategories)}`,
+                    );
+                    assert.equal(
+                        allExpectedArtifactsScanned,
+                        true,
+                        `Passing run requires every expected staged artifact to be scanned; scannedArtifacts=${JSON.stringify(scannedArtifacts)}`,
+                    );
+                    assert.ok(
+                        serverTmpScan.scannedFiles >= 1,
+                        `Expected serverTmpFilesScanned >= 1, got ${serverTmpScan.scannedFiles}`,
+                    );
+                }
 
-                // Pass 2: verify finalized report files themselves before atomic publication.
-                await fs.writeFile(path.join(scanTempDir, 'report.json'), finalJson, 'utf8');
-                await fs.writeFile(path.join(scanTempDir, 'report.md'), finalMd, 'utf8');
-                const finalScan = await scanDirectoryForSecrets(scanTempDir, secretsToScan);
-                const finalPatternScan = await scanDirectoryForSecretPatterns(scanTempDir);
-                assert.equal(finalScan.ok && finalPatternScan.ok, true, 'Finalized report failed secret scan');
+                // ONLY set secretScanOk = true AFTER:
+                // 1) All expected artifact categories were collected (artifactCollectionComplete === true),
+                // 2) Zero hits across staged artifacts AND server.tmpDir,
+                // 3) Finalized report JSON & Markdown are re-scanned right before atomic rename!
+                if (artifactCollectionComplete && allExpectedArtifactsScanned && serverTmpScan.scannedFiles >= 1) {
+                    const scanCoverage = {
+                        stagedArtifactsScanned: artifactSecretScan.scannedFiles,
+                        serverTmpFilesScanned: serverTmpScan.scannedFiles,
+                        categoriesVerified,
+                        scannedArtifacts,
+                        finalizedReportRescanned: true,
+                    };
+                    const finalReport = {
+                        ...draftReport,
+                        artifactCollectionComplete: true,
+                        secretScanOk: true,
+                        scanCoverage,
+                    };
+                    const finalJson = `${JSON.stringify(finalReport, null, 2)}\n`;
+                    const finalMd = renderMarkdownReport(finalReport);
 
-                const reportTarget = process.env.ITEM23_LIVE_REPORT?.trim();
-                if (reportTarget && secretScanOk === true) {
-                    const resolvedJsonPath = path.resolve(reportTarget);
-                    const resolvedMdPath = siblingMarkdownPath(resolvedJsonPath);
-                    await writeFileAtomic(resolvedJsonPath, finalJson + '\n');
-                    await writeFileAtomic(resolvedMdPath, finalMd);
+                    // Pass 2: verify the FINAL serialized JSON and Markdown bytes right before atomic rename.
+                    const finalJsonBufferScan = scanBufferForSecretsAndPatterns(finalJson, secretInventory, 'final-report.json');
+                    const finalMdBufferScan = scanBufferForSecretsAndPatterns(finalMd, secretInventory, 'final-report.md');
+                    await fs.writeFile(path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.reportJson), finalJson, 'utf8');
+                    await fs.writeFile(path.join(scanTempDir, EXPECTED_STAGED_ARTIFACTS.reportMd), finalMd, 'utf8');
+                    const finalDirSecretScan = await scanDirectoryForSecrets(scanTempDir, secretInventory);
+                    const finalDirPatternScan = await scanDirectoryForSecretPatterns(scanTempDir);
+
+                    assert.equal(
+                        finalJsonBufferScan.ok && finalMdBufferScan.ok && finalDirSecretScan.ok && finalDirPatternScan.ok,
+                        true,
+                        `Finalized report failed secret scan: json=${JSON.stringify(finalJsonBufferScan)}, md=${JSON.stringify(finalMdBufferScan)}, dirSecrets=${JSON.stringify(finalDirSecretScan.leaks)}, dirPatterns=${JSON.stringify(finalDirPatternScan.hits)}`,
+                    );
+
+                    secretScanOk = true;
+
+                    const reportTarget = process.env.ITEM23_LIVE_REPORT?.trim();
+                    if (reportTarget && secretScanOk === true) {
+                        const resolvedJsonPath = path.resolve(reportTarget);
+                        const resolvedMdPath = siblingMarkdownPath(resolvedJsonPath);
+                        await writeFileAtomic(resolvedJsonPath, finalJson);
+                        await writeFileAtomic(resolvedMdPath, finalMd);
+                    }
                 }
             } finally {
                 await fs.rm(scanTempDir, { recursive: true, force: true }).catch(() => {});

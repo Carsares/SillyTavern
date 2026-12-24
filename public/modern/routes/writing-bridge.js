@@ -142,7 +142,8 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         pendingChanged?.();
     }
 
-    async function refreshModernLibrary() {
+    async function refreshModernLibrary(generation = runGeneration) {
+        const gen = generation;
         if (typeof refreshLibrary === 'function') {
             await refreshLibrary();
             return;
@@ -151,7 +152,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         const sameAccount = () => !account || account === ctx.state?.me?.handle;
         if (typeof ctx.writing?.extractLibrary === 'function') {
             const latest = await ctx.writing.extractLibrary();
-            if (!sameAccount()) return;
+            if (gen !== runGeneration || !sameAccount()) return;
             Object.assign(ctx.state, {
                 characters: [...latest.characters],
                 worldbooks: [...latest.worldbooks],
@@ -245,7 +246,7 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
         let displayReceipt = receipt;
         let refreshFailed = false;
         try {
-            await refreshModernLibrary();
+            await refreshModernLibrary(generation);
         } catch {
             refreshFailed = true;
         }
@@ -304,8 +305,13 @@ export function createBridge({ ctx, find, view, startDraft, onImported = undefin
             pendingChanged?.();
             state.status = '';
             state.error = describeBridgeError(error);
-            // Enable read-only receipt recovery on lost-response network/timeout/5xx failures.
-            if (error?.networkError || (typeof error?.status === 'number' && error.status >= 500)) {
+            // Enable read-only receipt recovery on lost-response network/timeout/408/5xx/unusable-2xx failures.
+            if (
+                error?.networkError
+                || error?.uncertainCommit
+                || error?.status === 408
+                || (typeof error?.status === 'number' && error.status >= 500)
+            ) {
                 state.recoverableClientRequestId = clientRequestId;
                 state.pendingClientRequestId = clientRequestId;
             } else {

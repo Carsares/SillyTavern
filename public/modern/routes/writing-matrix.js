@@ -64,6 +64,8 @@ export function createMatrix({
     let lastBranchKey = '';
     let sessionToken = 0;
     let viewsDirty = false;
+    let controlsDirty = false;
+    let connectionsDirty = false;
     let boundPanel = null;
     let panelToggleHandler = null;
     let boundSourcesPanel = null;
@@ -97,10 +99,22 @@ export function createMatrix({
     }
 
     function flushIfVisible() {
-        if (!work || !viewsDirty || !isPanelVisible()) return;
-        renderMatrixViews();
-        showPreview();
-        updateControls();
+        if (!work || !isPanelVisible()) return;
+        if (!viewsDirty && !controlsDirty && !connectionsDirty) return;
+        const needViews = viewsDirty;
+        const needConnections = connectionsDirty;
+        const needControls = controlsDirty;
+        viewsDirty = false;
+        connectionsDirty = false;
+        controlsDirty = false;
+        if (needConnections) syncConnectionsDom();
+        if (needViews) renderMatrixViews();
+        if (needControls || needViews || needConnections) {
+            showError(errorMessage);
+            showPreview();
+            showResults();
+            updateControls();
+        }
     }
 
     function bindPanel() {
@@ -185,6 +199,10 @@ export function createMatrix({
 
     function showError(message) {
         errorMessage = message || '';
+        if (!isPanelVisible()) {
+            controlsDirty = true;
+            return;
+        }
         const el = part('error');
         if (el) {
             el.innerHTML = errorMessage
@@ -194,6 +212,10 @@ export function createMatrix({
     }
 
     function showPreview() {
+        if (!isPanelVisible()) {
+            controlsDirty = true;
+            return;
+        }
         const el = part('preview');
         if (!el) return;
         el.hidden = !preview;
@@ -201,6 +223,10 @@ export function createMatrix({
     }
 
     function showResults() {
+        if (!isPanelVisible()) {
+            controlsDirty = true;
+            return;
+        }
         const el = part('results');
         if (!el) return;
         const result = !active() && run?.result ? run.result : null;
@@ -209,6 +235,10 @@ export function createMatrix({
 
     function updateControls() {
         if (!work) return;
+        if (!isPanelVisible()) {
+            controlsDirty = true;
+            return;
+        }
         const busy = active();
         const reason = busy ? '' : blockReason();
 
@@ -298,13 +328,17 @@ export function createMatrix({
         abortRun(true);
         preview = null;
         notice = message;
+        errorMessage = '';
+        if (!isPanelVisible()) {
+            controlsDirty = true;
+            return;
+        }
         showError('');
         showPreview();
         showResults();
     }
 
-    function showConnections() {
-        if (!work) return;
+    function syncConnectionsDom() {
         const connEl = field('connection');
         if (connEl) {
             connEl.innerHTML = renderDirectorConnections(
@@ -314,6 +348,17 @@ export function createMatrix({
             );
             connEl.value = connectionId;
         }
+    }
+
+    function showConnections() {
+        if (!work) return;
+        if (!isPanelVisible()) {
+            connectionsDirty = true;
+            controlsDirty = true;
+            return;
+        }
+        connectionsDirty = false;
+        syncConnectionsDom();
         updateControls();
     }
 
@@ -330,7 +375,7 @@ export function createMatrix({
             loadedActors = Array.isArray(actors) ? actors : [];
             if (!isPanelVisible()) {
                 viewsDirty = true;
-                updateControls();
+                controlsDirty = true;
                 return;
             }
             renderMatrixViews();
@@ -360,22 +405,36 @@ export function createMatrix({
         }
         if (!work) {
             viewsDirty = false;
-            updateControls();
+            controlsDirty = false;
+            connectionsDirty = false;
+            if (isPanelVisible()) updateControls();
             return;
         }
         if (run && active() && isStale(run)) {
             abortRun(true);
             notice = '作品内容或分支已变动，已停止并丢弃过时的跨场体检。';
-            showError('');
-            showResults();
+            errorMessage = '';
+            if (isPanelVisible()) {
+                showError('');
+                showResults();
+            } else {
+                controlsDirty = true;
+            }
         }
         if (!isPanelVisible()) {
             viewsDirty = true;
-            updateControls();
+            controlsDirty = true;
             return;
         }
+        if (connectionsDirty) {
+            connectionsDirty = false;
+            syncConnectionsDom();
+        }
+        controlsDirty = false;
         renderMatrixViews();
+        showError(errorMessage);
         showPreview();
+        showResults();
         updateControls();
     }
 
@@ -385,6 +444,8 @@ export function createMatrix({
         unbindPanel();
         if (!work) {
             viewsDirty = false;
+            controlsDirty = false;
+            connectionsDirty = false;
             return;
         }
         bindPanel();
@@ -407,11 +468,16 @@ export function createMatrix({
         staticFindings = [];
         preview = null;
         notice = '';
+        errorMessage = '';
         lastBranchKey = '';
         viewsDirty = false;
-        showError('');
-        showPreview();
-        showResults();
+        controlsDirty = false;
+        connectionsDirty = false;
+        if (isPanelVisible()) {
+            showError('');
+            showPreview();
+            showResults();
+        }
     }
 
     function dispose() {

@@ -168,16 +168,38 @@ async function bridgeRequest(url, { method = 'POST', headers = {}, body = undefi
     } catch (error) {
         if (error?.name === 'AbortError') throw error;
         throw createBridgeClientError(
-            error?.name === 'TimeoutError' ? '等待服务器响应超时。' : '网络连接中断，无法确认服务器处理状态。',
+            error?.name === 'TimeoutError'
+                ? '等待服务器响应超时，无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。'
+                : '网络连接中断，无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。',
             {
                 cause: error,
                 networkError: true,
+                uncertainCommit: true,
                 code: error?.name === 'TimeoutError' ? 'timeout' : 'network-error',
             },
         );
     }
 
-    const text = await response.text();
+    let text;
+    try {
+        text = await response.text();
+    } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') {
+            if (error?.name === 'AbortError') throw error;
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            abortErr.cause = error;
+            throw abortErr;
+        }
+        throw createBridgeClientError('读取服务器响应时连接中断，无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。', {
+            cause: error,
+            networkError: true,
+            uncertainCommit: true,
+            status: response.status,
+            code: 'response-read-error',
+        });
+    }
+
     const problem = parseErrorBody(text);
 
     if (response.status === 403 && needsCsrf && retry && (!problem?.code || !NON_RETRYABLE_403_CODES.has(problem.code))) {
@@ -186,27 +208,44 @@ async function bridgeRequest(url, { method = 'POST', headers = {}, body = undefi
     }
 
     if (!response.ok) {
+        const isTimeout = response.status === 408;
+        const isUncertain = isTimeout || response.status >= 500;
+        const defaultMsg = isTimeout
+            ? '等待服务器响应超时（HTTP 408），无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。'
+            : `桥接请求失败（HTTP ${response.status}）。`;
         throw createBridgeClientError(
-            problem?.message || `桥接请求失败（HTTP ${response.status}）。`,
+            problem?.message || defaultMsg,
             {
                 status: response.status,
-                code: problem?.code || '',
+                code: problem?.code || (isTimeout ? 'request-timeout' : ''),
                 details: problem?.details,
                 body: text.slice(0, 2000),
+                ...(isUncertain ? { uncertainCommit: true } : {}),
             },
         );
     }
 
-    if (!text) return null;
+    let parsed;
     try {
-        return JSON.parse(text);
-    } catch {
-        throw createBridgeClientError('服务器未返回有效的 JSON 响应。', {
+        parsed = text ? JSON.parse(text) : null;
+    } catch (error) {
+        throw createBridgeClientError('服务器返回了无法解析的响应内容，无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。', {
+            cause: error,
+            uncertainCommit: true,
             status: response.status,
-            code: 'invalid-response-json',
+            code: 'invalid-response-body',
             body: text.slice(0, 500),
         });
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw createBridgeClientError('服务器返回了不完整的响应内容，无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。', {
+            uncertainCommit: true,
+            status: response.status,
+            code: 'invalid-response-body',
+            body: text.slice(0, 500),
+        });
+    }
+    return parsed;
 }
 
 function resolveRawPayloadSize(file) {
@@ -389,12 +428,15 @@ export function describeBridgeError(error) {
     if (error.status === 401) return '请先登录后再使用跨站素材包导入。';
     if (error.status === 403) return '当前会话或来源无权访问桥接导入接口。';
     if (error.status === 404) return '尚未确认该次导入回执（未找到已落盘回执），请先核对酒馆库或稍后重试「检查导入结果」，不要直接新建重复提交。';
+    if (error.status === 408) return '等待服务器响应超时（HTTP 408），无法确认是否已入库，请点击「检查导入结果」核对，不要重复提交。';
     if (error.status === 409) return '预检结果已过时或目标目录已变化，请重新预检后再提交。';
     if (error.status === 413) return '文件超过 16 MiB 上限，无法导入。';
     if (error.status === 415) return '仅支持未压缩的 JSON 素材包文件。';
     if (error.status === 422) return '素材包校验未通过，请检查封包格式或未解决的冲突与受阻条目。';
     if (error.status === 429) return '桥接导入请求过于频繁，请稍后再试。';
-    if (error.networkError || error instanceof TypeError) return '网络连接中断，无法确认是否已入库，可点击「检查导入结果」核对。';
+    if (error.uncertainCommit || error.networkError || error instanceof TypeError) {
+        return '响应状态未确认，无法确定是否已入库，请点击「检查导入结果」核对，不要重复提交。';
+    }
     if (error.status) return `桥接导入失败（HTTP ${error.status}）。`;
     return String(error.message || '桥接导入失败。');
 }

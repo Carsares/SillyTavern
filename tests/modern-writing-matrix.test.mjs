@@ -1158,12 +1158,108 @@ test('M2: empty-ID adaptations dedup by fact reference preserving peer info and 
     assert.ok(matrix.overview.anomalies.some(a => a.type === 'duplicate_fact_id' && a.factId === 'dup-id'));
 });
 
-test('M1: collapsed panel skips matrix build, static audit, and DOM writes across 100 edits, then renders ONCE on expand with latest text & filters', () => {
+test('M1: collapsed panel skips matrix build, static audit, and ALL DOM writes (containers + controls) across 100 edits, then renders ONCE on expand with latest text & filters', () => {
     let buildCalls = 0;
     let auditCalls = 0;
-    let domWrites = 0;
+    let totalDomWrites = 0;
 
-    const h = createRouteHarness({}, {
+    const ALL_SELECTORS = [
+        '[data-matrix="overview"]',
+        '[data-matrix="grid"]',
+        '[data-matrix="static"]',
+        '[data-matrix="results"]',
+        '[data-matrix="error"]',
+        '[data-matrix="preview"]',
+        '[data-matrix="status"]',
+        '[data-matrix="hint"]',
+        '[data-matrix-field="actor"]',
+        '[data-matrix-field="scene"]',
+        '[data-matrix-field="connection"]',
+        '[data-matrix-action="audit"]',
+        '[data-matrix-action="stop"]',
+        '[data-matrix-action="resume"]',
+        '[data-matrix-action="clear"]',
+    ];
+
+    function instrumentNode(el) {
+        for (const prop of ['innerHTML', 'textContent', 'disabled', 'hidden', 'value']) {
+            let current = el[prop];
+            Object.defineProperty(el, prop, {
+                get() { return current; },
+                set(next) {
+                    totalDomWrites++;
+                    current = next;
+                },
+                configurable: true,
+            });
+        }
+        el.classList = {
+            toggle() { totalDomWrites++; },
+            add() { totalDomWrites++; },
+            remove() { totalDomWrites++; },
+        };
+    }
+
+    // Build harness manually so nodes are instrumented BEFORE open() runs!
+    const controls = new Map();
+    const makeEl = (extra = {}) => {
+        const listeners = new Map();
+        const node = {
+            value: '',
+            textContent: '',
+            innerHTML: '',
+            hidden: false,
+            disabled: false,
+            open: false,
+            dataset: {},
+            classList: { toggle() {}, add() {}, remove() {} },
+            addEventListener(type, fn) {
+                let set = listeners.get(type);
+                if (!set) { set = new Set(); listeners.set(type, set); }
+                set.add(fn);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            dispatchEvent(type) {
+                for (const fn of [...(listeners.get(type) || [])]) fn({ type, target: this });
+            },
+            ...extra,
+        };
+        return node;
+    };
+    const find = selector => {
+        if (!controls.has(selector)) {
+            const node = makeEl(selector === '[data-matrix="panel"]' ? { open: false } : {});
+            if (ALL_SELECTORS.includes(selector)) instrumentNode(node);
+            controls.set(selector, node);
+        }
+        return controls.get(selector);
+    };
+    // Pre-create & instrument all nodes before open()
+    for (const sel of ALL_SELECTORS) find(sel);
+
+    const draft = {
+        id: 'work-1',
+        title: '雾港旧案',
+        contentRevision: 5,
+        connectionId: 'conn-review',
+        characters: makeActors(),
+        writing: makeBaseWriting(),
+    };
+    const view = {
+        draft,
+        connections: [{ id: 'conn-review', name: '审稿连接', revision: 1 }],
+        busy: '',
+        dirty: false,
+        conflict: false,
+    };
+    let edits = 0;
+    const matrixRoute = createMatrix({
+        find,
+        view,
+        api: { createTask() { throw new Error('unexpected'); } },
+        getEdits: () => edits,
         buildMatrix(writing, actors) {
             buildCalls++;
             return buildKnowledgeMatrix(writing, actors);
@@ -1172,79 +1268,87 @@ test('M1: collapsed panel skips matrix build, static audit, and DOM writes acros
             auditCalls++;
             return runDeterministicContinuityAudit(writing, actors);
         },
-    }, { panelOpen: false });
+    });
 
-    // Instrument innerHTML write counters on matrix view containers
-    for (const sel of ['[data-matrix="overview"]', '[data-matrix="grid"]', '[data-matrix="static"]', '[data-matrix-field="actor"]', '[data-matrix-field="scene"]']) {
-        const el = h.find(sel);
-        let value = el.innerHTML;
-        Object.defineProperty(el, 'innerHTML', {
-            get() { return value; },
-            set(next) {
-                domWrites++;
-                value = next;
-            },
-            configurable: true,
-        });
-    }
-
-    // Panel started collapsed -> open() must NOT have built matrix or run static audit
+    // Panel started collapsed -> open() must NOT build matrix, run static audit, or write ANY DOM node!
+    matrixRoute.open();
     assert.equal(buildCalls, 0);
     assert.equal(auditCalls, 0);
-    assert.equal(domWrites, 0);
+    assert.equal(totalDomWrites, 0);
 
     // Simulate 100 consecutive text edits + refresh() while collapsed
     const baseBuild = buildCalls;
     const baseAudit = auditCalls;
-    const baseDomWrites = domWrites;
+    const baseDomWrites = totalDomWrites;
     for (let i = 1; i <= 100; i++) {
-        h.draft.writing.scenes[0].text = `草稿迭代第 ${i} 版，林舟在码头等待沈遥。`;
-        h.edits = i;
-        h.matrixRoute.refresh();
+        draft.writing.scenes[0].text = `草稿迭代第 ${i} 版，林舟在码头等待沈遥。`;
+        edits = i;
+        matrixRoute.refresh();
     }
     assert.equal(buildCalls - baseBuild, 0);
     assert.equal(auditCalls - baseAudit, 0);
-    assert.equal(domWrites - baseDomWrites, 0);
+    assert.equal(totalDomWrites - baseDomWrites, 0);
 
-    // Change filter while collapsed -> still no build/DOM writes
-    h.matrixRoute.handleChange({ dataset: { matrixField: 'actor' }, value: 'lin' });
+    // Change filter & connection while collapsed -> still ZERO builds and ZERO DOM writes
+    matrixRoute.handleChange({ dataset: { matrixField: 'actor' }, value: 'lin' });
+    matrixRoute.handleChange({ dataset: { matrixField: 'connection' }, value: 'conn-review' });
     assert.equal(buildCalls, 0);
     assert.equal(auditCalls, 0);
-    assert.equal(domWrites, 0);
+    assert.equal(totalDomWrites, 0);
 
-    // Expand panel via open = true + toggle -> renders EXACTLY ONCE with latest text & filter!
-    const panel = h.find('[data-matrix="panel"]');
+    // Expand panel via open = true + toggle -> renders EXACTLY ONCE with latest text, connections, filter, and controls!
+    const panel = find('[data-matrix="panel"]');
     panel.open = true;
     panel.dispatchEvent('toggle');
     assert.equal(buildCalls, 1);
     assert.equal(auditCalls, 1);
-    assert.ok(domWrites > 0);
-    assert.match(h.find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="lin:s1"/);
-    assert.doesNotMatch(h.find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="shen:s1"/);
+    assert.ok(totalDomWrites > 0);
+    assert.match(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="lin:s1"/);
+    assert.doesNotMatch(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="shen:s1"/);
+    assert.match(find('[data-matrix-field="connection"]').innerHTML, /审稿连接/);
     // Static audit reflects latest edit (memory stale because s1 text changed)
-    assert.match(h.find('[data-matrix="static"]').innerHTML, /场景记忆已过期/);
+    assert.match(find('[data-matrix="static"]').innerHTML, /场景记忆已过期/);
 
-    // Close and re-open without edits -> zero redundant rebuilds!
-    const writesAfterExpand = domWrites;
+    // Close and re-open without edits -> zero redundant rebuilds and zero DOM writes!
+    const writesAfterExpand = totalDomWrites;
     panel.open = false;
     panel.dispatchEvent('toggle');
     panel.open = true;
     panel.dispatchEvent('toggle');
     assert.equal(buildCalls, 1);
     assert.equal(auditCalls, 1);
-    assert.equal(domWrites, writesAfterExpand);
+    assert.equal(totalDomWrites, writesAfterExpand);
 });
 
 test('M1: collapsed edge cases — branch switch, stale-run abort, late async actors, hidden tab panel, and zero listener leaks', async () => {
     let buildCalls = 0;
     let auditCalls = 0;
+    let totalDomWrites = 0;
     let resolveActors;
     const actorsPromise = new Promise(resolve => { resolveActors = resolve; });
 
+    const INSTRUMENTED = new Set([
+        '[data-matrix="overview"]',
+        '[data-matrix="grid"]',
+        '[data-matrix="static"]',
+        '[data-matrix="results"]',
+        '[data-matrix="error"]',
+        '[data-matrix="preview"]',
+        '[data-matrix="status"]',
+        '[data-matrix="hint"]',
+        '[data-matrix-field="actor"]',
+        '[data-matrix-field="scene"]',
+        '[data-matrix-field="connection"]',
+        '[data-matrix-action="audit"]',
+        '[data-matrix-action="stop"]',
+        '[data-matrix-action="resume"]',
+        '[data-matrix-action="clear"]',
+    ]);
+
     const controls = new Map();
-    const makeEl = (extra = {}) => {
+    const makeEl = (extra = {}, instrumented = false) => {
         const listeners = new Map();
-        return {
+        const node = {
             value: '',
             textContent: '',
             innerHTML: '',
@@ -1252,7 +1356,7 @@ test('M1: collapsed edge cases — branch switch, stale-run abort, late async ac
             disabled: false,
             open: false,
             dataset: {},
-            classList: { toggle() {} },
+            classList: { toggle() {}, add() {}, remove() {} },
             addEventListener(type, fn) {
                 let set = listeners.get(type);
                 if (!set) { set = new Set(); listeners.set(type, set); }
@@ -1269,9 +1373,28 @@ test('M1: collapsed edge cases — branch switch, stale-run abort, late async ac
             },
             ...extra,
         };
+        if (instrumented) {
+            for (const prop of ['innerHTML', 'textContent', 'disabled', 'hidden', 'value']) {
+                let current = node[prop];
+                Object.defineProperty(node, prop, {
+                    get() { return current; },
+                    set(next) {
+                        totalDomWrites++;
+                        current = next;
+                    },
+                    configurable: true,
+                });
+            }
+            node.classList = {
+                toggle() { totalDomWrites++; },
+                add() { totalDomWrites++; },
+                remove() { totalDomWrites++; },
+            };
+        }
+        return node;
     };
     const find = selector => {
-        if (!controls.has(selector)) controls.set(selector, makeEl());
+        if (!controls.has(selector)) controls.set(selector, makeEl({}, INSTRUMENTED.has(selector)));
         return controls.get(selector);
     };
 
@@ -1320,18 +1443,20 @@ test('M1: collapsed edge cases — branch switch, stale-run abort, late async ac
     const panel = find('[data-matrix="panel"]');
     const sourcesPanel = find('#writing-panel-sources');
 
-    // Open while collapsed
+    // Open while collapsed -> ZERO builds, ZERO DOM writes
     matrixRoute.open();
     assert.equal(panel.listenerCount('toggle'), 1);
     assert.equal(buildCalls, 0);
     assert.equal(auditCalls, 0);
+    assert.equal(totalDomWrites, 0);
 
-    // Late async actor arrival while collapsed -> MUST NOT build or write DOM!
+    // Late async actor arrival while collapsed -> MUST NOT build or write ANY DOM node (containers or controls)!
     resolveActors(makeActors());
     await actorsPromise;
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(buildCalls, 0);
     assert.equal(auditCalls, 0);
+    assert.equal(totalDomWrites, 0);
     assert.equal(find('[data-matrix="grid"]').innerHTML, '');
 
     // Expand -> immediately shows loaded actors with EXACTLY ONE build!
@@ -1341,37 +1466,44 @@ test('M1: collapsed edge cases — branch switch, stale-run abort, late async ac
     assert.equal(auditCalls, 1);
     assert.match(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="lin:s1"/);
 
-    // Start audit, then collapse panel & edit text -> stale run MUST still abort while collapsed!
+    // Start audit, then collapse panel & edit text -> stale run MUST still abort while collapsed with ZERO DOM writes!
     const runPromise = matrixRoute.handleAction('audit');
     assert.equal(matrixRoute.active, true);
     panel.open = false;
     panel.dispatchEvent('toggle');
+    const writesBeforeCollapsedEdit = totalDomWrites;
     edits += 1;
     matrixRoute.refresh();
     assert.equal(matrixRoute.active, false);
     assert.equal(stopCount, 1);
     assert.equal(buildCalls, 1);
+    assert.equal(totalDomWrites - writesBeforeCollapsedEdit, 0);
     resolveRun(JSON.stringify({ status: 'pass', findings: [] }));
     await runPromise;
+    assert.equal(totalDomWrites - writesBeforeCollapsedEdit, 0);
 
-    // Branch switch while collapsed -> resets filters, clears state, does NOT rebuild until expanded
+    // Branch switch while collapsed -> resets filters, clears state, ZERO DOM writes until expanded!
+    const writesBeforeBranchSwitch = totalDomWrites;
     matrixRoute.handleChange({ dataset: { matrixField: 'actor' }, value: 'lin' });
     draft.writing.timeline.id = 'alt-branch';
     matrixRoute.refresh();
     assert.equal(buildCalls, 1);
-    assert.match(find('[data-matrix="status"]').textContent, /故事线或作品已切换/);
+    assert.equal(totalDomWrites - writesBeforeBranchSwitch, 0);
 
-    // Expand -> rebuilds once for new branch with cleared filter (all 3 actors visible)
+    // Expand -> rebuilds once for new branch with cleared filter (all 3 actors visible) AND flushes branch notice!
     panel.open = true;
     panel.dispatchEvent('toggle');
     assert.equal(buildCalls, 2);
+    assert.match(find('[data-matrix="status"]').textContent, /故事线或作品已切换/);
     assert.match(find('[data-matrix="grid"]').innerHTML, /data-matrix-cell="shen:s1"/);
 
-    // Tab switch hides #writing-panel-sources even though details.open === true -> skips rebuilds while hidden
+    // Tab switch hides #writing-panel-sources even though details.open === true -> skips rebuilds & DOM writes while hidden
     sourcesPanel.hidden = true;
+    const writesBeforeHiddenTab = totalDomWrites;
     draft.writing.scenes[0].text = '隐藏页签期间的新文本';
     matrixRoute.refresh();
     assert.equal(buildCalls, 2);
+    assert.equal(totalDomWrites - writesBeforeHiddenTab, 0);
 
     // Switching back to #writing-panel-sources (hidden = false) + refresh() renders ONCE
     sourcesPanel.hidden = false;

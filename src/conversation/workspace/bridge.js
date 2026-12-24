@@ -75,7 +75,17 @@ const ALLOWED_OPTIONS_PAYLOAD_KEYS = new Set(['decisions', 'options']);
 const ALLOWED_JOURNAL_STATES = new Set(['staging', 'committing', 'committed']);
 const ALLOWED_JOURNAL_KEYS = new Set(['schemaVersion', 'txId', 'clientRequestId', 'createdAt', 'state', 'files', 'receipt']);
 const ALLOWED_JOURNAL_FILE_KEYS = new Set(['kind', 'id', 'stagedRelPath', 'finalRelPath', 'sha256', 'bytesLength', 'stagedDev', 'stagedIno']);
-const ALLOWED_RECEIPT_RECORD_KEYS = new Set(['schemaVersion', 'receiptId', 'clientRequestId', 'committedAt', 'sessionBinding', 'planDigest', 'response']);
+const ALLOWED_RECEIPT_RECORD_KEYS = new Set([
+    'schemaVersion',
+    'receiptId',
+    'clientRequestId',
+    'committedAt',
+    'sessionBinding',
+    'planDigest',
+    'tokenHash',
+    'submittedFingerprint',
+    'response',
+]);
 const ALLOWED_RECEIPT_RESPONSE_KEYS = new Set([
     'schemaVersion',
     'receiptId',
@@ -1680,6 +1690,10 @@ export function validateBridgeBundle(rawBytes, params = {}) {
 function scanUserLibrary(directories) {
     const charactersDir = directories.characters;
     const worldsDir = directories.worlds;
+    if (typeof directories.root === 'string' && path.isAbsolute(directories.root)) {
+        if (charactersDir) assertRealControlledDir(directories.root, charactersDir, { allowMissing: true });
+        if (worldsDir) assertRealControlledDir(directories.root, worldsDir, { allowMissing: true });
+    }
 
     const existingCharacters = new Map();
     const characterEntries = [];
@@ -1752,6 +1766,10 @@ function scanUserLibrary(directories) {
  * Compute lightweight snapshot hash for fast pre-commit re-verification.
  */
 function computeDirectorySnapshotHash(directories) {
+    if (typeof directories.root === 'string' && path.isAbsolute(directories.root)) {
+        if (directories.characters) assertRealControlledDir(directories.root, directories.characters, { allowMissing: true });
+        if (directories.worlds) assertRealControlledDir(directories.root, directories.worlds, { allowMissing: true });
+    }
     const readDirSummary = (dir, ext) => {
         if (!dir || !fs.existsSync(dir)) return [];
         const result = [];
@@ -2300,6 +2318,132 @@ function isSafePathInside(parentDir, targetPath) {
     return resolvedTarget === resolvedParent || resolvedTarget.startsWith(resolvedParent + path.sep);
 }
 
+/**
+ * Enforce that `rootDir` is a real non-symlink directory and that every path segment
+ * from `rootDir` down to `targetDir` is a real non-symlink directory contained within `realpath(rootDir)`.
+ *
+ * @param {string} rootDir
+ * @param {string} targetDir
+ * @param {{ createIfMissing?: boolean, allowMissing?: boolean }} [options]
+ * @returns {{ exists: boolean, resolvedPath: string, realRoot: string, realPath: string | null }}
+ */
+export function assertRealControlledDir(rootDir, targetDir, { createIfMissing = false, allowMissing = false } = {}) {
+    if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir)) {
+        throw new BridgeError(500, 'invalid-controlled-dir', '用户数据根目录必须为绝对路径。');
+    }
+    if (typeof targetDir !== 'string' || !targetDir) {
+        throw new BridgeError(500, 'invalid-controlled-dir', '受控目标目录无效。');
+    }
+
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(targetDir);
+
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(resolvedRoot);
+    } catch (err) {
+        if (err && err.code === 'ENOENT') {
+            throw new BridgeError(500, 'bridge-root-missing', '用户数据根目录不存在。');
+        }
+        throw new BridgeError(500, 'bridge-dir-check-failed', '无法校验用户数据根目录。');
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new BridgeError(409, 'bridge-symlink-rejected', '用户数据根目录必须为真实目录，禁止符号链接。');
+    }
+
+    let realRoot;
+    try {
+        realRoot = fs.realpathSync(resolvedRoot);
+    } catch {
+        throw new BridgeError(500, 'bridge-dir-check-failed', '无法解析用户数据根目录真实路径。');
+    }
+
+    if (!isSafePathInside(resolvedRoot, resolvedTarget)) {
+        throw new BridgeError(409, 'bridge-symlink-rejected', '目标目录不在受控用户根目录内。');
+    }
+
+    const rel = path.relative(resolvedRoot, resolvedTarget);
+    if (rel !== '') {
+        const segments = rel.split(path.sep);
+        let cur = resolvedRoot;
+        for (const seg of segments) {
+            if (!seg || seg === '.' || seg === '..') {
+                throw new BridgeError(409, 'bridge-symlink-rejected', '受控目录包含非法路径段。');
+            }
+            cur = path.join(cur, seg);
+            let st;
+            try {
+                st = fs.lstatSync(cur);
+            } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                    if (createIfMissing) {
+                        try {
+                            fs.mkdirSync(cur, { mode: 0o700 });
+                            fsyncDirBestEffort(path.dirname(cur));
+                        } catch (mkdirErr) {
+                            if (!mkdirErr || mkdirErr.code !== 'EEXIST') {
+                                throw new BridgeError(500, 'bridge-dir-create-failed', '创建受控目录失败。');
+                            }
+                        }
+                        try {
+                            st = fs.lstatSync(cur);
+                        } catch {
+                            throw new BridgeError(500, 'bridge-dir-check-failed', '创建受控目录后校验失败。');
+                        }
+                        if (st.isSymbolicLink() || !st.isDirectory()) {
+                            throw new BridgeError(409, 'bridge-symlink-rejected', '受控目录路径包含符号链接或非目录项。');
+                        }
+                        continue;
+                    }
+                    if (allowMissing) {
+                        return { exists: false, resolvedPath: resolvedTarget, realRoot, realPath: null };
+                    }
+                    throw new BridgeError(500, 'bridge-dir-missing', '受控目录不存在。');
+                }
+                throw new BridgeError(500, 'bridge-dir-check-failed', '校验受控目录失败。');
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new BridgeError(409, 'bridge-symlink-rejected', '受控目录路径包含符号链接或非目录项。');
+            }
+        }
+    }
+
+    let realTarget;
+    try {
+        realTarget = fs.realpathSync(resolvedTarget);
+    } catch {
+        throw new BridgeError(500, 'bridge-dir-check-failed', '无法解析受控目录真实路径。');
+    }
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+        throw new BridgeError(409, 'bridge-symlink-rejected', '受控目录真实路径超出用户根目录范围。');
+    }
+
+    return { exists: true, resolvedPath: resolvedTarget, realRoot, realPath: realTarget };
+}
+
+function resolveControlledUserDirectories(rawDirs) {
+    const userRoot = path.resolve(rawDirs.root);
+    const characters = path.resolve(rawDirs.characters ?? path.join(userRoot, 'characters'));
+    const worlds = path.resolve(rawDirs.worlds ?? path.join(userRoot, 'worlds'));
+    assertRealControlledDir(userRoot, characters, { allowMissing: true });
+    assertRealControlledDir(userRoot, worlds, { allowMissing: true });
+    return { root: userRoot, characters, worlds };
+}
+
+function readFileUtf8NoFollowSync(filePath) {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(filePath, flags);
+    try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+            throw Object.assign(new Error('Not a regular file'), { code: 'EINVAL' });
+        }
+        return fs.readFileSync(fd, 'utf8');
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 function isSafeSingleSegment(name) {
     if (typeof name !== 'string' || !name || name.length > 256) return false;
     if (name === '.' || name === '..' || FORBIDDEN_KEYS.has(name)) return false;
@@ -2425,6 +2569,13 @@ function validateSanitizedReceiptRecord(raw) {
     if (typeof raw.committedAt !== 'string' || !ISO_TIMESTAMP_RE.test(raw.committedAt)) return null;
     if (typeof raw.sessionBinding !== 'string' || !SHA256_HEX_RE.test(raw.sessionBinding)) return null;
     if (typeof raw.planDigest !== 'string' || !SHA256_HEX_RE.test(raw.planDigest)) return null;
+    if (raw.tokenHash !== undefined && (typeof raw.tokenHash !== 'string' || !SHA256_HEX_RE.test(raw.tokenHash))) {
+        return null;
+    }
+    if (raw.submittedFingerprint !== undefined
+        && (typeof raw.submittedFingerprint !== 'string' || !SHA256_HEX_RE.test(raw.submittedFingerprint))) {
+        return null;
+    }
 
     const resp = raw.response;
     if (!hasOnlyAllowedKeys(resp, ALLOWED_RECEIPT_RESPONSE_KEYS)) return null;
@@ -2457,13 +2608,15 @@ function validateSanitizedReceiptRecord(raw) {
     if (!Array.isArray(resp.notices) || resp.notices.length > 64) return null;
     if (!resp.notices.every(isAllowedReceiptNotice)) return null;
 
-    return {
+    const sanitized = {
         schemaVersion: BRIDGE_SCHEMA_VERSION,
         receiptId: raw.receiptId,
         clientRequestId: raw.clientRequestId,
         committedAt: raw.committedAt,
         sessionBinding: raw.sessionBinding,
         planDigest: raw.planDigest,
+        ...(raw.tokenHash !== undefined ? { tokenHash: raw.tokenHash } : {}),
+        ...(raw.submittedFingerprint !== undefined ? { submittedFingerprint: raw.submittedFingerprint } : {}),
         response: {
             schemaVersion: BRIDGE_SCHEMA_VERSION,
             receiptId: resp.receiptId,
@@ -2487,9 +2640,23 @@ function validateSanitizedReceiptRecord(raw) {
             notices: [...resp.notices],
         },
     };
+    return sanitized;
 }
 
-function buildSanitizedReceiptRecord({ receiptId, clientRequestId, committedAt, sessionBinding, planDigest, plan }) {
+function buildSanitizedReceiptRecord({
+    receiptId,
+    clientRequestId,
+    committedAt,
+    sessionBinding,
+    planDigest,
+    tokenHash,
+    submittedFingerprint,
+    plan,
+}) {
+    if (typeof tokenHash !== 'string' || !SHA256_HEX_RE.test(tokenHash)
+        || typeof submittedFingerprint !== 'string' || !SHA256_HEX_RE.test(submittedFingerprint)) {
+        throw new BridgeError(500, 'receipt-allowlist-violation', '生成的回执缺少有效的不可逆指纹。');
+    }
     const notices = sanitizeReceiptNotices(plan.notices);
     const candidate = {
         schemaVersion: BRIDGE_SCHEMA_VERSION,
@@ -2498,6 +2665,8 @@ function buildSanitizedReceiptRecord({ receiptId, clientRequestId, committedAt, 
         committedAt,
         sessionBinding,
         planDigest,
+        tokenHash,
+        submittedFingerprint,
         response: {
             schemaVersion: BRIDGE_SCHEMA_VERSION,
             receiptId,
@@ -2571,11 +2740,226 @@ function receiptsMatchExactly(a, b) {
         && a.committedAt === b.committedAt
         && a.sessionBinding === b.sessionBinding
         && a.planDigest === b.planDigest
+        && a.tokenHash === b.tokenHash
+        && a.submittedFingerprint === b.submittedFingerprint
         && canonicalStringify(a.response) === canonicalStringify(b.response);
 }
 
 /**
+ * Strictly validate a complete v2 staging journal envelope BEFORE branching on committed vs uncommitted recovery.
+ *
+ * @param {unknown} journal
+ * @param {string} expectedTxDirName
+ * @param {string} resolvedRoot
+ * @returns {{ ok: true, journal: any, validReceipt: any | null } | { ok: false, reason: string, warning: string, legacyUncommitted?: boolean }}
+ */
+function validateV2JournalEnvelope(journal, expectedTxDirName, resolvedRoot) {
+    if (!isPlainObject(journal)) {
+        return {
+            ok: false,
+            reason: 'invalid-journal',
+            warning: `Retained ${expectedTxDirName}: journal.json must be a plain object.`,
+        };
+    }
+
+    if (journal.schemaVersion !== BRIDGE_JOURNAL_SCHEMA_VERSION) {
+        if (journal.state === 'committed') {
+            if (journal.receipt === undefined || journal.receipt === null) {
+                return {
+                    ok: false,
+                    reason: 'legacy-committed-missing-receipt',
+                    warning: `Retained ${expectedTxDirName}: legacy committed journal is missing embedded receipt; please inspect manually.`,
+                };
+            }
+            return {
+                ok: false,
+                reason: 'legacy-journal-schema-version',
+                warning: `Retained ${expectedTxDirName}: committed journal does not use schemaVersion ${BRIDGE_JOURNAL_SCHEMA_VERSION}; refusing to persist receipt.`,
+            };
+        }
+        if (journal.state === 'staging' || journal.state === 'committing') {
+            return {
+                ok: false,
+                reason: 'legacy-uncommitted-journal',
+                legacyUncommitted: true,
+                warning: `Retained ${expectedTxDirName}: legacy uncommitted journal lacks v2 hardlink ownership proof; files preserved.`,
+            };
+        }
+        return {
+            ok: false,
+            reason: 'invalid-journal',
+            warning: `Retained ${expectedTxDirName}: journal.json has unsupported schemaVersion or state.`,
+        };
+    }
+
+    if (!hasOnlyAllowedKeys(journal, ALLOWED_JOURNAL_KEYS)) {
+        return {
+            ok: false,
+            reason: 'invalid-journal-keys',
+            warning: `Retained ${expectedTxDirName}: v2 journal contains disallowed top-level fields.`,
+        };
+    }
+
+    if (typeof journal.txId !== 'string' || !TX_ID_RE.test(journal.txId) || expectedTxDirName !== `tx-${journal.txId}`) {
+        return {
+            ok: false,
+            reason: 'journal-txid-mismatch',
+            warning: `Retained ${expectedTxDirName}: journal txId does not match directory name.`,
+        };
+    }
+
+    if (typeof journal.clientRequestId !== 'string' || !CLIENT_REQUEST_ID_RE.test(journal.clientRequestId)) {
+        return {
+            ok: false,
+            reason: 'invalid-journal-metadata',
+            warning: `Retained ${expectedTxDirName}: journal clientRequestId is invalid.`,
+        };
+    }
+
+    if (typeof journal.createdAt !== 'string' || !ISO_TIMESTAMP_RE.test(journal.createdAt)) {
+        return {
+            ok: false,
+            reason: 'invalid-journal-metadata',
+            warning: `Retained ${expectedTxDirName}: journal createdAt timestamp is invalid.`,
+        };
+    }
+
+    if (typeof journal.state !== 'string' || !ALLOWED_JOURNAL_STATES.has(journal.state)) {
+        return {
+            ok: false,
+            reason: 'invalid-journal-state',
+            warning: `Retained ${expectedTxDirName}: journal state is invalid.`,
+        };
+    }
+
+    if (!Array.isArray(journal.files) || journal.files.length > MAX_BOOKS_TOTAL + 1) {
+        return {
+            ok: false,
+            reason: 'invalid-journal-files',
+            warning: `Retained ${expectedTxDirName}: journal.files is not a valid bounded array.`,
+        };
+    }
+
+    const txDir = path.join(resolvedRoot, '.bridge-staging', expectedTxDirName);
+    for (const file of journal.files) {
+        if (!hasOnlyAllowedKeys(file, ALLOWED_JOURNAL_FILE_KEYS)) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry contains disallowed fields.`,
+            };
+        }
+        if (file.kind !== 'character' && file.kind !== 'worldbook') {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid kind.`,
+            };
+        }
+        if (!isSafeReceiptIdValue(file.id)) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid id.`,
+            };
+        }
+        if (typeof file.stagedRelPath !== 'string' || !resolveSafeStagedPath(txDir, file.stagedRelPath)) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid stagedRelPath.`,
+            };
+        }
+        if (typeof file.finalRelPath !== 'string' || !resolveSafeFinalPath(resolvedRoot, file.finalRelPath, file.kind)) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid finalRelPath.`,
+            };
+        }
+        if (typeof file.sha256 !== 'string' || !SHA256_HEX_RE.test(file.sha256)) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid sha256.`,
+            };
+        }
+        if (!Number.isSafeInteger(file.bytesLength) || file.bytesLength < 0) {
+            return {
+                ok: false,
+                reason: 'invalid-journal-file-entry',
+                warning: `Retained ${expectedTxDirName}: journal file entry has invalid bytesLength.`,
+            };
+        }
+        const hasDev = file.stagedDev !== undefined;
+        const hasIno = file.stagedIno !== undefined;
+        if (journal.state === 'committing') {
+            if (typeof file.stagedDev !== 'string' || !DECIMAL_UINT_RE.test(file.stagedDev)
+                || typeof file.stagedIno !== 'string' || !DECIMAL_UINT_RE.test(file.stagedIno)) {
+                return {
+                    ok: false,
+                    reason: 'invalid-journal-file-entry',
+                    warning: `Retained ${expectedTxDirName}: committing journal entry missing valid stagedDev/stagedIno.`,
+                };
+            }
+        } else if (hasDev || hasIno) {
+            if (typeof file.stagedDev !== 'string' || !DECIMAL_UINT_RE.test(file.stagedDev)
+                || typeof file.stagedIno !== 'string' || !DECIMAL_UINT_RE.test(file.stagedIno)) {
+                return {
+                    ok: false,
+                    reason: 'invalid-journal-file-entry',
+                    warning: `Retained ${expectedTxDirName}: journal entry has malformed stagedDev/stagedIno.`,
+                };
+            }
+        }
+    }
+
+    let validReceipt = null;
+    if (journal.state === 'committed') {
+        if (journal.receipt === undefined || journal.receipt === null) {
+            return {
+                ok: false,
+                reason: 'invalid-committed-receipt',
+                warning: `Retained ${expectedTxDirName}: committed v2 journal is missing embedded receipt.`,
+            };
+        }
+        validReceipt = validateSanitizedReceiptRecord(journal.receipt);
+        if (!validReceipt) {
+            return {
+                ok: false,
+                reason: 'invalid-committed-receipt',
+                warning: `Retained ${expectedTxDirName}: committed journal receipt failed allowlist validation.`,
+            };
+        }
+        if (validReceipt.clientRequestId !== journal.clientRequestId
+            || validReceipt.response.clientRequestId !== journal.clientRequestId
+            || validReceipt.receiptId !== validReceipt.response.receiptId) {
+            return {
+                ok: false,
+                reason: 'journal-receipt-mismatch',
+                warning: `Retained ${expectedTxDirName}: committed journal receipt identifiers do not match journal envelope.`,
+            };
+        }
+    } else if (journal.receipt !== undefined) {
+        validReceipt = validateSanitizedReceiptRecord(journal.receipt);
+        if (!validReceipt
+            || validReceipt.clientRequestId !== journal.clientRequestId
+            || validReceipt.response.clientRequestId !== journal.clientRequestId
+            || validReceipt.receiptId !== validReceipt.response.receiptId) {
+            return {
+                ok: false,
+                reason: 'invalid-uncommitted-receipt',
+                warning: `Retained ${expectedTxDirName}: uncommitted journal carries invalid or mismatched receipt.`,
+            };
+        }
+    }
+
+    return { ok: true, journal, validReceipt };
+}
+
+/**
  * Remove a target file ONLY if strict dev/ino hardlink ownership + SHA-256 + controlled parent dir checks ALL pass.
+ * Keeps `targetFd` open across fstat, streaming SHA-256 hash verification, and final pre-unlink lstat check.
  * Never unlinks external files even when they have an identical SHA-256!
  *
  * @param {string} rootDir
@@ -2597,30 +2981,34 @@ function removeOwnedCommittedFile(rootDir, txDir, entry) {
         return { removed: false, reason: 'missing-staged-evidence', preserved: true, needsRetain: true };
     }
 
-    const stagingBase = path.resolve(rootDir, '.bridge-staging');
+    const resolvedRoot = path.resolve(rootDir);
+    const stagingBase = path.resolve(resolvedRoot, '.bridge-staging');
     const resolvedTxDir = path.resolve(txDir);
     if (!isSafePathInside(stagingBase, resolvedTxDir) || resolvedTxDir === stagingBase) {
         return { removed: false, reason: 'invalid-tx-dir', preserved: true, needsRetain: true };
     }
 
+    // Validate rootDir, stagingBase, and txDir as real non-symlink controlled directories
+    try {
+        assertRealControlledDir(resolvedRoot, resolvedTxDir);
+    } catch {
+        return { removed: false, reason: 'invalid-tx-dir', preserved: true, needsRetain: true };
+    }
+
     const stagedPath = resolveSafeStagedPath(resolvedTxDir, entry.stagedRelPath);
-    const finalResolved = resolveSafeFinalPath(rootDir, entry.finalRelPath, entry.kind);
+    const finalResolved = resolveSafeFinalPath(resolvedRoot, entry.finalRelPath, entry.kind);
     if (!stagedPath || !finalResolved) {
         return { removed: false, reason: 'invalid-path', preserved: true, needsRetain: true };
     }
     const { resolvedPath: finalPath, expectedParent } = finalResolved;
 
-    // Controlled parent dir must exist and NOT be a symlink
-    let parentStat;
+    // Controlled parent dir (characters/ or worlds/) must be a real non-symlink dir inside rootDir
     try {
-        parentStat = fs.lstatSync(expectedParent, { bigint: true });
-    } catch (err) {
-        if (err && err.code === 'ENOENT') {
+        const parentCheck = assertRealControlledDir(resolvedRoot, expectedParent, { allowMissing: true });
+        if (!parentCheck.exists) {
             return { removed: false, reason: 'final-missing', preserved: false };
         }
-        return { removed: false, reason: 'parent-stat-failed', preserved: true, needsRetain: true };
-    }
-    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+    } catch {
         return { removed: false, reason: 'parent-not-real-dir', preserved: true, needsRetain: true };
     }
 
@@ -2665,43 +3053,96 @@ function removeOwnedCommittedFile(rootDir, txDir, entry) {
         return { removed: false, reason: 'inode-mismatch', preserved: true };
     }
 
-    // Verify exact content SHA-256 without following symlinks and confirm fd stat matches
-    let content;
+    // Keep targetFd OPEN across fstat check, chunked SHA-256 verification, and final pre-unlink lstat check
+    let targetFd = null;
     try {
         const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-        const fd = fs.openSync(finalPath, flags);
         try {
-            const fdStat = fs.fstatSync(fd, { bigint: true });
-            if (!fdStat.isFile() || fdStat.dev !== stagedStat.dev || fdStat.ino !== stagedStat.ino) {
-                return { removed: false, reason: 'inode-mismatch', preserved: true };
+            targetFd = fs.openSync(finalPath, flags);
+        } catch (openErr) {
+            if (openErr && openErr.code === 'ENOENT') {
+                return { removed: false, reason: 'final-missing', preserved: false };
             }
-            content = fs.readFileSync(fd);
-        } finally {
-            fs.closeSync(fd);
+            if (openErr && openErr.code === 'ELOOP') {
+                return { removed: false, reason: 'symlink-preserved', preserved: true };
+            }
+            return { removed: false, reason: 'read-failed', preserved: true, needsRetain: true };
+        }
+
+        const fdStat = fs.fstatSync(targetFd, { bigint: true });
+        if (!fdStat.isFile() || fdStat.dev !== stagedStat.dev || fdStat.ino !== stagedStat.ino) {
+            return { removed: false, reason: 'inode-mismatch', preserved: true };
+        }
+        if (entry.stagedDev !== undefined && entry.stagedIno !== undefined) {
+            if (String(fdStat.dev) !== entry.stagedDev || String(fdStat.ino) !== entry.stagedIno) {
+                return { removed: false, reason: 'journal-stat-mismatch', preserved: true, needsRetain: true };
+            }
+        }
+
+        // Compute SHA-256 directly by reading chunks from the still-open targetFd
+        const hasher = crypto.createHash('sha256');
+        const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+        for (;;) {
+            const bytesRead = fs.readSync(targetFd, chunkBuf, 0, chunkBuf.length, null);
+            if (bytesRead === 0) break;
+            hasher.update(chunkBuf.subarray(0, bytesRead));
+        }
+        if (hasher.digest('hex') !== entry.sha256) {
+            return { removed: false, reason: 'hash-mismatch', preserved: true };
+        }
+
+        // Immediately before unlink (while targetFd is STILL open), re-verify controlled dir and (dev, ino)
+        try {
+            assertRealControlledDir(resolvedRoot, expectedParent);
+        } catch {
+            return { removed: false, reason: 'parent-not-real-dir', preserved: true, needsRetain: true };
+        }
+
+        let preUnlinkStat;
+        try {
+            preUnlinkStat = fs.lstatSync(finalPath, { bigint: true });
+        } catch (err) {
+            if (err && err.code === 'ENOENT') {
+                return { removed: false, reason: 'final-missing', preserved: false };
+            }
+            return { removed: false, reason: 'final-stat-failed', preserved: true, needsRetain: true };
+        }
+        if (preUnlinkStat.isSymbolicLink()
+            || !preUnlinkStat.isFile()
+            || preUnlinkStat.dev !== stagedStat.dev
+            || preUnlinkStat.ino !== stagedStat.ino) {
+            return { removed: false, reason: 'inode-mismatch', preserved: true };
+        }
+
+        try {
+            fs.unlinkSync(finalPath);
+            fsyncDirBestEffort(expectedParent);
+            return { removed: true, finalPath };
+        } catch {
+            return { removed: false, reason: 'unlink-failed', preserved: true, needsRetain: true };
         }
     } catch {
         return { removed: false, reason: 'read-failed', preserved: true, needsRetain: true };
-    }
-
-    if (sha256Hex(content) !== entry.sha256) {
-        return { removed: false, reason: 'hash-mismatch', preserved: true };
-    }
-
-    try {
-        fs.unlinkSync(finalPath);
-        fsyncDirBestEffort(path.dirname(finalPath));
-        return { removed: true, finalPath };
-    } catch {
-        return { removed: false, reason: 'unlink-failed', preserved: true, needsRetain: true };
+    } finally {
+        if (targetFd !== null) {
+            try { fs.closeSync(targetFd); } catch { /* ignore */ }
+        }
     }
 }
 
 function receiptDiskPath(rootDir, clientRequestId) {
-    return path.join(rootDir, '.bridge-staging', 'receipts', `${sha256Hex(clientRequestId)}.json`);
+    return path.join(path.resolve(rootDir), '.bridge-staging', 'receipts', `${sha256Hex(clientRequestId)}.json`);
 }
 
 function readPersistedReceiptStatus(rootDir, clientRequestId) {
-    const filePath = receiptDiskPath(rootDir, clientRequestId);
+    const resolvedRoot = path.resolve(rootDir);
+    const receiptsDir = path.join(resolvedRoot, '.bridge-staging', 'receipts');
+    const dirCheck = assertRealControlledDir(resolvedRoot, receiptsDir, { allowMissing: true });
+    if (!dirCheck.exists) {
+        return { status: 'missing', record: null };
+    }
+
+    const filePath = receiptDiskPath(resolvedRoot, clientRequestId);
     let stat;
     try {
         stat = fs.lstatSync(filePath);
@@ -2715,7 +3156,8 @@ function readPersistedReceiptStatus(rootDir, clientRequestId) {
         return { status: 'corrupt', record: null };
     }
     try {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const rawText = readFileUtf8NoFollowSync(filePath);
+        const parsed = JSON.parse(rawText);
         const validated = validateSanitizedReceiptRecord(parsed);
         if (!validated || validated.clientRequestId !== clientRequestId) {
             return { status: 'corrupt', record: null };
@@ -2731,10 +3173,10 @@ function persistReceipt(rootDir, record) {
     if (!validated) {
         throw new Error('Refusing to persist receipt that violates allowlist schema');
     }
-    const receiptsDir = path.join(rootDir, '.bridge-staging', 'receipts');
-    fs.mkdirSync(receiptsDir, { recursive: true });
-    fsyncDirBestEffort(path.dirname(receiptsDir));
-    writeJsonAtomicFsyncSync(receiptDiskPath(rootDir, validated.clientRequestId), validated);
+    const resolvedRoot = path.resolve(rootDir);
+    const receiptsDir = path.join(resolvedRoot, '.bridge-staging', 'receipts');
+    assertRealControlledDir(resolvedRoot, receiptsDir, { createIfMissing: true });
+    writeJsonAtomicFsyncSync(receiptDiskPath(resolvedRoot, validated.clientRequestId), validated);
 }
 
 function persistReceiptAndVerify(rootDir, record) {
@@ -2748,13 +3190,13 @@ function persistReceiptAndVerify(rootDir, record) {
 
 /**
  * Recover any unfinished `.bridge-staging/tx-*` transactions under `rootDir`.
+ * - Enforces non-symlink real controlled directories and fails closed (`failed > 0`) on any validation/readdir error.
+ * - Validates the complete v2 journal envelope BEFORE branching on `committed` vs `staging`/`committing`.
  * - For `committed` v2 journals: reconstructs missing receipt or verifies/reuses identical receipt
- *   before removing `txDir`. Conflicts, legacy committed journals without receipt, and corrupt
- *   journals are RETAINED without deleting any target files.
+ *   before removing `txDir`. Conflicts, legacy journals, mismatched receipts, and corrupt journals
+ *   are RETAINED without persisting receipts or deleting target files.
  * - For `staging`/`committing` v2 journals: unlinks ONLY target files proven by `(dev, ino)`
  *   hardlink identity to `txDir`'s staged file AND matching SHA-256 inside controlled subdirs.
- * - Legacy uncommitted journals or entries missing staged file evidence are NEVER unlinked and
- *   their `txDir` is retained for manual inspection.
  *
  * @param {string} rootDir
  * @param {{ onBeforePersistReceipt?: (ctx: { txName: string, receiptRecord: any }) => void }} [options]
@@ -2784,11 +3226,31 @@ export function recoverBridgeStaging(rootDir, options = {}) {
     };
 
     if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir)) {
+        result.failed += 1;
+        result.warnings.push('Staging recovery failed: rootDir must be an absolute path.');
         return result;
     }
     const resolvedRoot = path.resolve(rootDir);
     const stagingBase = path.join(resolvedRoot, '.bridge-staging');
-    if (!fs.existsSync(stagingBase)) {
+
+    let stagingCheck;
+    try {
+        stagingCheck = assertRealControlledDir(resolvedRoot, stagingBase, { allowMissing: true });
+    } catch (err) {
+        result.failed += 1;
+        result.warnings.push(`Staging recovery failed: invalid staging directory (${err?.code || 'dir-check-failed'}).`);
+        return result;
+    }
+    if (!stagingCheck.exists) {
+        return result;
+    }
+
+    // Validate receipts subdir (if present) is a real non-symlink controlled dir before touching anything
+    try {
+        assertRealControlledDir(resolvedRoot, path.join(stagingBase, 'receipts'), { allowMissing: true });
+    } catch (err) {
+        result.failed += 1;
+        result.warnings.push(`Staging recovery failed: invalid receipts directory (${err?.code || 'dir-check-failed'}).`);
         return result;
     }
 
@@ -2796,7 +3258,9 @@ export function recoverBridgeStaging(rootDir, options = {}) {
     try {
         entries = fs.readdirSync(stagingBase, { withFileTypes: true })
             .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    } catch {
+    } catch (err) {
+        result.failed += 1;
+        result.warnings.push(`Staging recovery failed: unable to read staging directory (${err?.code || 'readdir-failed'}).`);
         return result;
     }
 
@@ -2807,11 +3271,21 @@ export function recoverBridgeStaging(rootDir, options = {}) {
     };
 
     for (const entry of entries) {
-        if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith('tx-')) continue;
+        if (!entry.name.startsWith('tx-')) continue;
         const txName = entry.name;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) {
+            retainTx(txName, 'invalid-tx-dir', `Retained ${txName}: staging transaction entry is not a real directory.`);
+            continue;
+        }
         const txDir = path.join(stagingBase, txName);
-        const journalPath = path.join(txDir, 'journal.json');
+        try {
+            assertRealControlledDir(resolvedRoot, txDir);
+        } catch (err) {
+            retainTx(txName, 'invalid-tx-dir', `Retained ${txName}: staging transaction directory failed controlled-dir check (${err?.code || 'invalid'}).`);
+            continue;
+        }
 
+        const journalPath = path.join(txDir, 'journal.json');
         let journal = null;
         try {
             const jStat = fs.lstatSync(journalPath);
@@ -2819,38 +3293,49 @@ export function recoverBridgeStaging(rootDir, options = {}) {
                 retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is not a regular file.`);
                 continue;
             }
-            journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+            journal = JSON.parse(readFileUtf8NoFollowSync(journalPath));
         } catch {
             retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is missing or unparseable.`);
             continue;
         }
 
-        if (!isPlainObject(journal) || typeof journal.state !== 'string' || !ALLOWED_JOURNAL_STATES.has(journal.state)) {
-            retainTx(txName, 'invalid-journal', `Retained ${txName}: journal.json has invalid structure or state.`);
+        // Strict complete v2 journal envelope validation BEFORE either recovery branch!
+        const envelope = validateV2JournalEnvelope(journal, txName, resolvedRoot);
+        if (!envelope.ok) {
+            if (envelope.legacyUncommitted && Array.isArray(journal.files)) {
+                for (const file of journal.files) {
+                    const refPath = typeof file?.finalRelPath === 'string'
+                        ? file.finalRelPath
+                        : typeof file?.finalPath === 'string'
+                            ? path.basename(file.finalPath)
+                            : null;
+                    result.skippedRollback.push({
+                        txName,
+                        finalRelPath: refPath,
+                        reason: 'legacy-journal-no-hardlink-proof',
+                    });
+                }
+            }
+            retainTx(txName, envelope.reason, envelope.warning);
             continue;
         }
 
         // Case 1: Journal already committed -> NEVER roll back target files!
         if (journal.state === 'committed') {
-            if (journal.receipt === undefined || journal.receipt === null) {
+            const validReceipt = envelope.validReceipt;
+
+            let existingStatus;
+            try {
+                existingStatus = readPersistedReceiptStatus(resolvedRoot, validReceipt.clientRequestId);
+            } catch (err) {
                 retainTx(
                     txName,
-                    'legacy-committed-missing-receipt',
-                    `Retained ${txName}: committed journal is missing embedded receipt; please inspect manually.`,
-                );
-                continue;
-            }
-            const validReceipt = validateSanitizedReceiptRecord(journal.receipt);
-            if (!validReceipt) {
-                retainTx(
-                    txName,
-                    'invalid-committed-receipt',
-                    `Retained ${txName}: committed journal receipt failed allowlist validation.`,
+                    'receipt-dir-invalid',
+                    `Retained ${txName}: failed to validate persisted receipt directory (${err?.code || 'dir-check-failed'}).`,
                 );
                 continue;
             }
 
-            const existingStatus = readPersistedReceiptStatus(resolvedRoot, validReceipt.clientRequestId);
             if (existingStatus.status === 'missing') {
                 try {
                     if (typeof options.onBeforePersistReceipt === 'function') {
@@ -2907,52 +3392,9 @@ export function recoverBridgeStaging(rootDir, options = {}) {
             continue;
         }
 
-        // Case 2: Uncommitted journal ('staging' or 'committing')
-        if (!Array.isArray(journal.files)) {
-            retainTx(txName, 'invalid-journal-files', `Retained ${txName}: journal.files is not an array.`);
-            continue;
-        }
-
-        // Legacy uncommitted journal without v2 schema / hardlink staging proof -> NEVER unlink!
-        if (journal.schemaVersion !== BRIDGE_JOURNAL_SCHEMA_VERSION) {
-            for (const file of journal.files) {
-                const refPath = typeof file?.finalRelPath === 'string'
-                    ? file.finalRelPath
-                    : typeof file?.finalPath === 'string'
-                        ? path.basename(file.finalPath)
-                        : null;
-                result.skippedRollback.push({
-                    txName,
-                    finalRelPath: refPath,
-                    reason: 'legacy-journal-no-hardlink-proof',
-                });
-            }
-            retainTx(
-                txName,
-                'legacy-uncommitted-journal',
-                `Retained ${txName}: legacy uncommitted journal lacks hardlink ownership proof; files preserved.`,
-            );
-            continue;
-        }
-
-        // Validate v2 journal top-level allowlist keys
-        if (!hasOnlyAllowedKeys(journal, ALLOWED_JOURNAL_KEYS)) {
-            retainTx(txName, 'invalid-journal-keys', `Retained ${txName}: journal contains disallowed fields.`);
-            continue;
-        }
-
+        // Case 2: Validated v2 uncommitted journal ('staging' or 'committing')
         let shouldRetain = false;
         for (const file of journal.files) {
-            if (!hasOnlyAllowedKeys(file, ALLOWED_JOURNAL_FILE_KEYS)) {
-                result.skippedRollback.push({
-                    txName,
-                    finalRelPath: typeof file?.finalRelPath === 'string' ? file.finalRelPath : null,
-                    reason: 'invalid-journal-file-entry',
-                });
-                result.warnings.push(`Skipped rollback in ${txName}: disallowed file entry format.`);
-                shouldRetain = true;
-                continue;
-            }
             const outcome = removeOwnedCommittedFile(resolvedRoot, txDir, file);
             if (outcome.removed) {
                 result.removedFiles.push(outcome.finalPath);
@@ -3246,7 +3688,7 @@ function sendBridgeError(res, err) {
  */
 export function createBridgeRouter(_services, options = {}) {
     const csrfEnabled = options.csrfEnabled !== false;
-    const state = options.bridgeState ?? createBridgeState();
+    const state = options.bridgeState ?? options.state ?? createBridgeState();
     const now = options.now ?? (() => Date.now());
     const limits = {
         userPerMin: options.rateLimit?.userPerMin ?? DEFAULT_USER_PER_MIN,
@@ -3368,11 +3810,7 @@ export function createBridgeRouter(_services, options = {}) {
             const { decisions, options: parsedOptions } = parseBridgeOptionsHeader(req.headers['x-bridge-options']);
             const rawBytes = await readRawStreamLimited(req, MAX_BRIDGE_BYTES);
 
-            const directories = {
-                root: path.resolve(req.user.directories.root),
-                characters: req.user.directories.characters ?? path.join(path.resolve(req.user.directories.root), 'characters'),
-                worlds: req.user.directories.worlds ?? path.join(path.resolve(req.user.directories.root), 'worlds'),
-            };
+            const directories = resolveControlledUserDirectories(req.user.directories);
 
             const planned = planBridgeImport(rawBytes, directories, { decisions, options: parsedOptions });
             pruneExpiredTokens();
@@ -3457,20 +3895,50 @@ export function createBridgeRouter(_services, options = {}) {
                 const submittedDecisions = normalizeBridgeDecisions(body.decisions);
                 const submittedOptions = normalizeBridgeOptions(body.options);
 
-                const userRoot = path.resolve(req.user.directories.root);
-                const directories = {
-                    root: userRoot,
-                    characters: req.user.directories.characters ?? path.join(userRoot, 'characters'),
-                    worlds: req.user.directories.worlds ?? path.join(userRoot, 'worlds'),
-                };
+                const directories = resolveControlledUserDirectories(req.user.directories);
+                const userRoot = directories.root;
                 const sessionKey = deriveSessionKey(req);
                 const sessionBinding = computeSessionBinding(userRoot, sessionKey);
                 const receiptKey = `${userRoot}\0${body.clientRequestId}`;
+                const submittedTokenHash = sha256Hex(body.token);
+                const submittedFingerprint = sha256Hex(canonicalStringify({
+                    decisions: submittedDecisions,
+                    options: submittedOptions,
+                }));
 
                 const responsePayload = await withUserLock(userRoot, async () => {
-                    // 0) Recover any prior crashed staging transactions under per-user lock FIRST
-                    //    so pending committed journals restore their receipts before idempotency check.
-                    ensureBridgeRecovered(userRoot, state);
+                    // 0a) Enforce real non-symlink controlled directories before recovery or writes
+                    resolveControlledUserDirectories(req.user.directories);
+                    const stagingBase = path.join(userRoot, '.bridge-staging');
+                    assertRealControlledDir(userRoot, stagingBase, { allowMissing: true });
+                    assertRealControlledDir(userRoot, path.join(stagingBase, 'receipts'), { allowMissing: true });
+
+                    // 0b) Recover any prior crashed staging transactions under per-user lock FIRST
+                    //     and FAIL CLOSED if recovery fails or any unresolved transaction remains!
+                    const recovery = ensureBridgeRecovered(userRoot, state);
+                    if (recovery.failed > 0) {
+                        throw new BridgeError(
+                            500,
+                            'bridge-recovery-failed',
+                            '暂存事务恢复失败，已拒绝继续写入；请人工核查暂存目录后重试。',
+                            {
+                                failed: recovery.failed,
+                                retainedTxDirs: recovery.retainedTxDirs,
+                                warnings: recovery.warnings,
+                            },
+                        );
+                    }
+                    if (recovery.retainedTxDirs.length > 0) {
+                        throw new BridgeError(
+                            409,
+                            'bridge-recovery-pending',
+                            '存在尚未解决的暂存事务目录，请人工核查后再提交。',
+                            {
+                                retainedTxDirs: recovery.retainedTxDirs,
+                                warnings: recovery.warnings,
+                            },
+                        );
+                    }
 
                     const tokenRecord = state.tokens.get(body.token);
 
@@ -3497,7 +3965,7 @@ export function createBridgeRouter(_services, options = {}) {
                         return expectedPlanSig === submittedPlanSig;
                     };
 
-                    // 1) Idempotent receipt check FIRST (never write twice, never return wrong plan!)
+                    // 1) Idempotent receipt check FIRST (never write twice, never return wrong plan even across restarts!)
                     let existingReceipt = state.receipts.get(receiptKey) ?? null;
                     if (!existingReceipt) {
                         const diskStatus = readPersistedReceiptStatus(userRoot, body.clientRequestId);
@@ -3520,6 +3988,22 @@ export function createBridgeRouter(_services, options = {}) {
                             const currentPlanDigest = computePlanDigest(tokenRecord);
                             if (currentPlanDigest !== existingReceipt.planDigest) {
                                 throw new BridgeError(409, 'receipt-plan-conflict', '同一 clientRequestId 对应的导入计划与既有回执不一致。');
+                            }
+                        } else {
+                            // Token is not in memory (evicted or server restarted):
+                            // require BOTH exact tokenHash AND exact submittedFingerprint match!
+                            const hasFingerprints = typeof existingReceipt.tokenHash === 'string'
+                                && SHA256_HEX_RE.test(existingReceipt.tokenHash)
+                                && typeof existingReceipt.submittedFingerprint === 'string'
+                                && SHA256_HEX_RE.test(existingReceipt.submittedFingerprint);
+                            if (!hasFingerprints
+                                || existingReceipt.tokenHash !== submittedTokenHash
+                                || existingReceipt.submittedFingerprint !== submittedFingerprint) {
+                                throw new BridgeError(
+                                    409,
+                                    'receipt-plan-conflict',
+                                    '无法验证该重试请求与既有回执的导入计划是否一致，请使用 GET /receipt/:clientRequestId 查询既有回执或更换新的 clientRequestId。',
+                                );
                             }
                         }
                         state.receipts.set(receiptKey, existingReceipt);
@@ -3576,6 +4060,8 @@ export function createBridgeRouter(_services, options = {}) {
                         committedAt,
                         sessionBinding,
                         planDigest,
+                        tokenHash: submittedTokenHash,
+                        submittedFingerprint,
                         plan: tokenRecord.plan,
                     });
 
@@ -3618,14 +4104,14 @@ export function createBridgeRouter(_services, options = {}) {
                     }));
 
                     const txCreatedAt = new Date(now()).toISOString();
-                    fs.mkdirSync(txDir, { recursive: true });
+                    assertRealControlledDir(userRoot, txDir, { createIfMissing: true });
                     fsyncDirBestEffort(path.dirname(txDir));
 
                     let committedDurable = false;
 
                     if (stagedFiles.length > 0) {
-                        fs.mkdirSync(directories.characters, { recursive: true });
-                        fs.mkdirSync(directories.worlds, { recursive: true });
+                        assertRealControlledDir(userRoot, directories.characters, { createIfMissing: true });
+                        assertRealControlledDir(userRoot, directories.worlds, { createIfMissing: true });
 
                         writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
                             txId,
@@ -3659,6 +4145,7 @@ export function createBridgeRouter(_services, options = {}) {
                                 if (typeof onBeforeCommitFile === 'function') {
                                     await onBeforeCommitFile({ index: i, file, txId, txDir });
                                 }
+                                assertRealControlledDir(userRoot, file.targetDir);
                                 fs.linkSync(file.stagedPath, file.finalPath);
                                 placedEntries.push(journalFiles[i]);
                                 fsyncDirBestEffort(file.targetDir);
@@ -3693,6 +4180,30 @@ export function createBridgeRouter(_services, options = {}) {
                                     }
                                 } else {
                                     state.recoveredRoots.delete(userRoot);
+                                }
+                                if (!allRolledBack) {
+                                    if (commitErr instanceof BridgeError) {
+                                        throw new BridgeError(
+                                            commitErr.status,
+                                            commitErr.code,
+                                            `${commitErr.message}（部分回滚未完全完成，暂存事务证据已保留以供核查。）`,
+                                            { ...(commitErr.details ?? {}), rollbackIncomplete: true, txId },
+                                        );
+                                    }
+                                    if (commitErr && commitErr.code === 'EEXIST') {
+                                        throw new BridgeError(
+                                            409,
+                                            'target-already-exists',
+                                            '提交落盘时目标文件已存在，且部分回滚未完全完成；暂存事务证据已保留以供人工核查与恢复。',
+                                            { rollbackIncomplete: true, txId },
+                                        );
+                                    }
+                                    throw new BridgeError(
+                                        500,
+                                        'bridge-commit-failed',
+                                        '提交落盘失败且部分回滚未完全完成；暂存事务证据已保留以供人工核查与恢复。',
+                                        { rollbackIncomplete: true, txId },
+                                    );
                                 }
                                 if (commitErr instanceof BridgeError) throw commitErr;
                                 if (commitErr && commitErr.code === 'EEXIST') {
@@ -3797,6 +4308,7 @@ export function createBridgeRouter(_services, options = {}) {
                 throw new BridgeError(400, 'invalid-client-request-id', 'clientRequestId 格式无效。');
             }
             const userRoot = path.resolve(req.user.directories.root);
+            assertRealControlledDir(userRoot, path.join(userRoot, '.bridge-staging', 'receipts'), { allowMissing: true });
             const sessionKey = deriveSessionKey(req);
             const sessionBinding = computeSessionBinding(userRoot, sessionKey);
             const receiptKey = `${userRoot}\0${clientRequestId}`;
