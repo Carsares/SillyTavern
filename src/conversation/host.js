@@ -3,19 +3,21 @@ import express from 'express';
 import { createConversationServices } from './composition/index.js';
 import { createRouter } from './api/index.js';
 import { createWorkspaceRouter } from './workspace-resources.js';
+import { createBridgeState } from './workspace/bridge.js';
 
-function createHostedRouter(services) {
+function createHostedRouter(services, options = {}) {
     const router = express.Router();
-    router.use('/workspace', createWorkspaceRouter(services));
+    router.use('/workspace', createWorkspaceRouter(services, options));
     router.use(createRouter(services));
     return router;
 }
 
 /** Mount after the workspace's authentication/CSRF middleware and before its body parsers. */
-export function createConversationHost({ createServices = createConversationServices, routerFor = createHostedRouter } = {}) {
+export function createConversationHost({ createServices = createConversationServices, routerFor = createHostedRouter, csrfEnabled = true } = {}) {
     const users = new Map();
     const changing = new Set();
     const changes = new Set();
+    const bridgeState = createBridgeState();
     let closing;
     const middleware = (req, res, next) => {
         if (closing) return res.status(503).json({ error: { code: 'shutting-down', message: 'Server is stopping' } });
@@ -27,7 +29,7 @@ export function createConversationHost({ createServices = createConversationServ
         try {
             if (!users.has(directory)) {
                 const services = createServices({ directory });
-                users.set(directory, { services, router: routerFor(services) });
+                users.set(directory, { services, router: routerFor(services, { csrfEnabled, bridgeState }) });
             }
             return users.get(directory).router(req, res, next);
         } catch {

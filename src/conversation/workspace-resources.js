@@ -6,6 +6,7 @@ import { projectWorkspace, projectWriting } from './workspace/projection.js';
 import { exportWriting, importWriting } from './workspace/bundle.js';
 import { prepareWriting } from './workspace/writing.js';
 import { rebindWriting } from './workspace/rebind.js';
+import { createBridgeRouter } from './workspace/bridge.js';
 
 function createProjectedConversation({ store, resources }, build) {
     if (store.createConversationWithResources) return store.createConversationWithResources(build);
@@ -33,13 +34,15 @@ const workspaceRequest = handler => (req, res, next) => {
 };
 
 /** Mounted by the authenticated original host at /api/conversation/v1/workspace. */
-export function createWorkspaceRouter(services) {
+export function createWorkspaceRouter(services, options = {}) {
     const router = express.Router();
     router.use((req, res, next) => {
         res.setHeader('Cache-Control', 'no-store');
         if (!req.user?.directories?.root) return res.status(401).json({ error: { code: 'authentication-required', message: 'Sign in before starting an Agent conversation' } });
         next();
     });
+    // Mounted strictly before express.json({ limit: '20mb' }) so bridge enforces its own pre-body security and 16 MiB streaming limit.
+    router.use('/writing/bridge', createBridgeRouter(services, options));
     router.use(express.json({ limit: '20mb' }));
     router.post('/start', workspaceRequest(async (req, res) => {
         const projection = await projectWorkspace(req.user.directories, req.body);

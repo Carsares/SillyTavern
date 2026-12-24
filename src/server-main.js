@@ -272,7 +272,7 @@ app.use('/api/users', usersPublicRouter);
 app.use(requireLoginMiddleware);
 
 // Agent APIs share the existing account and CSRF boundary, but keep their own body limits and store.
-const conversationHost = createConversationHost();
+const conversationHost = createConversationHost({ csrfEnabled: !cliArgs.disableCsrf });
 app.locals.conversationHost = conversationHost;
 app.use('/api/conversation/v1', conversationHost.middleware);
 app.use('/api/search/wiki', createWikiRouter({ csrfEnabled: !cliArgs.disableCsrf }));
