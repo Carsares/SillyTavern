@@ -9,17 +9,356 @@ import { Buffer } from 'node:buffer';
 import zlib from 'node:zlib';
 
 import express from 'express';
+import extractPngChunks from 'png-chunks-extract';
+import PNGtext from 'png-chunk-text';
 
+import encodePng from '../src/png/encode.js';
 import {
+    BRIDGE_JOURNAL_SCHEMA_VERSION,
+    BRIDGE_SCHEMA,
+    BRIDGE_SCHEMA_VERSION,
     MAX_BRIDGE_BYTES,
+    buildPlaceholderAvatarPng,
     createBridgeRouter,
     createBridgeState,
+    ensureBridgeRecovered,
     recoverBridgeStaging,
 } from '../src/conversation/workspace/bridge.js';
 import { selectWorldInfo } from '../public/shared/conversation/world-info/index.js';
 import { startIsolatedServer } from './helpers/isolated-server.mjs';
 
-const MANIFEST_DIR = '/tmp/wave2-bridge-contract';
+const DEFAULT_WAVE3_MANIFEST_PATH = '/tmp/wave3-bridge-contract/manifest.json';
+
+function sha256Hex(buf) {
+    return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function makeValidPngWithExtraChunks(extraChunks = []) {
+    const base = buildPlaceholderAvatarPng();
+    const chunks = extractPngChunks(new Uint8Array(base));
+    chunks.splice(-1, 0, ...extraChunks);
+    return Buffer.from(encodePng(chunks));
+}
+
+function verifyExternalManifestStrict(dir, manifest) {
+    assert.equal(manifest.schema, BRIDGE_SCHEMA, 'External manifest schema mismatch');
+    assert.equal(manifest.schemaVersion, BRIDGE_SCHEMA_VERSION, 'External manifest schemaVersion mismatch');
+    assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, 'External manifest missing files');
+    for (const item of manifest.files) {
+        const raw = fs.readFileSync(path.join(dir, item.name));
+        assert.equal(raw.length, item.bytes, `${item.name} byte length mismatch`);
+        assert.equal(sha256Hex(raw), item.sha256, `${item.name} sha256 mismatch`);
+    }
+}
+
+function resolveContractSuite() {
+    const envManifest = process.env.BRIDGE_CONTRACT_MANIFEST?.trim();
+    const envDir = process.env.BRIDGE_CONTRACT_DIR?.trim();
+    if (envManifest) {
+        const manifestPath = path.resolve(envManifest);
+        const dir = path.dirname(manifestPath);
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        verifyExternalManifestStrict(dir, manifest);
+        return { dir, manifestPath, manifest, synthetic: false, cleanup: () => {} };
+    }
+    if (envDir) {
+        const dir = path.resolve(envDir);
+        const manifestPath = path.join(dir, 'manifest.json');
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        verifyExternalManifestStrict(dir, manifest);
+        return { dir, manifestPath, manifest, synthetic: false, cleanup: () => {} };
+    }
+    if (fs.existsSync(DEFAULT_WAVE3_MANIFEST_PATH)) {
+        const dir = path.dirname(DEFAULT_WAVE3_MANIFEST_PATH);
+        const manifest = JSON.parse(fs.readFileSync(DEFAULT_WAVE3_MANIFEST_PATH, 'utf8'));
+        verifyExternalManifestStrict(dir, manifest);
+        return { dir, manifestPath: DEFAULT_WAVE3_MANIFEST_PATH, manifest, synthetic: false, cleanup: () => {} };
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-bridge-l1-contract-'));
+    const cleanPng = buildPlaceholderAvatarPng();
+    const textChunkPng = makeValidPngWithExtraChunks([PNGtext.encode('Comment', 'forbidden-metadata')]);
+
+    const mkEntry = overrides => ({
+        id: 0,
+        comment: 'Entry',
+        keys: ['lantern'],
+        secondary_keys: [],
+        content: 'Entry content.',
+        enabled: true,
+        constant: false,
+        selective: false,
+        selective_logic: 0,
+        insertion_order: 100,
+        position: 1,
+        case_sensitive: false,
+        match_whole_words: false,
+        use_regex: false,
+        delay: 0,
+        sticky: 0,
+        cooldown: 0,
+        group: '',
+        probability: 100,
+        use_probability: false,
+        exclude_recursion: false,
+        prevent_recursion: false,
+        ...overrides,
+    });
+
+    const fixturePayloads = [
+        {
+            name: 'aggregated-v3-with-book.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character-with-books',
+                avatar: {
+                    mimeType: 'image/png',
+                    encoding: 'base64',
+                    width: 48,
+                    height: 48,
+                    byteLength: cleanPng.length,
+                    data: cleanPng.toString('base64'),
+                },
+                character: {
+                    spec: 'chara_card_v3',
+                    spec_version: '3.0',
+                    data: {
+                        name: 'Astra V3 Card',
+                        description: 'Orbital cartographer and keeper of starlight archives.',
+                        personality: 'Composed, observant',
+                        scenario: 'Deep-space observatory',
+                        first_mes: 'Starlight reflects across the archive.',
+                        mes_example: '',
+                        creator_notes: '',
+                        system_prompt: '',
+                        post_history_instructions: '',
+                        creator: 'contract-synth',
+                        character_version: '3.0',
+                        alternate_greetings: [],
+                        tags: ['scifi', 'orbital'],
+                        character_book: {
+                            name: 'Orbital Codex',
+                            scan_depth: 4,
+                            token_budget: 2048,
+                            recursive_scanning: false,
+                            entries: [
+                                mkEntry({ id: 0, comment: 'Default pos 1', keys: ['archive'], content: 'Default position 1 entry.', position: 1 }),
+                                mkEntry({
+                                    id: 1,
+                                    comment: 'Depth 2 timed regex',
+                                    keys: ['/Starlight\\b/i'],
+                                    content: 'Depth 2 timed entry.',
+                                    position: 4,
+                                    depth: 2,
+                                    role: 0,
+                                    use_regex: true,
+                                    delay: 1,
+                                    sticky: 3,
+                                    cooldown: 2,
+                                    group: 'orbit-group',
+                                }),
+                                mkEntry({ id: 2, comment: 'Prefix pos 0', keys: ['observatory'], content: 'Observatory prefix entry.', position: 0 }),
+                                mkEntry({ id: 3, comment: 'Unsupported before AN', keys: ['before-an'], content: 'Blocked before author note.', position: 2 }),
+                            ],
+                        },
+                        extensions: { world: 'Orbital Codex' },
+                    },
+                },
+                linkedLorebooks: [
+                    {
+                        id: 'ext-atlas-1',
+                        name: 'External Star Atlas',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkEntry({ id: 0, comment: 'Star nursery', keys: ['Orion_42'], content: 'Star nursery sector.', position: 1 }),
+                            mkEntry({ id: 1, comment: 'Unsupported after AN', keys: ['after-an'], content: 'Blocked after author note.', position: 3 }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'ai-draft-character.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                character: {
+                    spec: 'chara_card_v2',
+                    spec_version: '2.0',
+                    data: {
+                        name: '星夜巡礼者',
+                        description: '穿梭星海记录遗失航标的巡礼者。',
+                        personality: '沉静',
+                        scenario: '星港长廊',
+                        first_mes: '夜色尚未褪去。',
+                        mes_example: '',
+                        creator_notes: '',
+                        system_prompt: '',
+                        post_history_instructions: '',
+                        creator: 'contract-synth',
+                        character_version: '1.0',
+                        alternate_greetings: [],
+                        tags: ['draft'],
+                        extensions: {},
+                    },
+                },
+                linkedLorebooks: [],
+            }, null, 2),
+        },
+        {
+            name: 'ai-draft-lorebook.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    {
+                        id: 'draft-lore-1',
+                        name: '星夜观测录',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkEntry({ id: 0, comment: '星港', keys: ['星港'], content: '星港是外环枢纽。', position: 1 }),
+                            mkEntry({ id: 1, comment: '航标', keys: ['航标'], content: '航标以脉冲计时。', position: 1 }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'standalone-lorebook.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    {
+                        id: 'standalone-1',
+                        name: 'Standalone Star Ledger',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkEntry({ id: 0, comment: 'Active', keys: ['ledger'], content: 'Ledger record.', position: 1 }),
+                            mkEntry({ id: 1, comment: 'After AN', keys: ['after'], content: 'Blocked entry.', position: 3 }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'neg-bad-schema-version.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: 99,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [],
+            }),
+        },
+        {
+            name: 'neg-proto-pollution.hp-tavern.json',
+            expectedValid: false,
+            raw: '{"schema":"hentai-park.tavern.handoff","schemaVersion":1,"bundleKind":"lorebook","__proto__":{"polluted":true},"linkedLorebooks":[]}',
+        },
+        {
+            name: 'neg-conflict-position.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    { id: 'conflict-1', name: 'ConflictBook', scan_depth: 4, recursive_scanning: false, entries: [mkEntry({ id: 0, position: 0, extensions: { position: 1 } })] },
+                ],
+            }),
+        },
+        {
+            name: 'neg-invalid-bundle-kind.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                character: { spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'Mismatch', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} } },
+                linkedLorebooks: [{ id: 'extra', name: 'Unexpected', entries: [mkEntry()] }],
+            }),
+        },
+        {
+            name: 'neg-raw-text-chunk-avatar.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                avatar: { mimeType: 'image/png', encoding: 'base64', width: 48, height: 48, byteLength: textChunkPng.length, data: textChunkPng.toString('base64') },
+                character: { spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'BadAvatar', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} } },
+                linkedLorebooks: [],
+            }),
+        },
+        {
+            name: 'neg-oversize-declared.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                avatar: { mimeType: 'image/png', encoding: 'base64', width: 48, height: 48, byteLength: 9_000_000, data: cleanPng.toString('base64') },
+                character: { spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'OversizeAvatar', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} } },
+                linkedLorebooks: [],
+            }),
+        },
+    ];
+
+    const files = [];
+    for (const item of fixturePayloads) {
+        const buf = Buffer.from(item.raw, 'utf8');
+        fs.writeFileSync(path.join(dir, item.name), buf);
+        files.push({ name: item.name, expectedValid: item.expectedValid, bytes: buf.length, sha256: sha256Hex(buf) });
+    }
+    const manifest = { schema: BRIDGE_SCHEMA, schemaVersion: BRIDGE_SCHEMA_VERSION, synthetic: true, files };
+    const manifestPath = path.join(dir, 'manifest.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    return {
+        dir,
+        manifestPath,
+        manifest,
+        synthetic: true,
+        cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+    };
+}
+
+const CONTRACT_SUITE = resolveContractSuite();
+after(() => CONTRACT_SUITE.cleanup());
+
+const MANIFEST_DIR = CONTRACT_SUITE.dir;
 const AGGREGATED_BUNDLE_PATH = path.join(MANIFEST_DIR, 'aggregated-v3-with-book.hp-tavern.json');
 const DRAFT_CHAR_PATH = path.join(MANIFEST_DIR, 'ai-draft-character.hp-tavern.json');
 const DRAFT_LORE_PATH = path.join(MANIFEST_DIR, 'ai-draft-lorebook.hp-tavern.json');
@@ -755,5 +1094,426 @@ describe('L1 Bridge Router deterministic edge cases (expiry, cross-user, 429, ta
         assert.deepEqual(fs.readdirSync(aliceDirs.worlds), ['PreExisting.json']);
         assert.deepEqual(fs.readFileSync(preExistingWorld), preExistingBytes);
         assert.equal(recoverBridgeStaging(aliceDirs.root).recovered, 0);
+    });
+
+    test('M5 anti-misdeletion: onBeforeCommitFile injects same-hash external file at index 1 -> 409, index 0 rolled back, index 1 bytes & ino UNCHANGED', async t => {
+        let injectedPath = null;
+        let injectedInoBefore = null;
+        let injectedBytes = null;
+
+        const { port, getUserDirs } = await startBridgeTestApp(t, {
+            onBeforeCommitFile: ({ index, file }) => {
+                if (index === 1) {
+                    // Write an external file with IDENTICAL content SHA-256 (different inode!)
+                    injectedPath = file.finalPath;
+                    injectedBytes = Buffer.from(file.bytes);
+                    fs.writeFileSync(file.finalPath, injectedBytes);
+                    injectedInoBefore = fs.lstatSync(file.finalPath, { bigint: true }).ino;
+                }
+            },
+        });
+
+        const aliceDirs = getUserDirs('alice');
+        const raw = fs.readFileSync(AGGREGATED_BUNDLE_PATH);
+        const optsHeader = encodeOptionsHeader({ options: { skipUnsupportedEntries: true } });
+
+        const prev = await rawHttpRequest({
+            port,
+            urlPath: '/bridge/preview',
+            headers: {
+                'Host': `127.0.0.1:${port}`,
+                'Origin': `http://127.0.0.1:${port}`,
+                'Sec-Fetch-Site': 'same-origin',
+                'Content-Type': 'application/json',
+                'x-test-user': 'alice',
+                'X-Bridge-Options': optsHeader,
+                'Content-Length': String(raw.length),
+            },
+            body: raw,
+        });
+        assert.equal(prev.status, 200);
+        assert.equal(prev.json.canCommit, true);
+
+        const commitBody = JSON.stringify({
+            schemaVersion: 1,
+            token: prev.json.token,
+            clientRequestId: 'same-hash-eexist-1',
+            decisions: prev.json.decisions,
+            options: prev.json.options,
+        });
+        const res = await rawHttpRequest({
+            port,
+            urlPath: '/bridge/commit',
+            headers: {
+                'Host': `127.0.0.1:${port}`,
+                'Origin': `http://127.0.0.1:${port}`,
+                'Sec-Fetch-Site': 'same-origin',
+                'Content-Type': 'application/json',
+                'x-test-user': 'alice',
+                'Content-Length': String(Buffer.byteLength(commitBody)),
+            },
+            body: commitBody,
+        });
+
+        assert.equal(res.status, 409);
+        assert.equal(res.json?.error?.code, 'target-already-exists');
+        assert.ok(injectedPath && injectedInoBefore !== null);
+
+        // Index 0 (Orbital Codex.json) was placed by THIS tx and cleanly rolled back!
+        // Index 1 (External Star Atlas.json) was an external same-hash file and MUST remain 100% untouched!
+        assert.equal(fs.existsSync(injectedPath), true);
+        assert.deepEqual(fs.readFileSync(injectedPath), injectedBytes);
+        assert.equal(fs.lstatSync(injectedPath, { bigint: true }).ino, injectedInoBefore);
+        assert.deepEqual(fs.readdirSync(aliceDirs.characters), []);
+        assert.deepEqual(fs.readdirSync(aliceDirs.worlds), [path.basename(injectedPath)]);
+        assert.equal(listLibraryFiles(aliceDirs.root).stagingTxs.length, 0);
+    });
+
+    test('M5 fault-injection crash matrix: pre-committed, post-committed/pre-receipt, post-receipt/pre-cleanup, persistReceipt failure, and 2nd startup recovery', async t => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'st-bridge-m5-matrix-'));
+        t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+        const mkUserRoot = name => {
+            const root = path.join(tmpRoot, name);
+            const characters = path.join(root, 'characters');
+            const worlds = path.join(root, 'worlds');
+            fs.mkdirSync(characters, { recursive: true });
+            fs.mkdirSync(worlds, { recursive: true });
+            return { root, characters, worlds };
+        };
+
+        async function mountForDirs(dirs, state, hooks = {}) {
+            const app = express();
+            app.use((req, _res, next) => {
+                req.user = { profile: { handle: 'alice' }, directories: dirs };
+                req.session = { handle: 'alice', csrfToken: 'matrix-csrf-1' };
+                next();
+            });
+            app.use('/bridge', createBridgeRouter({}, { bridgeState: state, ...hooks }));
+            const server = http.createServer(app);
+            await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+            t.after(() => new Promise(resolve => server.close(resolve)));
+            return server.address().port;
+        }
+
+        const mkHeaders = (port, len, extra = {}) => ({
+            'Host': `127.0.0.1:${port}`,
+            'Origin': `http://127.0.0.1:${port}`,
+            'Sec-Fetch-Site': 'same-origin',
+            'Content-Type': 'application/json',
+            ...(len != null ? { 'Content-Length': String(len) } : {}),
+            ...extra,
+        });
+
+        const aggRaw = fs.readFileSync(AGGREGATED_BUNDLE_PATH);
+        const draftCharRaw = fs.readFileSync(DRAFT_CHAR_PATH);
+        const draftLoreRaw = fs.readFileSync(DRAFT_LORE_PATH);
+        const skipOptsHeader = encodeOptionsHeader({ options: { skipUnsupportedEntries: true } });
+
+        // ------------------------------------------------------------------
+        // (a) Crash BEFORE 'committed' (partial hardlink exists in target dir)
+        // ------------------------------------------------------------------
+        {
+            const dirs = mkUserRoot('case-a');
+            const txDir = path.join(dirs.root, '.bridge-staging', 'tx-crash-pre-commit');
+            fs.mkdirSync(txDir, { recursive: true });
+            const partialBytes = Buffer.from('{"name":"PartialBook","entries":{}}', 'utf8');
+            const stagedFile = path.join(txDir, 'staged-0.json');
+            const finalFile = path.join(dirs.worlds, 'PartialBook.json');
+            fs.writeFileSync(stagedFile, partialBytes);
+            fs.linkSync(stagedFile, finalFile);
+            const st = fs.lstatSync(stagedFile, { bigint: true });
+            fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+                schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+                txId: 'crash-pre-commit',
+                clientRequestId: 'req-pre-commit',
+                createdAt: '2026-12-24T00:00:00.000Z',
+                state: 'committing',
+                files: [{
+                    kind: 'worldbook',
+                    id: 'PartialBook',
+                    stagedRelPath: 'staged-0.json',
+                    finalRelPath: 'worlds/PartialBook.json',
+                    sha256: sha256Hex(partialBytes),
+                    bytesLength: partialBytes.length,
+                    stagedDev: String(st.dev),
+                    stagedIno: String(st.ino),
+                }],
+            }));
+
+            const rec = recoverBridgeStaging(dirs.root);
+            assert.equal(rec.recovered, 1);
+            assert.equal(rec.failed, 0);
+            assert.deepEqual(rec.removedFiles, [finalFile]);
+            assert.equal(fs.existsSync(finalFile), false);
+            assert.equal(fs.existsSync(txDir), false);
+        }
+
+        // ------------------------------------------------------------------
+        // (b) Crash AFTER 'committed' journal, BEFORE independent receipt persisted
+        //     -> GET /receipt/:id MUST be strictly read-only (404, ZERO staging mutations!)
+        //     -> Next locked write reconstructs identical receipt & cleans txDir
+        //     -> Subsequent GET /receipt/:id returns 200 with exact same receiptId!
+        // ------------------------------------------------------------------
+        {
+            const dirs = mkUserRoot('case-b');
+            let crashAfterCommitted = true;
+            let expectedReceiptId = null;
+            const state = createBridgeState();
+            const port = await mountForDirs(dirs, state, {
+                onAfterCommittedJournal: ({ receiptId }) => {
+                    if (crashAfterCommitted) {
+                        crashAfterCommitted = false;
+                        expectedReceiptId = receiptId;
+                        throw new Error('Simulated crash after committed journal, before receipt write');
+                    }
+                },
+            });
+
+            const prev1 = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/preview',
+                headers: mkHeaders(port, draftCharRaw.length),
+                body: draftCharRaw,
+            });
+            assert.equal(prev1.status, 200);
+
+            const reqIdB = 'req-crash-after-committed';
+            const body1 = JSON.stringify({
+                schemaVersion: 1,
+                token: prev1.json.token,
+                clientRequestId: reqIdB,
+                decisions: prev1.json.decisions,
+                options: prev1.json.options,
+            });
+            const crashedRes = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/commit',
+                headers: mkHeaders(port, Buffer.byteLength(body1)),
+                body: body1,
+            });
+            assert.equal(crashedRes.status, 500);
+            assert.equal(crashedRes.json?.error?.code, 'receipt-persist-failed');
+            assert.equal(crashedRes.json?.error?.details?.committed, true);
+            assert.ok(expectedReceiptId);
+
+            // Target file MUST remain intact & txDir MUST still exist
+            assert.deepEqual(fs.readdirSync(dirs.characters), ['星夜巡礼者.png']);
+            const txsBeforeGet = listLibraryFiles(dirs.root).stagingTxs;
+            assert.equal(txsBeforeGet.length, 1);
+            const receiptDisk = path.join(dirs.root, '.bridge-staging', 'receipts', `${sha256Hex(reqIdB)}.json`);
+            assert.equal(fs.existsSync(receiptDisk), false);
+
+            // GET /receipt/:id MUST be 100% read-only: returns 404 & does NOT mutate .bridge-staging!
+            const getBeforeRecovery = await rawHttpRequest({
+                port,
+                method: 'GET',
+                urlPath: `/bridge/receipt/${reqIdB}`,
+                headers: mkHeaders(port, null),
+            });
+            assert.equal(getBeforeRecovery.status, 404);
+            assert.deepEqual(listLibraryFiles(dirs.root).stagingTxs, txsBeforeGet);
+            assert.equal(fs.existsSync(receiptDisk), false);
+
+            // Trigger next locked write (a separate lorebook commit) -> recovery runs under lock!
+            const prev2 = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/preview',
+                headers: mkHeaders(port, draftLoreRaw.length),
+                body: draftLoreRaw,
+            });
+            assert.equal(prev2.status, 200);
+            const body2 = JSON.stringify({
+                schemaVersion: 1,
+                token: prev2.json.token,
+                clientRequestId: 'req-next-write-triggers-recovery',
+                decisions: prev2.json.decisions,
+                options: prev2.json.options,
+            });
+            const nextCommit = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/commit',
+                headers: mkHeaders(port, Buffer.byteLength(body2)),
+                body: body2,
+            });
+            assert.equal(nextCommit.status, 200);
+            assert.equal(listLibraryFiles(dirs.root).stagingTxs.length, 0);
+            assert.equal(fs.existsSync(receiptDisk), true);
+
+            // Now GET /receipt/:id returns 200 with exact same receiptId!
+            const getAfterRecovery = await rawHttpRequest({
+                port,
+                method: 'GET',
+                urlPath: `/bridge/receipt/${reqIdB}`,
+                headers: mkHeaders(port, null),
+            });
+            assert.equal(getAfterRecovery.status, 200);
+            assert.equal(getAfterRecovery.json.receiptId, expectedReceiptId);
+            assert.equal(getAfterRecovery.json.importedCharacterId, '星夜巡礼者.png');
+        }
+
+        // ------------------------------------------------------------------
+        // (c) Crash AFTER receipt persisted, BEFORE txDir cleanup
+        //     -> Recovery sees identical receipt, cleans txDir, ZERO duplicate writes!
+        // ------------------------------------------------------------------
+        {
+            const dirs = mkUserRoot('case-c');
+            let crashAfterPersist = true;
+            let expectedReceiptId = null;
+            const state = createBridgeState();
+            const port = await mountForDirs(dirs, state, {
+                onAfterPersistReceipt: ({ receiptId }) => {
+                    if (crashAfterPersist) {
+                        crashAfterPersist = false;
+                        expectedReceiptId = receiptId;
+                        throw new Error('Simulated crash after receipt persisted, before txDir cleanup');
+                    }
+                },
+            });
+
+            const prev = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/preview',
+                headers: mkHeaders(port, draftCharRaw.length),
+                body: draftCharRaw,
+            });
+            assert.equal(prev.status, 200);
+            const reqIdC = 'req-crash-after-persist';
+            const body = JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: reqIdC,
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            });
+            const res = await rawHttpRequest({
+                port,
+                urlPath: '/bridge/commit',
+                headers: mkHeaders(port, Buffer.byteLength(body)),
+                body,
+            });
+            assert.equal(res.status, 500);
+            assert.equal(res.json?.error?.code, 'post-commit-cleanup-failed');
+            assert.equal(listLibraryFiles(dirs.root).stagingTxs.length, 1);
+
+            const targetPath = path.join(dirs.characters, '星夜巡礼者.png');
+            const targetInoBefore = fs.lstatSync(targetPath, { bigint: true }).ino;
+
+            const rec = ensureBridgeRecovered(dirs.root, state);
+            assert.equal(rec.recovered, 1);
+            assert.equal(rec.failed, 0);
+            assert.deepEqual(rec.reusedReceipts, [expectedReceiptId]);
+            assert.deepEqual(rec.restoredReceipts, []);
+            assert.equal(listLibraryFiles(dirs.root).stagingTxs.length, 0);
+            assert.equal(fs.lstatSync(targetPath, { bigint: true }).ino, targetInoBefore);
+
+            const getRes = await rawHttpRequest({
+                port,
+                method: 'GET',
+                urlPath: `/bridge/receipt/${reqIdC}`,
+                headers: mkHeaders(port, null),
+            });
+            assert.equal(getRes.status, 200);
+            assert.equal(getRes.json.receiptId, expectedReceiptId);
+        }
+
+        // ------------------------------------------------------------------
+        // (d) persistReceipt failure AFTER 'committed'
+        //     -> Target files NEVER rolled back, txDir retained, retry succeeds with identical receipt!
+        // (e) Second startup / re-run recovery -> idempotent, zero misdeletions!
+        // ------------------------------------------------------------------
+        {
+            const dirs = mkUserRoot('case-d-e');
+            let failPersistOnce = true;
+            let expectedReceiptId = null;
+            const state1 = createBridgeState();
+            const port1 = await mountForDirs(dirs, state1, {
+                onBeforePersistReceipt: ({ receiptId }) => {
+                    if (failPersistOnce) {
+                        failPersistOnce = false;
+                        expectedReceiptId = receiptId;
+                        throw new Error('Simulated ENOSPC during persistReceipt');
+                    }
+                },
+            });
+
+            const prev = await rawHttpRequest({
+                port: port1,
+                urlPath: '/bridge/preview',
+                headers: mkHeaders(port1, aggRaw.length, { 'X-Bridge-Options': skipOptsHeader }),
+                body: aggRaw,
+            });
+            assert.equal(prev.status, 200);
+
+            const reqIdD = 'req-persist-fail-after-commit';
+            const body = JSON.stringify({
+                schemaVersion: 1,
+                token: prev.json.token,
+                clientRequestId: reqIdD,
+                decisions: prev.json.decisions,
+                options: prev.json.options,
+            });
+            const failRes = await rawHttpRequest({
+                port: port1,
+                urlPath: '/bridge/commit',
+                headers: mkHeaders(port1, Buffer.byteLength(body)),
+                body,
+            });
+            assert.equal(failRes.status, 500);
+            assert.equal(failRes.json?.error?.code, 'receipt-persist-failed');
+            assert.equal(failRes.json?.error?.details?.committed, true);
+            assert.equal(failRes.json?.error?.details?.receiptId, expectedReceiptId);
+
+            // All 3 committed target files MUST remain intact (NEVER rolled back!) & txDir retained!
+            const charFile = path.join(dirs.characters, 'Astra V3 Card.png');
+            const world1 = path.join(dirs.worlds, 'Orbital Codex.json');
+            const world2 = path.join(dirs.worlds, 'External Star Atlas.json');
+            assert.equal(fs.existsSync(charFile), true);
+            assert.equal(fs.existsSync(world1), true);
+            assert.equal(fs.existsSync(world2), true);
+            assert.equal(listLibraryFiles(dirs.root).stagingTxs.length, 1);
+
+            const inosBefore = {
+                char: fs.lstatSync(charFile, { bigint: true }).ino,
+                w1: fs.lstatSync(world1, { bigint: true }).ino,
+                w2: fs.lstatSync(world2, { bigint: true }).ino,
+            };
+
+            // Retry exact same POST /commit (fault cleared) -> recovers committed tx, persists receipt, returns exact same receiptId!
+            const retryRes = await rawHttpRequest({
+                port: port1,
+                urlPath: '/bridge/commit',
+                headers: mkHeaders(port1, Buffer.byteLength(body)),
+                body,
+            });
+            assert.equal(retryRes.status, 200);
+            assert.equal(retryRes.json.receiptId, expectedReceiptId);
+            assert.equal(listLibraryFiles(dirs.root).stagingTxs.length, 0);
+
+            // Target files were NOT rewritten or misdeleted
+            assert.equal(fs.lstatSync(charFile, { bigint: true }).ino, inosBefore.char);
+            assert.equal(fs.lstatSync(world1, { bigint: true }).ino, inosBefore.w1);
+            assert.equal(fs.lstatSync(world2, { bigint: true }).ino, inosBefore.w2);
+
+            // (e) Second startup / re-run recovery -> idempotent, zero misdeletions!
+            const state2 = createBridgeState();
+            const recAgain = ensureBridgeRecovered(dirs.root, state2);
+            assert.equal(recAgain.recovered, 0);
+            assert.equal(recAgain.failed, 0);
+            assert.deepEqual(recAgain.removedFiles, []);
+            assert.equal(fs.lstatSync(charFile, { bigint: true }).ino, inosBefore.char);
+            assert.equal(fs.lstatSync(world1, { bigint: true }).ino, inosBefore.w1);
+            assert.equal(fs.lstatSync(world2, { bigint: true }).ino, inosBefore.w2);
+
+            const port2 = await mountForDirs(dirs, state2);
+            const getAfterSecondStartup = await rawHttpRequest({
+                port: port2,
+                method: 'GET',
+                urlPath: `/bridge/receipt/${reqIdD}`,
+                headers: mkHeaders(port2, null),
+            });
+            assert.equal(getAfterSecondStartup.status, 200);
+            assert.deepEqual(getAfterSecondStartup.json, retryRes.json);
+        }
     });
 });

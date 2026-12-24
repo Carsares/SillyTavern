@@ -16,6 +16,7 @@ import { keywordCompiler } from '../../../public/shared/conversation/world-info/
 
 export const BRIDGE_SCHEMA = 'hentai-park.tavern.handoff';
 export const BRIDGE_SCHEMA_VERSION = 1;
+export const BRIDGE_JOURNAL_SCHEMA_VERSION = 2;
 export const MAX_BRIDGE_BYTES = 16_777_216; // 16 MiB exact
 export const MAX_JSON_DEPTH = 32;
 export const MAX_JSON_NODES = 200_000;
@@ -60,12 +61,42 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0
 const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const TOKEN_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const RECEIPT_ID_RE = /^rcpt_[0-9a-f]{24}$/;
+const TX_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const DECIMAL_UINT_RE = /^\d+$/;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/u;
 const LOOPBACK_REMOTE_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const ALLOWED_OPTIONS_KEYS = new Set(['stripCharacterExtras', 'basicCharactersOnly', 'skipUnsupportedEntries', 'skipIncompatibleRegex']);
 const ALLOWED_DECISION_ACTIONS = new Set(['create', 'rename', 'skip']);
 const ALLOWED_COMMIT_KEYS = new Set(['schemaVersion', 'token', 'clientRequestId', 'decisions', 'options']);
 const ALLOWED_OPTIONS_PAYLOAD_KEYS = new Set(['decisions', 'options']);
+const ALLOWED_JOURNAL_STATES = new Set(['staging', 'committing', 'committed']);
+const ALLOWED_JOURNAL_KEYS = new Set(['schemaVersion', 'txId', 'clientRequestId', 'createdAt', 'state', 'files', 'receipt']);
+const ALLOWED_JOURNAL_FILE_KEYS = new Set(['kind', 'id', 'stagedRelPath', 'finalRelPath', 'sha256', 'bytesLength', 'stagedDev', 'stagedIno']);
+const ALLOWED_RECEIPT_RECORD_KEYS = new Set(['schemaVersion', 'receiptId', 'clientRequestId', 'committedAt', 'sessionBinding', 'planDigest', 'response']);
+const ALLOWED_RECEIPT_RESPONSE_KEYS = new Set([
+    'schemaVersion',
+    'receiptId',
+    'clientRequestId',
+    'importedCharacterId',
+    'importedWorldbookIds',
+    'reusedIds',
+    'createdIds',
+    'skippedIds',
+    'recommendedWorkOptions',
+    'notices',
+]);
+const ALLOWED_RECEIPT_ID_GROUP_KEYS = new Set(['character', 'worldbooks']);
+const ALLOWED_RECOMMENDED_OPTIONS_KEYS = new Set(['useWritingTiming', 'useWritingWorldInfo', 'basicCharactersOnly']);
+const ALLOWED_STATIC_NOTICES = new Set([
+    '世界书位置 0/1（角色前/角色后）将映射为前置（prefix），与原酒馆角色前后顺序存在差异。',
+    '世界书延迟、持续与冷却（delay/sticky→duration/cooldown）按采纳步数计时，与原酒馆聊天消息步数不等价。',
+    '已开启“入库剥离角色扩展与内嵌书”：写入角色库时将移除 extensions 与内嵌 character_book。',
+    '已标记建稿建议“只取角色基础资料（basicCharactersOnly）”：不会剥离角色库内原卡，仅在新建作品时跳过扩展与自动关联书。',
+]);
+const SKIPPED_BOOK_NOTICE_RE = /^已跳过世界书《([^《》/\\\r\n\u0000-\u001F\u007F-\u009F]{1,128})》，不会绑定本地同名世界书。$/u;
 
 const POSITION_ALIASES = new Map([
     ['before_char', 0],
@@ -1848,7 +1879,7 @@ export function planBridgeImport(rawBytes, directories, { decisions: rawDecision
             plannedBooks.push(planItem);
             if (book.source === 'embedded') embeddedPlanned = planItem;
             skippedIds.push(`worldbook:${book.bookKey}`);
-            notices.push(`已跳过世界书《${book.originalName}》，不会绑定本地同名世界书。`);
+            notices.push(`已跳过世界书《${book.sanitizedName}》，不会绑定本地同名世界书。`);
             continue;
         }
 
@@ -2219,17 +2250,18 @@ function writeFileFsyncSync(filePath, content) {
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     const fd = fs.openSync(filePath, 'w', 0o600);
     try {
-        fs.writeSync(fd, buf, 0, buf.length, 0);
+        let offset = 0;
+        while (offset < buf.length) {
+            const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+            if (written <= 0) {
+                throw new Error('Short write returned 0 bytes');
+            }
+            offset += written;
+        }
         fs.fsyncSync(fd);
     } finally {
         fs.closeSync(fd);
     }
-}
-
-function writeJsonAtomicFsyncSync(filePath, obj) {
-    const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    writeFileFsyncSync(tmpPath, JSON.stringify(obj, null, 2));
-    fs.renameSync(tmpPath, filePath);
 }
 
 function fsyncDirBestEffort(dirPath) {
@@ -2245,118 +2277,734 @@ function fsyncDirBestEffort(dirPath) {
     }
 }
 
+function writeJsonAtomicFsyncSync(filePath, obj) {
+    const dir = path.dirname(filePath);
+    const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+        writeFileFsyncSync(tmpPath, JSON.stringify(obj, null, 2));
+        fs.renameSync(tmpPath, filePath);
+        fsyncDirBestEffort(dir);
+    } catch (err) {
+        try {
+            fs.rmSync(tmpPath, { force: true });
+        } catch {
+            // Best-effort temp cleanup.
+        }
+        throw err;
+    }
+}
+
 function isSafePathInside(parentDir, targetPath) {
     const resolvedParent = path.resolve(parentDir);
     const resolvedTarget = path.resolve(targetPath);
     return resolvedTarget === resolvedParent || resolvedTarget.startsWith(resolvedParent + path.sep);
 }
 
-function removeCommittedFileIfHashMatches(rootDir, finalPath, expectedSha256) {
-    if (typeof finalPath !== 'string' || typeof expectedSha256 !== 'string') return false;
-    if (!isSafePathInside(rootDir, finalPath)) return false;
-    let stat;
-    try {
-        stat = fs.lstatSync(finalPath);
-    } catch {
-        return false;
+function isSafeSingleSegment(name) {
+    if (typeof name !== 'string' || !name || name.length > 256) return false;
+    if (name === '.' || name === '..' || FORBIDDEN_KEYS.has(name)) return false;
+    if (CONTROL_CHAR_RE.test(name)) return false;
+    if (name.includes('/') || name.includes('\\')) return false;
+    return true;
+}
+
+function isSafeRelativePosixPath(relPath) {
+    if (typeof relPath !== 'string' || !relPath || relPath.length > 512) return false;
+    if (CONTROL_CHAR_RE.test(relPath) || relPath.includes('\\')) return false;
+    if (relPath.startsWith('/') || relPath.endsWith('/')) return false;
+    const segments = relPath.split('/');
+    if (segments.length === 0) return false;
+    for (const seg of segments) {
+        if (!isSafeSingleSegment(seg)) return false;
     }
-    if (!stat.isFile() || stat.isSymbolicLink()) return false;
-    try {
-        const content = fs.readFileSync(finalPath);
-        if (sha256Hex(content) !== expectedSha256) {
-            return false;
+    return true;
+}
+
+function resolveSafeStagedPath(txDir, stagedRelPath) {
+    if (!isSafeRelativePosixPath(stagedRelPath)) return null;
+    const segments = stagedRelPath.split('/');
+    if (segments.length !== 1) return null;
+    const filename = segments[0];
+    if (filename === 'journal.json' || filename.endsWith('.tmp')) return null;
+    const resolvedTx = path.resolve(txDir);
+    const resolved = path.resolve(resolvedTx, filename);
+    if (!isSafePathInside(resolvedTx, resolved) || resolved === resolvedTx || path.dirname(resolved) !== resolvedTx) {
+        return null;
+    }
+    return resolved;
+}
+
+function resolveSafeFinalPath(rootDir, finalRelPath, kind = null) {
+    if (!isSafeRelativePosixPath(finalRelPath)) return null;
+    const segments = finalRelPath.split('/');
+    if (segments.length !== 2) return null;
+    const [subdir, filename] = segments;
+    if (subdir !== 'characters' && subdir !== 'worlds') return null;
+    if (kind === 'character' && subdir !== 'characters') return null;
+    if (kind === 'worldbook' && subdir !== 'worlds') return null;
+    const resolvedRoot = path.resolve(rootDir);
+    const expectedParent = path.resolve(resolvedRoot, subdir);
+    const resolved = path.resolve(expectedParent, filename);
+    if (!isSafePathInside(expectedParent, resolved) || resolved === expectedParent || path.dirname(resolved) !== expectedParent) {
+        return null;
+    }
+    return { resolvedPath: resolved, expectedParent, subdir };
+}
+
+function hasOnlyAllowedKeys(obj, allowedSet) {
+    if (!isPlainObject(obj)) return false;
+    for (const key of Object.keys(obj)) {
+        if (FORBIDDEN_KEYS.has(key) || !allowedSet.has(key)) return false;
+    }
+    return true;
+}
+
+function isSafeReceiptIdValue(value) {
+    if (typeof value !== 'string' || !value || value.length > 256) return false;
+    if (CONTROL_CHAR_RE.test(value)) return false;
+    if (value.includes('/') || value.includes('\\') || value.includes('..')) return false;
+    return true;
+}
+
+function isAllowedReceiptNotice(value) {
+    if (typeof value !== 'string' || !value || value.length > 512) return false;
+    if (CONTROL_CHAR_RE.test(value)) return false;
+    if (ALLOWED_STATIC_NOTICES.has(value)) return true;
+    if (SKIPPED_BOOK_NOTICE_RE.test(value) && !value.includes('..')) return true;
+    return false;
+}
+
+function sanitizeReceiptNotices(notices) {
+    if (!Array.isArray(notices)) return [];
+    const out = [];
+    for (const item of notices) {
+        if (out.length >= 64) break;
+        if (isAllowedReceiptNotice(item)) {
+            out.push(item);
         }
-        fs.unlinkSync(finalPath);
-        return true;
-    } catch {
-        return false;
     }
+    return out;
 }
 
 /**
- * Recover any unfinished `.bridge-staging/tx-*` transactions under `rootDir`.
- * Removes ONLY partial target files whose SHA-256 exactly matches `journal.json`,
- * leaving pre-existing files 100% untouched.
+ * Compute irreversible session binding hash from `(userRoot, sessionKey)`.
+ * Ensures raw `userRoot`, cookies, CSRF tokens, or session keys never appear on disk.
+ *
+ * @param {string} userRoot
+ * @param {string} sessionKey
+ * @returns {string}
+ */
+export function computeSessionBinding(userRoot, sessionKey) {
+    return crypto
+        .createHmac('sha256', 'st-bridge-session-binding-v1')
+        .update(path.resolve(userRoot))
+        .update('\0')
+        .update(String(sessionKey))
+        .digest('hex');
+}
+
+function computePlanDigest(tokenRecord) {
+    return sha256Hex(canonicalStringify({
+        rawSha256: tokenRecord.rawSha256,
+        decisions: tokenRecord.normalizedDecisions,
+        options: tokenRecord.normalizedOptions,
+        importedCharacterId: tokenRecord.plan.importedCharacterId,
+        importedWorldbookIds: tokenRecord.plan.importedWorldbookIds,
+        reusedIds: tokenRecord.plan.reusedIds,
+        createdIds: tokenRecord.plan.createdIds,
+        skippedIds: tokenRecord.plan.skippedIds,
+        recommendedWorkOptions: tokenRecord.plan.recommendedWorkOptions,
+    }));
+}
+
+function validateSanitizedReceiptRecord(raw) {
+    if (!hasOnlyAllowedKeys(raw, ALLOWED_RECEIPT_RECORD_KEYS)) return null;
+    if (raw.schemaVersion !== BRIDGE_SCHEMA_VERSION) return null;
+    if (typeof raw.receiptId !== 'string' || !RECEIPT_ID_RE.test(raw.receiptId)) return null;
+    if (typeof raw.clientRequestId !== 'string' || !CLIENT_REQUEST_ID_RE.test(raw.clientRequestId)) return null;
+    if (typeof raw.committedAt !== 'string' || !ISO_TIMESTAMP_RE.test(raw.committedAt)) return null;
+    if (typeof raw.sessionBinding !== 'string' || !SHA256_HEX_RE.test(raw.sessionBinding)) return null;
+    if (typeof raw.planDigest !== 'string' || !SHA256_HEX_RE.test(raw.planDigest)) return null;
+
+    const resp = raw.response;
+    if (!hasOnlyAllowedKeys(resp, ALLOWED_RECEIPT_RESPONSE_KEYS)) return null;
+    if (resp.schemaVersion !== BRIDGE_SCHEMA_VERSION) return null;
+    if (resp.receiptId !== raw.receiptId) return null;
+    if (resp.clientRequestId !== raw.clientRequestId) return null;
+    if (resp.importedCharacterId !== null && !isSafeReceiptIdValue(resp.importedCharacterId)) return null;
+    if (!Array.isArray(resp.importedWorldbookIds) || resp.importedWorldbookIds.length > MAX_BOOKS_TOTAL) return null;
+    if (!resp.importedWorldbookIds.every(isSafeReceiptIdValue)) return null;
+
+    for (const groupKey of ['reusedIds', 'createdIds']) {
+        const group = resp[groupKey];
+        if (!hasOnlyAllowedKeys(group, ALLOWED_RECEIPT_ID_GROUP_KEYS)) return null;
+        if (group.character !== null && !isSafeReceiptIdValue(group.character)) return null;
+        if (!Array.isArray(group.worldbooks) || group.worldbooks.length > MAX_BOOKS_TOTAL) return null;
+        if (!group.worldbooks.every(isSafeReceiptIdValue)) return null;
+    }
+
+    if (!Array.isArray(resp.skippedIds) || resp.skippedIds.length > MAX_BOOKS_TOTAL + 1) return null;
+    if (!resp.skippedIds.every(isSafeReceiptIdValue)) return null;
+
+    const recOpts = resp.recommendedWorkOptions;
+    if (!hasOnlyAllowedKeys(recOpts, ALLOWED_RECOMMENDED_OPTIONS_KEYS)) return null;
+    if (typeof recOpts.useWritingTiming !== 'boolean'
+        || typeof recOpts.useWritingWorldInfo !== 'boolean'
+        || typeof recOpts.basicCharactersOnly !== 'boolean') {
+        return null;
+    }
+
+    if (!Array.isArray(resp.notices) || resp.notices.length > 64) return null;
+    if (!resp.notices.every(isAllowedReceiptNotice)) return null;
+
+    return {
+        schemaVersion: BRIDGE_SCHEMA_VERSION,
+        receiptId: raw.receiptId,
+        clientRequestId: raw.clientRequestId,
+        committedAt: raw.committedAt,
+        sessionBinding: raw.sessionBinding,
+        planDigest: raw.planDigest,
+        response: {
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            receiptId: resp.receiptId,
+            clientRequestId: resp.clientRequestId,
+            importedCharacterId: resp.importedCharacterId,
+            importedWorldbookIds: [...resp.importedWorldbookIds],
+            reusedIds: {
+                character: resp.reusedIds.character,
+                worldbooks: [...resp.reusedIds.worldbooks],
+            },
+            createdIds: {
+                character: resp.createdIds.character,
+                worldbooks: [...resp.createdIds.worldbooks],
+            },
+            skippedIds: [...resp.skippedIds],
+            recommendedWorkOptions: {
+                useWritingTiming: recOpts.useWritingTiming,
+                useWritingWorldInfo: recOpts.useWritingWorldInfo,
+                basicCharactersOnly: recOpts.basicCharactersOnly,
+            },
+            notices: [...resp.notices],
+        },
+    };
+}
+
+function buildSanitizedReceiptRecord({ receiptId, clientRequestId, committedAt, sessionBinding, planDigest, plan }) {
+    const notices = sanitizeReceiptNotices(plan.notices);
+    const candidate = {
+        schemaVersion: BRIDGE_SCHEMA_VERSION,
+        receiptId,
+        clientRequestId,
+        committedAt,
+        sessionBinding,
+        planDigest,
+        response: {
+            schemaVersion: BRIDGE_SCHEMA_VERSION,
+            receiptId,
+            clientRequestId,
+            importedCharacterId: plan.importedCharacterId ?? null,
+            importedWorldbookIds: Array.isArray(plan.importedWorldbookIds) ? [...plan.importedWorldbookIds] : [],
+            reusedIds: {
+                character: plan.reusedIds?.character ?? null,
+                worldbooks: Array.isArray(plan.reusedIds?.worldbooks) ? [...plan.reusedIds.worldbooks] : [],
+            },
+            createdIds: {
+                character: plan.createdIds?.character ?? null,
+                worldbooks: Array.isArray(plan.createdIds?.worldbooks) ? [...plan.createdIds.worldbooks] : [],
+            },
+            skippedIds: Array.isArray(plan.skippedIds) ? [...plan.skippedIds] : [],
+            recommendedWorkOptions: {
+                useWritingTiming: Boolean(plan.recommendedWorkOptions?.useWritingTiming),
+                useWritingWorldInfo: Boolean(plan.recommendedWorkOptions?.useWritingWorldInfo),
+                basicCharactersOnly: Boolean(plan.recommendedWorkOptions?.basicCharactersOnly),
+            },
+            notices,
+        },
+    };
+    const validated = validateSanitizedReceiptRecord(candidate);
+    if (!validated) {
+        throw new BridgeError(500, 'receipt-allowlist-violation', '生成的回执不符合白名单格式。');
+    }
+    return validated;
+}
+
+function buildSanitizedJournal({ txId, clientRequestId, createdAt, state, files, receipt = undefined }) {
+    if (typeof txId !== 'string' || !TX_ID_RE.test(txId)) {
+        throw new BridgeError(500, 'invalid-journal-tx-id', '事务标识格式非法。');
+    }
+    const sanitizedFiles = files.map(file => {
+        const entry = {
+            kind: file.kind,
+            id: file.id,
+            stagedRelPath: file.stagedRelPath,
+            finalRelPath: file.finalRelPath,
+            sha256: file.sha256,
+            bytesLength: file.bytesLength,
+        };
+        if (file.stagedDev !== undefined) entry.stagedDev = String(file.stagedDev);
+        if (file.stagedIno !== undefined) entry.stagedIno = String(file.stagedIno);
+        return entry;
+    });
+    const journal = {
+        schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+        txId,
+        clientRequestId,
+        createdAt,
+        state,
+        files: sanitizedFiles,
+    };
+    if (receipt !== undefined) {
+        const validReceipt = validateSanitizedReceiptRecord(receipt);
+        if (!validReceipt) {
+            throw new BridgeError(500, 'receipt-allowlist-violation', '日志内嵌回执不符合白名单格式。');
+        }
+        journal.receipt = validReceipt;
+    }
+    return journal;
+}
+
+function receiptsMatchExactly(a, b) {
+    if (!a || !b) return false;
+    return a.schemaVersion === b.schemaVersion
+        && a.receiptId === b.receiptId
+        && a.clientRequestId === b.clientRequestId
+        && a.committedAt === b.committedAt
+        && a.sessionBinding === b.sessionBinding
+        && a.planDigest === b.planDigest
+        && canonicalStringify(a.response) === canonicalStringify(b.response);
+}
+
+/**
+ * Remove a target file ONLY if strict dev/ino hardlink ownership + SHA-256 + controlled parent dir checks ALL pass.
+ * Never unlinks external files even when they have an identical SHA-256!
  *
  * @param {string} rootDir
- * @returns {{ recovered: number, removedFiles: string[] }}
+ * @param {string} txDir
+ * @param {Record<string, any>} entry
+ * @returns {{ removed: boolean, finalPath?: string, reason?: string, preserved?: boolean, needsRetain?: boolean }}
  */
-export function recoverBridgeStaging(rootDir) {
-    if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir)) {
-        return { recovered: 0, removedFiles: [] };
+function removeOwnedCommittedFile(rootDir, txDir, entry) {
+    if (!isPlainObject(entry)) {
+        return { removed: false, reason: 'invalid-entry', preserved: true, needsRetain: true };
     }
-    const stagingBase = path.join(rootDir, '.bridge-staging');
-    if (!fs.existsSync(stagingBase)) {
-        return { recovered: 0, removedFiles: [] };
+    if (entry.kind !== 'character' && entry.kind !== 'worldbook') {
+        return { removed: false, reason: 'invalid-kind', preserved: true, needsRetain: true };
+    }
+    if (typeof entry.sha256 !== 'string' || !SHA256_HEX_RE.test(entry.sha256)) {
+        return { removed: false, reason: 'invalid-sha256', preserved: true, needsRetain: true };
+    }
+    if (typeof entry.stagedRelPath !== 'string' || typeof entry.finalRelPath !== 'string') {
+        return { removed: false, reason: 'missing-staged-evidence', preserved: true, needsRetain: true };
     }
 
-    let entries;
+    const stagingBase = path.resolve(rootDir, '.bridge-staging');
+    const resolvedTxDir = path.resolve(txDir);
+    if (!isSafePathInside(stagingBase, resolvedTxDir) || resolvedTxDir === stagingBase) {
+        return { removed: false, reason: 'invalid-tx-dir', preserved: true, needsRetain: true };
+    }
+
+    const stagedPath = resolveSafeStagedPath(resolvedTxDir, entry.stagedRelPath);
+    const finalResolved = resolveSafeFinalPath(rootDir, entry.finalRelPath, entry.kind);
+    if (!stagedPath || !finalResolved) {
+        return { removed: false, reason: 'invalid-path', preserved: true, needsRetain: true };
+    }
+    const { resolvedPath: finalPath, expectedParent } = finalResolved;
+
+    // Controlled parent dir must exist and NOT be a symlink
+    let parentStat;
     try {
-        entries = fs.readdirSync(stagingBase, { withFileTypes: true });
+        parentStat = fs.lstatSync(expectedParent, { bigint: true });
+    } catch (err) {
+        if (err && err.code === 'ENOENT') {
+            return { removed: false, reason: 'final-missing', preserved: false };
+        }
+        return { removed: false, reason: 'parent-stat-failed', preserved: true, needsRetain: true };
+    }
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+        return { removed: false, reason: 'parent-not-real-dir', preserved: true, needsRetain: true };
+    }
+
+    // Check finalPath first: if it doesn't exist, nothing was linked at this index
+    let finalStat;
+    try {
+        finalStat = fs.lstatSync(finalPath, { bigint: true });
+    } catch (err) {
+        if (err && err.code === 'ENOENT') {
+            return { removed: false, reason: 'final-missing', preserved: false };
+        }
+        return { removed: false, reason: 'final-stat-failed', preserved: true, needsRetain: true };
+    }
+    if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+        return { removed: false, reason: 'symlink-preserved', preserved: true };
+    }
+
+    // Check stagedPath evidence: MUST exist as a regular non-symlink file inside txDir
+    let stagedStat;
+    try {
+        stagedStat = fs.lstatSync(stagedPath, { bigint: true });
     } catch {
-        return { recovered: 0, removedFiles: [] };
+        return { removed: false, reason: 'missing-staged-evidence', preserved: true, needsRetain: true };
+    }
+    if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
+        return { removed: false, reason: 'missing-staged-evidence', preserved: true, needsRetain: true };
     }
 
-    let recovered = 0;
-    const removedFiles = [];
-
-    for (const entry of entries) {
-        if (!entry.isDirectory() || !entry.name.startsWith('tx-')) continue;
-        const txDir = path.join(stagingBase, entry.name);
-        const journalPath = path.join(txDir, 'journal.json');
-        let journal = null;
-        if (fs.existsSync(journalPath)) {
-            try {
-                journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
-            } catch {
-                journal = null;
-            }
+    // Strict journal stagedDev / stagedIno check when recorded
+    if (entry.stagedDev !== undefined || entry.stagedIno !== undefined) {
+        if (typeof entry.stagedDev !== 'string' || !DECIMAL_UINT_RE.test(entry.stagedDev)
+            || typeof entry.stagedIno !== 'string' || !DECIMAL_UINT_RE.test(entry.stagedIno)) {
+            return { removed: false, reason: 'journal-stat-mismatch', preserved: true, needsRetain: true };
         }
-
-        if (journal && journal.state === 'committed') {
-            // Commit completed before crash; only remove leftover staging directory.
-            fs.rmSync(txDir, { recursive: true, force: true });
-            recovered += 1;
-            continue;
+        if (String(stagedStat.dev) !== entry.stagedDev || String(stagedStat.ino) !== entry.stagedIno) {
+            return { removed: false, reason: 'journal-stat-mismatch', preserved: true, needsRetain: true };
         }
-
-        if (journal && Array.isArray(journal.files)) {
-            for (const file of journal.files) {
-                if (removeCommittedFileIfHashMatches(rootDir, file.finalPath, file.sha256)) {
-                    removedFiles.push(file.finalPath);
-                }
-            }
-        }
-
-        fs.rmSync(txDir, { recursive: true, force: true });
-        recovered += 1;
     }
 
-    return { recovered, removedFiles };
+    // Strict hardlink identity check: finalPath MUST share exact (dev, ino) with THIS tx's stagedPath!
+    if (finalStat.dev !== stagedStat.dev || finalStat.ino !== stagedStat.ino) {
+        return { removed: false, reason: 'inode-mismatch', preserved: true };
+    }
+
+    // Verify exact content SHA-256 without following symlinks and confirm fd stat matches
+    let content;
+    try {
+        const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        const fd = fs.openSync(finalPath, flags);
+        try {
+            const fdStat = fs.fstatSync(fd, { bigint: true });
+            if (!fdStat.isFile() || fdStat.dev !== stagedStat.dev || fdStat.ino !== stagedStat.ino) {
+                return { removed: false, reason: 'inode-mismatch', preserved: true };
+            }
+            content = fs.readFileSync(fd);
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return { removed: false, reason: 'read-failed', preserved: true, needsRetain: true };
+    }
+
+    if (sha256Hex(content) !== entry.sha256) {
+        return { removed: false, reason: 'hash-mismatch', preserved: true };
+    }
+
+    try {
+        fs.unlinkSync(finalPath);
+        fsyncDirBestEffort(path.dirname(finalPath));
+        return { removed: true, finalPath };
+    } catch {
+        return { removed: false, reason: 'unlink-failed', preserved: true, needsRetain: true };
+    }
 }
 
 function receiptDiskPath(rootDir, clientRequestId) {
     return path.join(rootDir, '.bridge-staging', 'receipts', `${sha256Hex(clientRequestId)}.json`);
 }
 
-function readPersistedReceipt(rootDir, clientRequestId) {
+function readPersistedReceiptStatus(rootDir, clientRequestId) {
     const filePath = receiptDiskPath(rootDir, clientRequestId);
-    if (!fs.existsSync(filePath)) return null;
+    let stat;
     try {
-        const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        if (isPlainObject(data) && data.clientRequestId === clientRequestId && isPlainObject(data.response)) {
-            return data;
+        stat = fs.lstatSync(filePath);
+    } catch (err) {
+        if (err && err.code === 'ENOENT') {
+            return { status: 'missing', record: null };
         }
-    } catch {
-        return null;
+        return { status: 'corrupt', record: null };
     }
-    return null;
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+        return { status: 'corrupt', record: null };
+    }
+    try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const validated = validateSanitizedReceiptRecord(parsed);
+        if (!validated || validated.clientRequestId !== clientRequestId) {
+            return { status: 'corrupt', record: null };
+        }
+        return { status: 'valid', record: validated };
+    } catch {
+        return { status: 'corrupt', record: null };
+    }
 }
 
 function persistReceipt(rootDir, record) {
+    const validated = validateSanitizedReceiptRecord(record);
+    if (!validated) {
+        throw new Error('Refusing to persist receipt that violates allowlist schema');
+    }
     const receiptsDir = path.join(rootDir, '.bridge-staging', 'receipts');
     fs.mkdirSync(receiptsDir, { recursive: true });
-    writeJsonAtomicFsyncSync(receiptDiskPath(rootDir, record.clientRequestId), record);
+    fsyncDirBestEffort(path.dirname(receiptsDir));
+    writeJsonAtomicFsyncSync(receiptDiskPath(rootDir, validated.clientRequestId), validated);
+}
+
+function persistReceiptAndVerify(rootDir, record) {
+    persistReceipt(rootDir, record);
+    const verified = readPersistedReceiptStatus(rootDir, record.clientRequestId);
+    if (verified.status !== 'valid' || !receiptsMatchExactly(verified.record, record)) {
+        throw new Error('Persisted receipt verification failed');
+    }
+    return verified.record;
+}
+
+/**
+ * Recover any unfinished `.bridge-staging/tx-*` transactions under `rootDir`.
+ * - For `committed` v2 journals: reconstructs missing receipt or verifies/reuses identical receipt
+ *   before removing `txDir`. Conflicts, legacy committed journals without receipt, and corrupt
+ *   journals are RETAINED without deleting any target files.
+ * - For `staging`/`committing` v2 journals: unlinks ONLY target files proven by `(dev, ino)`
+ *   hardlink identity to `txDir`'s staged file AND matching SHA-256 inside controlled subdirs.
+ * - Legacy uncommitted journals or entries missing staged file evidence are NEVER unlinked and
+ *   their `txDir` is retained for manual inspection.
+ *
+ * @param {string} rootDir
+ * @param {{ onBeforePersistReceipt?: (ctx: { txName: string, receiptRecord: any }) => void }} [options]
+ * @returns {{
+ *   recovered: number,
+ *   removedFiles: string[],
+ *   restoredReceipts: string[],
+ *   reusedReceipts: string[],
+ *   skippedRollback: Array<{ txName: string, finalRelPath: string | null, reason: string }>,
+ *   retainedTxDirs: Array<{ txName: string, reason: string }>,
+ *   conflicts: Array<{ txName: string, clientRequestId: string | null, reason: string }>,
+ *   warnings: string[],
+ *   failed: number,
+ * }}
+ */
+export function recoverBridgeStaging(rootDir, options = {}) {
+    const result = {
+        recovered: 0,
+        removedFiles: [],
+        restoredReceipts: [],
+        reusedReceipts: [],
+        skippedRollback: [],
+        retainedTxDirs: [],
+        conflicts: [],
+        warnings: [],
+        failed: 0,
+    };
+
+    if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir)) {
+        return result;
+    }
+    const resolvedRoot = path.resolve(rootDir);
+    const stagingBase = path.join(resolvedRoot, '.bridge-staging');
+    if (!fs.existsSync(stagingBase)) {
+        return result;
+    }
+
+    let entries;
+    try {
+        entries = fs.readdirSync(stagingBase, { withFileTypes: true })
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch {
+        return result;
+    }
+
+    const retainTx = (txName, reason, warningMsg) => {
+        result.retainedTxDirs.push({ txName, reason });
+        if (warningMsg) result.warnings.push(warningMsg);
+        result.failed += 1;
+    };
+
+    for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith('tx-')) continue;
+        const txName = entry.name;
+        const txDir = path.join(stagingBase, txName);
+        const journalPath = path.join(txDir, 'journal.json');
+
+        let journal = null;
+        try {
+            const jStat = fs.lstatSync(journalPath);
+            if (!jStat.isFile() || jStat.isSymbolicLink()) {
+                retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is not a regular file.`);
+                continue;
+            }
+            journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+        } catch {
+            retainTx(txName, 'corrupt-journal', `Retained ${txName}: journal.json is missing or unparseable.`);
+            continue;
+        }
+
+        if (!isPlainObject(journal) || typeof journal.state !== 'string' || !ALLOWED_JOURNAL_STATES.has(journal.state)) {
+            retainTx(txName, 'invalid-journal', `Retained ${txName}: journal.json has invalid structure or state.`);
+            continue;
+        }
+
+        // Case 1: Journal already committed -> NEVER roll back target files!
+        if (journal.state === 'committed') {
+            if (journal.receipt === undefined || journal.receipt === null) {
+                retainTx(
+                    txName,
+                    'legacy-committed-missing-receipt',
+                    `Retained ${txName}: committed journal is missing embedded receipt; please inspect manually.`,
+                );
+                continue;
+            }
+            const validReceipt = validateSanitizedReceiptRecord(journal.receipt);
+            if (!validReceipt) {
+                retainTx(
+                    txName,
+                    'invalid-committed-receipt',
+                    `Retained ${txName}: committed journal receipt failed allowlist validation.`,
+                );
+                continue;
+            }
+
+            const existingStatus = readPersistedReceiptStatus(resolvedRoot, validReceipt.clientRequestId);
+            if (existingStatus.status === 'missing') {
+                try {
+                    if (typeof options.onBeforePersistReceipt === 'function') {
+                        options.onBeforePersistReceipt({ txName, receiptRecord: validReceipt });
+                    }
+                    persistReceiptAndVerify(resolvedRoot, validReceipt);
+                } catch {
+                    retainTx(
+                        txName,
+                        'receipt-persist-failed',
+                        `Retained ${txName}: failed to persist receipt ${validReceipt.receiptId}; retry later.`,
+                    );
+                    continue;
+                }
+                result.restoredReceipts.push(validReceipt.receiptId);
+                fs.rmSync(txDir, { recursive: true, force: true });
+                fsyncDirBestEffort(stagingBase);
+                result.recovered += 1;
+                continue;
+            }
+
+            if (existingStatus.status === 'valid') {
+                if (receiptsMatchExactly(existingStatus.record, validReceipt)) {
+                    result.reusedReceipts.push(validReceipt.receiptId);
+                    fs.rmSync(txDir, { recursive: true, force: true });
+                    fsyncDirBestEffort(stagingBase);
+                    result.recovered += 1;
+                    continue;
+                }
+                result.conflicts.push({
+                    txName,
+                    clientRequestId: validReceipt.clientRequestId,
+                    reason: 'receipt-conflict',
+                });
+                retainTx(
+                    txName,
+                    'receipt-conflict',
+                    `Retained ${txName}: persisted receipt conflicts with committed journal receipt ${validReceipt.receiptId}.`,
+                );
+                continue;
+            }
+
+            // existingStatus.status === 'corrupt'
+            result.conflicts.push({
+                txName,
+                clientRequestId: validReceipt.clientRequestId,
+                reason: 'receipt-corrupt',
+            });
+            retainTx(
+                txName,
+                'receipt-corrupt',
+                `Retained ${txName}: existing persisted receipt file is corrupted; refusing to overwrite.`,
+            );
+            continue;
+        }
+
+        // Case 2: Uncommitted journal ('staging' or 'committing')
+        if (!Array.isArray(journal.files)) {
+            retainTx(txName, 'invalid-journal-files', `Retained ${txName}: journal.files is not an array.`);
+            continue;
+        }
+
+        // Legacy uncommitted journal without v2 schema / hardlink staging proof -> NEVER unlink!
+        if (journal.schemaVersion !== BRIDGE_JOURNAL_SCHEMA_VERSION) {
+            for (const file of journal.files) {
+                const refPath = typeof file?.finalRelPath === 'string'
+                    ? file.finalRelPath
+                    : typeof file?.finalPath === 'string'
+                        ? path.basename(file.finalPath)
+                        : null;
+                result.skippedRollback.push({
+                    txName,
+                    finalRelPath: refPath,
+                    reason: 'legacy-journal-no-hardlink-proof',
+                });
+            }
+            retainTx(
+                txName,
+                'legacy-uncommitted-journal',
+                `Retained ${txName}: legacy uncommitted journal lacks hardlink ownership proof; files preserved.`,
+            );
+            continue;
+        }
+
+        // Validate v2 journal top-level allowlist keys
+        if (!hasOnlyAllowedKeys(journal, ALLOWED_JOURNAL_KEYS)) {
+            retainTx(txName, 'invalid-journal-keys', `Retained ${txName}: journal contains disallowed fields.`);
+            continue;
+        }
+
+        let shouldRetain = false;
+        for (const file of journal.files) {
+            if (!hasOnlyAllowedKeys(file, ALLOWED_JOURNAL_FILE_KEYS)) {
+                result.skippedRollback.push({
+                    txName,
+                    finalRelPath: typeof file?.finalRelPath === 'string' ? file.finalRelPath : null,
+                    reason: 'invalid-journal-file-entry',
+                });
+                result.warnings.push(`Skipped rollback in ${txName}: disallowed file entry format.`);
+                shouldRetain = true;
+                continue;
+            }
+            const outcome = removeOwnedCommittedFile(resolvedRoot, txDir, file);
+            if (outcome.removed) {
+                result.removedFiles.push(outcome.finalPath);
+            } else if (outcome.reason !== 'final-missing') {
+                result.skippedRollback.push({
+                    txName,
+                    finalRelPath: typeof file.finalRelPath === 'string' ? file.finalRelPath : null,
+                    reason: outcome.reason || 'preserved',
+                });
+                result.warnings.push(`Preserved target in ${txName} (${file.finalRelPath}): ${outcome.reason}.`);
+                if (outcome.needsRetain) {
+                    shouldRetain = true;
+                }
+            }
+        }
+
+        if (shouldRetain) {
+            retainTx(
+                txName,
+                'missing-rollback-evidence',
+                `Retained ${txName}: missing or inconsistent staging evidence; target files preserved.`,
+            );
+            continue;
+        }
+
+        fs.rmSync(txDir, { recursive: true, force: true });
+        fsyncDirBestEffort(stagingBase);
+        result.recovered += 1;
+    }
+
+    return result;
+}
+
+/**
+ * Run crash recovery for `userRoot` and mark `state.recoveredRoots` ONLY if recovery succeeds
+ * with zero unrecovered failures or retained transactions.
+ *
+ * @param {string} userRoot
+ * @param {ReturnType<typeof createBridgeState>} [state]
+ * @param {{ onBeforePersistReceipt?: (ctx: { txName: string, receiptRecord: any }) => void }} [options]
+ */
+export function ensureBridgeRecovered(userRoot, state = null, options = {}) {
+    const resolvedRoot = path.resolve(userRoot);
+    const result = recoverBridgeStaging(resolvedRoot, options);
+    if (state?.recoveredRoots) {
+        if (result.failed === 0 && result.retainedTxDirs.length === 0) {
+            state.recoveredRoots.add(resolvedRoot);
+        } else {
+            state.recoveredRoots.delete(resolvedRoot);
+        }
+    }
+    return result;
 }
 
 /**
@@ -2590,7 +3238,10 @@ function sendBridgeError(res, err) {
  *   bridgeState?: ReturnType<typeof createBridgeState>,
  *   now?: () => number,
  *   rateLimit?: { userPerMin?: number, globalPerMin?: number, windowMs?: number },
- *   onBeforeCommitFile?: (ctx: { index: number, file: any, txId: string }) => void | Promise<void>,
+ *   onBeforeCommitFile?: (ctx: { index: number, file: any, txId: string, txDir: string }) => void | Promise<void>,
+ *   onAfterCommittedJournal?: (ctx: { txId: string, txDir: string, receiptId: string, clientRequestId: string, receiptRecord: any }) => void | Promise<void>,
+ *   onBeforePersistReceipt?: (ctx: { txId: string, txDir: string, receiptId: string, clientRequestId: string, receiptRecord: any }) => void | Promise<void>,
+ *   onAfterPersistReceipt?: (ctx: { txId: string, txDir: string, receiptId: string, clientRequestId: string, receiptRecord: any }) => void | Promise<void>,
  * }} [options]
  */
 export function createBridgeRouter(_services, options = {}) {
@@ -2603,6 +3254,9 @@ export function createBridgeRouter(_services, options = {}) {
         windowMs: options.rateLimit?.windowMs ?? RATE_WINDOW_MS,
     };
     const onBeforeCommitFile = options.onBeforeCommitFile;
+    const onAfterCommittedJournal = options.onAfterCommittedJournal;
+    const onBeforePersistReceipt = options.onBeforePersistReceipt;
+    const onAfterPersistReceipt = options.onAfterPersistReceipt;
 
     function pruneWindow(timestamps, cutoff) {
         let idx = 0;
@@ -2633,8 +3287,8 @@ export function createBridgeRouter(_services, options = {}) {
     function pruneExpiredTokens() {
         const current = now();
         for (const [tokenKey, rec] of state.tokens.entries()) {
-            if (rec.consumed || current > rec.expiresAt + 60_000) {
-                if (current > rec.expiresAt + 60_000) state.tokens.delete(tokenKey);
+            if (current > rec.expiresAt + 60_000) {
+                state.tokens.delete(tokenKey);
             }
         }
     }
@@ -2658,7 +3312,7 @@ export function createBridgeRouter(_services, options = {}) {
 
     const router = express.Router();
 
-    // Pre-body security guards for ALL bridge routes
+    // Pre-body security guards for ALL bridge routes (strictly ZERO disk writes!)
     router.use((req, res, next) => {
         res.setHeader('Cache-Control', 'no-store');
 
@@ -2689,17 +3343,6 @@ export function createBridgeRouter(_services, options = {}) {
             checkRateLimit(path.resolve(root));
         } catch (err) {
             return sendBridgeError(res, err);
-        }
-
-        // Run one-time startup recovery per user root on first bridge contact
-        const resolvedRoot = path.resolve(root);
-        if (!state.recoveredRoots.has(resolvedRoot)) {
-            state.recoveredRoots.add(resolvedRoot);
-            try {
-                recoverBridgeStaging(resolvedRoot);
-            } catch {
-                // Best-effort startup recovery; commit also re-runs recovery.
-            }
         }
 
         return next();
@@ -2821,21 +3464,69 @@ export function createBridgeRouter(_services, options = {}) {
                     worlds: req.user.directories.worlds ?? path.join(userRoot, 'worlds'),
                 };
                 const sessionKey = deriveSessionKey(req);
+                const sessionBinding = computeSessionBinding(userRoot, sessionKey);
                 const receiptKey = `${userRoot}\0${body.clientRequestId}`;
 
                 const responsePayload = await withUserLock(userRoot, async () => {
-                    // 1) Idempotent receipt check FIRST (never write twice!)
-                    const existingReceipt = state.receipts.get(receiptKey) ?? readPersistedReceipt(userRoot, body.clientRequestId);
+                    // 0) Recover any prior crashed staging transactions under per-user lock FIRST
+                    //    so pending committed journals restore their receipts before idempotency check.
+                    ensureBridgeRecovered(userRoot, state);
+
+                    const tokenRecord = state.tokens.get(body.token);
+
+                    const matchesTokenPlan = rec => {
+                        const canonicalSubmittedBooks = {};
+                        for (const [key, val] of Object.entries(submittedDecisions.books)) {
+                            const mappedKey = Object.hasOwn(rec.bookAliasMap, key)
+                                ? rec.bookAliasMap[key]
+                                : key;
+                            canonicalSubmittedBooks[mappedKey] = val;
+                        }
+                        const canonicalSubmittedDecisions = {
+                            ...(submittedDecisions.character ? { character: submittedDecisions.character } : {}),
+                            books: canonicalSubmittedBooks,
+                        };
+                        const expectedPlanSig = canonicalStringify({
+                            decisions: rec.normalizedDecisions,
+                            options: rec.normalizedOptions,
+                        });
+                        const submittedPlanSig = canonicalStringify({
+                            decisions: canonicalSubmittedDecisions,
+                            options: submittedOptions,
+                        });
+                        return expectedPlanSig === submittedPlanSig;
+                    };
+
+                    // 1) Idempotent receipt check FIRST (never write twice, never return wrong plan!)
+                    let existingReceipt = state.receipts.get(receiptKey) ?? null;
+                    if (!existingReceipt) {
+                        const diskStatus = readPersistedReceiptStatus(userRoot, body.clientRequestId);
+                        if (diskStatus.status === 'corrupt') {
+                            throw new BridgeError(500, 'receipt-corrupt', '既有提交回执文件已损坏，请人工核查后重试。');
+                        }
+                        existingReceipt = diskStatus.record;
+                    }
                     if (existingReceipt) {
-                        if (existingReceipt.sessionKey && existingReceipt.sessionKey !== sessionKey) {
-                            throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他会话。');
+                        if (existingReceipt.sessionBinding !== sessionBinding) {
+                            throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他用户或会话。');
+                        }
+                        if (tokenRecord) {
+                            if (tokenRecord.userRoot !== userRoot || tokenRecord.sessionKey !== sessionKey) {
+                                throw new BridgeError(403, 'bridge-token-forbidden', '预检令牌属于其他用户或会话。');
+                            }
+                            if (!matchesTokenPlan(tokenRecord)) {
+                                throw new BridgeError(409, 'receipt-plan-conflict', '同一 clientRequestId 对应的提交选项或决策与既有回执不一致。');
+                            }
+                            const currentPlanDigest = computePlanDigest(tokenRecord);
+                            if (currentPlanDigest !== existingReceipt.planDigest) {
+                                throw new BridgeError(409, 'receipt-plan-conflict', '同一 clientRequestId 对应的导入计划与既有回执不一致。');
+                            }
                         }
                         state.receipts.set(receiptKey, existingReceipt);
                         return existingReceipt.response;
                     }
 
                     // 2) Validate token ownership, consumption, expiry
-                    const tokenRecord = state.tokens.get(body.token);
                     if (!tokenRecord) {
                         throw new BridgeError(409, 'bridge-token-invalid', '预检令牌不存在或已失效，请重新预检。');
                     }
@@ -2851,26 +3542,7 @@ export function createBridgeRouter(_services, options = {}) {
                     }
 
                     // 3) Verify exact match of normalized decisions & options (any change -> 409!)
-                    const canonicalSubmittedBooks = {};
-                    for (const [key, val] of Object.entries(submittedDecisions.books)) {
-                        const mappedKey = Object.hasOwn(tokenRecord.bookAliasMap, key)
-                            ? tokenRecord.bookAliasMap[key]
-                            : key;
-                        canonicalSubmittedBooks[mappedKey] = val;
-                    }
-                    const canonicalSubmittedDecisions = {
-                        ...(submittedDecisions.character ? { character: submittedDecisions.character } : {}),
-                        books: canonicalSubmittedBooks,
-                    };
-                    const expectedPlanSig = canonicalStringify({
-                        decisions: tokenRecord.normalizedDecisions,
-                        options: tokenRecord.normalizedOptions,
-                    });
-                    const submittedPlanSig = canonicalStringify({
-                        decisions: canonicalSubmittedDecisions,
-                        options: submittedOptions,
-                    });
-                    if (expectedPlanSig !== submittedPlanSig) {
+                    if (!matchesTokenPlan(tokenRecord)) {
                         throw new BridgeError(409, 'bridge-plan-mismatch', '提交的选项或冲突决策与预检令牌不一致，请重新预检。');
                     }
 
@@ -2883,10 +3555,7 @@ export function createBridgeRouter(_services, options = {}) {
                         );
                     }
 
-                    // 5) Recover any prior crashed staging transaction before committing
-                    recoverBridgeStaging(userRoot);
-
-                    // 6) Re-verify target directory snapshot & ensure no target file appeared concurrently
+                    // 5) Re-verify target directory snapshot & ensure no target file appeared concurrently
                     const currentSnapshot = computeDirectorySnapshotHash(directories);
                     if (currentSnapshot !== tokenRecord.targetSnapshot) {
                         throw new BridgeError(409, 'target-snapshot-changed', '目标素材目录自预检后已发生变化，请重新预检。');
@@ -2897,122 +3566,220 @@ export function createBridgeRouter(_services, options = {}) {
                         }
                     }
 
+                    // 6) Pre-compute sanitized atomic receipt BEFORE touching any files (including 0-file commits!)
+                    const receiptId = `rcpt_${crypto.randomBytes(12).toString('hex')}`;
+                    const committedAt = new Date(now()).toISOString();
+                    const planDigest = computePlanDigest(tokenRecord);
+                    const receiptRecord = buildSanitizedReceiptRecord({
+                        receiptId,
+                        clientRequestId: body.clientRequestId,
+                        committedAt,
+                        sessionBinding,
+                        planDigest,
+                        plan: tokenRecord.plan,
+                    });
+
                     // 7) Atomically consume token BEFORE writing
                     tokenRecord.consumed = true;
 
-                    // 8) Same-disk recoverable staging commit
+                    // 8) Same-disk recoverable staging commit (with relative allowlist paths & dev/ino proof)
                     const txId = crypto.randomBytes(12).toString('hex');
                     const txDir = path.join(userRoot, '.bridge-staging', `tx-${txId}`);
                     const journalPath = path.join(txDir, 'journal.json');
 
-                    const stagedFiles = tokenRecord.plan.filesToWrite.map((file, idx) => ({
-                        kind: file.kind,
-                        id: file.id,
-                        filename: file.filename,
-                        targetDir: file.targetDir,
-                        finalPath: file.finalPath,
-                        stagedPath: path.join(txDir, `staged-${idx}${path.extname(file.filename)}`),
-                        bytes: file.bytes,
-                        sha256: file.sha256,
-                    }));
+                    const stagedFiles = tokenRecord.plan.filesToWrite.map((file, idx) => {
+                        const stagedRelPath = `staged-${idx}${path.extname(file.filename)}`;
+                        const finalRelPath = `${file.kind === 'character' ? 'characters' : 'worlds'}/${file.filename}`;
+                        const resolvedFinal = resolveSafeFinalPath(userRoot, finalRelPath, file.kind);
+                        if (!resolvedFinal || resolvedFinal.resolvedPath !== path.resolve(file.finalPath)) {
+                            throw new BridgeError(500, 'invalid-target-path', '目标文件路径不在受控目录内。');
+                        }
+                        return {
+                            kind: file.kind,
+                            id: file.id,
+                            filename: file.filename,
+                            targetDir: file.targetDir,
+                            finalPath: file.finalPath,
+                            finalRelPath,
+                            stagedRelPath,
+                            stagedPath: path.join(txDir, stagedRelPath),
+                            bytes: file.bytes,
+                            sha256: file.sha256,
+                        };
+                    });
 
                     const journalFiles = stagedFiles.map(f => ({
                         kind: f.kind,
                         id: f.id,
-                        stagedPath: f.stagedPath,
-                        finalPath: f.finalPath,
+                        stagedRelPath: f.stagedRelPath,
+                        finalRelPath: f.finalRelPath,
                         sha256: f.sha256,
                         bytesLength: f.bytes.length,
                     }));
 
+                    const txCreatedAt = new Date(now()).toISOString();
+                    fs.mkdirSync(txDir, { recursive: true });
+                    fsyncDirBestEffort(path.dirname(txDir));
+
+                    let committedDurable = false;
+
                     if (stagedFiles.length > 0) {
                         fs.mkdirSync(directories.characters, { recursive: true });
                         fs.mkdirSync(directories.worlds, { recursive: true });
-                        fs.mkdirSync(txDir, { recursive: true });
 
-                        const journal = {
+                        writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
                             txId,
                             clientRequestId: body.clientRequestId,
-                            createdAt: new Date(now()).toISOString(),
+                            createdAt: txCreatedAt,
                             state: 'staging',
                             files: journalFiles,
-                        };
-                        writeJsonAtomicFsyncSync(journalPath, journal);
+                        }));
 
-                        const placedFiles = [];
+                        const placedEntries = [];
                         try {
-                            for (const file of stagedFiles) {
+                            for (let i = 0; i < stagedFiles.length; i++) {
+                                const file = stagedFiles[i];
                                 writeFileFsyncSync(file.stagedPath, file.bytes);
+                                const st = fs.lstatSync(file.stagedPath, { bigint: true });
+                                journalFiles[i].stagedDev = String(st.dev);
+                                journalFiles[i].stagedIno = String(st.ino);
                             }
+                            fsyncDirBestEffort(txDir);
 
-                            journal.state = 'committing';
-                            writeJsonAtomicFsyncSync(journalPath, journal);
+                            writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
+                                txId,
+                                clientRequestId: body.clientRequestId,
+                                createdAt: txCreatedAt,
+                                state: 'committing',
+                                files: journalFiles,
+                            }));
 
                             for (let i = 0; i < stagedFiles.length; i++) {
                                 const file = stagedFiles[i];
                                 if (typeof onBeforeCommitFile === 'function') {
-                                    await onBeforeCommitFile({ index: i, file, txId });
+                                    await onBeforeCommitFile({ index: i, file, txId, txDir });
                                 }
                                 fs.linkSync(file.stagedPath, file.finalPath);
-                                placedFiles.push(file);
+                                placedEntries.push(journalFiles[i]);
                                 fsyncDirBestEffort(file.targetDir);
                             }
 
-                            journal.state = 'committed';
-                            writeJsonAtomicFsyncSync(journalPath, journal);
+                            // Single atomic journal transition to 'committed' with embedded sanitized receipt!
+                            writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
+                                txId,
+                                clientRequestId: body.clientRequestId,
+                                createdAt: txCreatedAt,
+                                state: 'committed',
+                                files: journalFiles,
+                                receipt: receiptRecord,
+                            }));
+                            committedDurable = true;
                         } catch (commitErr) {
-                            // Roll back ONLY files placed by THIS tx matching exact SHA-256
-                            for (let i = placedFiles.length - 1; i >= 0; i--) {
-                                const file = placedFiles[i];
-                                removeCommittedFileIfHashMatches(userRoot, file.finalPath, file.sha256);
+                            if (!committedDurable) {
+                                // Roll back ONLY files proven by dev/ino hardlink ownership placed by THIS tx
+                                let allRolledBack = true;
+                                for (let i = placedEntries.length - 1; i >= 0; i--) {
+                                    const outcome = removeOwnedCommittedFile(userRoot, txDir, placedEntries[i]);
+                                    if (!outcome.removed && outcome.reason !== 'final-missing') {
+                                        allRolledBack = false;
+                                    }
+                                }
+                                if (allRolledBack) {
+                                    try {
+                                        fs.rmSync(txDir, { recursive: true, force: true });
+                                        fsyncDirBestEffort(path.dirname(txDir));
+                                    } catch {
+                                        state.recoveredRoots.delete(userRoot);
+                                    }
+                                } else {
+                                    state.recoveredRoots.delete(userRoot);
+                                }
+                                if (commitErr instanceof BridgeError) throw commitErr;
+                                if (commitErr && commitErr.code === 'EEXIST') {
+                                    throw new BridgeError(409, 'target-already-exists', '提交落盘时目标文件已存在，已安全回滚。');
+                                }
+                                throw new BridgeError(500, 'bridge-commit-failed', '提交落盘失败，已回滚本次写入。');
                             }
-                            try {
-                                fs.rmSync(txDir, { recursive: true, force: true });
-                            } catch {
-                                // Best-effort cleanup; next recovery will clean up.
-                            }
-                            if (commitErr instanceof BridgeError) throw commitErr;
-                            if (commitErr && commitErr.code === 'EEXIST') {
-                                throw new BridgeError(409, 'target-already-exists', '提交落盘时目标文件已存在，已安全回滚。');
-                            }
-                            throw new BridgeError(500, 'bridge-commit-failed', '提交落盘失败，已回滚本次写入。');
+                            throw commitErr;
                         }
+                    } else {
+                        // 0-file-to-write (all reused/skipped): still write committed journal atomically!
+                        writeJsonAtomicFsyncSync(journalPath, buildSanitizedJournal({
+                            txId,
+                            clientRequestId: body.clientRequestId,
+                            createdAt: txCreatedAt,
+                            state: 'committed',
+                            files: [],
+                            receipt: receiptRecord,
+                        }));
+                        committedDurable = true;
                     }
 
-                    const receiptId = `rcpt_${crypto.randomBytes(12).toString('hex')}`;
-                    const response = {
-                        schemaVersion: BRIDGE_SCHEMA_VERSION,
-                        receiptId,
-                        clientRequestId: body.clientRequestId,
-                        importedCharacterId: tokenRecord.plan.importedCharacterId,
-                        importedWorldbookIds: tokenRecord.plan.importedWorldbookIds,
-                        reusedIds: tokenRecord.plan.reusedIds,
-                        createdIds: tokenRecord.plan.createdIds,
-                        skippedIds: tokenRecord.plan.skippedIds,
-                        recommendedWorkOptions: tokenRecord.plan.recommendedWorkOptions,
-                        notices: tokenRecord.plan.notices,
-                    };
+                    // 9) Post-commit durable receipt persistence:
+                    //    CRITICAL: Never roll back target files and NEVER remove txDir if receipt persistence fails!
+                    try {
+                        if (typeof onAfterCommittedJournal === 'function') {
+                            await onAfterCommittedJournal({
+                                txId,
+                                txDir,
+                                receiptId,
+                                clientRequestId: body.clientRequestId,
+                                receiptRecord,
+                            });
+                        }
+                        if (typeof onBeforePersistReceipt === 'function') {
+                            await onBeforePersistReceipt({
+                                txId,
+                                txDir,
+                                receiptId,
+                                clientRequestId: body.clientRequestId,
+                                receiptRecord,
+                            });
+                        }
+                        persistReceiptAndVerify(userRoot, receiptRecord);
+                    } catch (persistErr) {
+                        state.recoveredRoots.delete(userRoot);
+                        if (persistErr instanceof BridgeError) throw persistErr;
+                        throw new BridgeError(
+                            500,
+                            'receipt-persist-failed',
+                            '入库提交已完成，但独立回执落盘失败；事务日志已保留，可稍后恢复或重查回执。',
+                            { committed: true, receiptId, clientRequestId: body.clientRequestId },
+                        );
+                    }
 
-                    const receiptRecord = {
-                        receiptId,
-                        clientRequestId: body.clientRequestId,
-                        userRoot,
-                        sessionKey,
-                        committedAt: new Date(now()).toISOString(),
-                        response,
-                    };
-                    persistReceipt(userRoot, receiptRecord);
                     state.receipts.set(receiptKey, receiptRecord);
 
-                    if (stagedFiles.length > 0) {
+                    if (typeof onAfterPersistReceipt === 'function') {
                         try {
-                            fs.rmSync(txDir, { recursive: true, force: true });
-                        } catch {
-                            // Best-effort cleanup
+                            await onAfterPersistReceipt({
+                                txId,
+                                txDir,
+                                receiptId,
+                                clientRequestId: body.clientRequestId,
+                                receiptRecord,
+                            });
+                        } catch (afterErr) {
+                            state.recoveredRoots.delete(userRoot);
+                            if (afterErr instanceof BridgeError) throw afterErr;
+                            throw new BridgeError(
+                                500,
+                                'post-commit-cleanup-failed',
+                                '入库与回执均已落盘，但临时事务目录清理中断；下次恢复将自动清理。',
+                                { committed: true, receiptId, clientRequestId: body.clientRequestId },
+                            );
                         }
                     }
 
-                    return response;
+                    // 10) Remove txDir ONLY AFTER persisted receipt has been verified on disk
+                    try {
+                        fs.rmSync(txDir, { recursive: true, force: true });
+                        fsyncDirBestEffort(path.dirname(txDir));
+                    } catch {
+                        state.recoveredRoots.delete(userRoot);
+                    }
+
+                    return receiptRecord.response;
                 });
 
                 return res.status(200).json(responsePayload);
@@ -3022,7 +3789,7 @@ export function createBridgeRouter(_services, options = {}) {
         },
     );
 
-    // 3. GET /receipt/:clientRequestId — read-only recovery of committed receipt (ZERO writes!)
+    // 3. GET /receipt/:clientRequestId — strictly read-only recovery of committed receipt (ZERO disk writes!)
     router.get('/receipt/:clientRequestId', (req, res) => {
         try {
             const clientRequestId = req.params.clientRequestId;
@@ -3031,16 +3798,22 @@ export function createBridgeRouter(_services, options = {}) {
             }
             const userRoot = path.resolve(req.user.directories.root);
             const sessionKey = deriveSessionKey(req);
+            const sessionBinding = computeSessionBinding(userRoot, sessionKey);
             const receiptKey = `${userRoot}\0${clientRequestId}`;
-            const record = state.receipts.get(receiptKey) ?? readPersistedReceipt(userRoot, clientRequestId);
+
+            let record = state.receipts.get(receiptKey) ?? null;
+            if (!record) {
+                const diskStatus = readPersistedReceiptStatus(userRoot, clientRequestId);
+                if (diskStatus.status === 'corrupt') {
+                    throw new BridgeError(500, 'receipt-corrupt', '提交回执文件已损坏。');
+                }
+                record = diskStatus.record;
+            }
             if (!record) {
                 throw new BridgeError(404, 'receipt-not-found', '找不到对应的提交回执。');
             }
-            if (record.userRoot && path.resolve(record.userRoot) !== userRoot) {
-                throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他用户。');
-            }
-            if (record.sessionKey && record.sessionKey !== sessionKey) {
-                throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他会话。');
+            if (record.sessionBinding !== sessionBinding) {
+                throw new BridgeError(403, 'bridge-session-mismatch', '回执属于其他用户或会话。');
             }
             state.receipts.set(receiptKey, record);
             return res.status(200).json(record.response);

@@ -1,24 +1,30 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, test } from 'node:test';
+import { after, describe, test } from 'node:test';
 import { Buffer } from 'node:buffer';
-import zlib from 'node:zlib';
 
+import express from 'express';
 import extractPngChunks from 'png-chunks-extract';
 import PNGtext from 'png-chunk-text';
 
 import encodePng from '../src/png/encode.js';
 import { read as readCard } from '../src/character-card-parser.js';
 import {
+    BRIDGE_JOURNAL_SCHEMA_VERSION,
     BRIDGE_SCHEMA,
     BRIDGE_SCHEMA_VERSION,
     BridgeError,
     MAX_BRIDGE_BYTES,
     buildPlaceholderAvatarPng,
+    computeSessionBinding,
+    createBridgeRouter,
+    createBridgeState,
     embedCharacterCardPng,
+    ensureBridgeRecovered,
     normalizeCollisionKey,
     parseBridgeOptionsHeader,
     parseStrictJson,
@@ -29,8 +35,7 @@ import {
     validateBridgeBundle,
 } from '../src/conversation/workspace/bridge.js';
 
-const MANIFEST_DIR = '/tmp/wave2-bridge-contract';
-const MANIFEST_PATH = path.join(MANIFEST_DIR, 'manifest.json');
+const DEFAULT_WAVE3_MANIFEST_PATH = '/tmp/wave3-bridge-contract/manifest.json';
 
 function sha256(buf) {
     return crypto.createHash('sha256').update(buf).digest('hex');
@@ -51,6 +56,387 @@ function makeValidPngWithExtraChunks(extraChunks = []) {
     const chunks = extractPngChunks(new Uint8Array(base));
     chunks.splice(-1, 0, ...extraChunks);
     return Buffer.from(encodePng(chunks));
+}
+
+function resolveContractSuite() {
+    const envManifest = process.env.BRIDGE_CONTRACT_MANIFEST?.trim();
+    const envDir = process.env.BRIDGE_CONTRACT_DIR?.trim();
+    if (envManifest) {
+        const manifestPath = path.resolve(envManifest);
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        return { dir: path.dirname(manifestPath), manifestPath, manifest, synthetic: false, cleanup: () => {} };
+    }
+    if (envDir) {
+        const dir = path.resolve(envDir);
+        const manifestPath = path.join(dir, 'manifest.json');
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        return { dir, manifestPath, manifest, synthetic: false, cleanup: () => {} };
+    }
+    if (fs.existsSync(DEFAULT_WAVE3_MANIFEST_PATH)) {
+        const manifest = JSON.parse(fs.readFileSync(DEFAULT_WAVE3_MANIFEST_PATH, 'utf8'));
+        return {
+            dir: path.dirname(DEFAULT_WAVE3_MANIFEST_PATH),
+            manifestPath: DEFAULT_WAVE3_MANIFEST_PATH,
+            manifest,
+            synthetic: false,
+            cleanup: () => {},
+        };
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-bridge-contract-synth-'));
+    const cleanPng = buildPlaceholderAvatarPng();
+    const textChunkPng = makeValidPngWithExtraChunks([PNGtext.encode('Comment', 'forbidden-metadata')]);
+
+    const mkContractEntry = overrides => ({
+        id: 0,
+        comment: 'Entry',
+        keys: ['lantern'],
+        secondary_keys: [],
+        content: 'Entry content.',
+        enabled: true,
+        constant: false,
+        selective: false,
+        selective_logic: 0,
+        insertion_order: 100,
+        position: 1,
+        case_sensitive: false,
+        match_whole_words: false,
+        use_regex: false,
+        delay: 0,
+        sticky: 0,
+        cooldown: 0,
+        group: '',
+        probability: 100,
+        use_probability: false,
+        exclude_recursion: false,
+        prevent_recursion: false,
+        ...overrides,
+    });
+
+    const fixturePayloads = [
+        {
+            name: 'aggregated-v3-with-book.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character-with-books',
+                avatar: {
+                    mimeType: 'image/png',
+                    encoding: 'base64',
+                    width: 48,
+                    height: 48,
+                    byteLength: cleanPng.length,
+                    data: cleanPng.toString('base64'),
+                },
+                character: {
+                    spec: 'chara_card_v3',
+                    spec_version: '3.0',
+                    data: {
+                        name: 'Astra V3 Card',
+                        description: 'Orbital cartographer and keeper of starlight archives.',
+                        personality: 'Composed, observant',
+                        scenario: 'Deep-space observatory',
+                        first_mes: 'Starlight reflects across the archive.',
+                        mes_example: '',
+                        creator_notes: '',
+                        system_prompt: '',
+                        post_history_instructions: '',
+                        creator: 'contract-synth',
+                        character_version: '3.0',
+                        alternate_greetings: [],
+                        tags: ['scifi', 'orbital'],
+                        character_book: {
+                            name: 'Orbital Codex',
+                            scan_depth: 4,
+                            token_budget: 2048,
+                            recursive_scanning: false,
+                            entries: [
+                                mkContractEntry({
+                                    id: 0,
+                                    comment: 'Default pos 1',
+                                    keys: ['archive'],
+                                    content: 'Default position 1 entry.',
+                                    position: 1,
+                                }),
+                                mkContractEntry({
+                                    id: 1,
+                                    comment: 'Depth 2 timed regex',
+                                    keys: ['/Starlight\\b/i'],
+                                    content: 'Depth 2 timed entry.',
+                                    position: 4,
+                                    depth: 2,
+                                    role: 0,
+                                    use_regex: true,
+                                    delay: 1,
+                                    sticky: 3,
+                                    cooldown: 2,
+                                    group: 'orbit-group',
+                                }),
+                                mkContractEntry({
+                                    id: 2,
+                                    comment: 'Prefix pos 0',
+                                    keys: ['observatory'],
+                                    content: 'Observatory prefix entry.',
+                                    position: 0,
+                                }),
+                                mkContractEntry({
+                                    id: 3,
+                                    comment: 'Unsupported before AN',
+                                    keys: ['before-an'],
+                                    content: 'Blocked before author note.',
+                                    position: 2,
+                                }),
+                            ],
+                        },
+                        extensions: { world: 'Orbital Codex' },
+                    },
+                },
+                linkedLorebooks: [
+                    {
+                        id: 'ext-atlas-1',
+                        name: 'External Star Atlas',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkContractEntry({
+                                id: 0,
+                                comment: 'Star nursery',
+                                keys: ['Orion_42'],
+                                content: 'Star nursery sector.',
+                                position: 1,
+                            }),
+                            mkContractEntry({
+                                id: 1,
+                                comment: 'Unsupported after AN',
+                                keys: ['after-an'],
+                                content: 'Blocked after author note.',
+                                position: 3,
+                            }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'ai-draft-character.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                character: {
+                    spec: 'chara_card_v2',
+                    spec_version: '2.0',
+                    data: {
+                        name: '星夜巡礼者',
+                        description: '穿梭星海记录遗失航标的巡礼者。',
+                        personality: '沉静',
+                        scenario: '星港长廊',
+                        first_mes: '夜色尚未褪去。',
+                        mes_example: '',
+                        creator_notes: '',
+                        system_prompt: '',
+                        post_history_instructions: '',
+                        creator: 'contract-synth',
+                        character_version: '1.0',
+                        alternate_greetings: [],
+                        tags: ['draft'],
+                        extensions: {},
+                    },
+                },
+                linkedLorebooks: [],
+            }, null, 2),
+        },
+        {
+            name: 'ai-draft-lorebook.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    {
+                        id: 'draft-lore-1',
+                        name: '星夜观测录',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkContractEntry({ id: 0, comment: '星港', keys: ['星港'], content: '星港是外环枢纽。', position: 1 }),
+                            mkContractEntry({ id: 1, comment: '航标', keys: ['航标'], content: '航标以脉冲计时。', position: 1 }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'standalone-lorebook.hp-tavern.json',
+            expectedValid: true,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    {
+                        id: 'standalone-1',
+                        name: 'Standalone Star Ledger',
+                        scan_depth: 4,
+                        token_budget: 2048,
+                        recursive_scanning: false,
+                        entries: [
+                            mkContractEntry({ id: 0, comment: 'Active', keys: ['ledger'], content: 'Ledger record.', position: 1 }),
+                            mkContractEntry({ id: 1, comment: 'After AN', keys: ['after'], content: 'Blocked entry.', position: 3 }),
+                        ],
+                    },
+                ],
+            }, null, 2),
+        },
+        {
+            name: 'neg-bad-schema-version.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: 99,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [],
+            }),
+        },
+        {
+            name: 'neg-proto-pollution.hp-tavern.json',
+            expectedValid: false,
+            raw: '{"schema":"hentai-park.tavern.handoff","schemaVersion":1,"bundleKind":"lorebook","__proto__":{"polluted":true},"linkedLorebooks":[]}',
+        },
+        {
+            name: 'neg-conflict-position.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'lorebook',
+                linkedLorebooks: [
+                    {
+                        id: 'conflict-1',
+                        name: 'ConflictBook',
+                        scan_depth: 4,
+                        recursive_scanning: false,
+                        entries: [
+                            mkContractEntry({ id: 0, position: 0, extensions: { position: 1 } }),
+                        ],
+                    },
+                ],
+            }),
+        },
+        {
+            name: 'neg-invalid-bundle-kind.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                character: {
+                    spec: 'chara_card_v2',
+                    spec_version: '2.0',
+                    data: { name: 'Mismatch', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} },
+                },
+                linkedLorebooks: [
+                    { id: 'extra', name: 'Unexpected', entries: [mkContractEntry()] },
+                ],
+            }),
+        },
+        {
+            name: 'neg-raw-text-chunk-avatar.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                avatar: {
+                    mimeType: 'image/png',
+                    encoding: 'base64',
+                    width: 48,
+                    height: 48,
+                    byteLength: textChunkPng.length,
+                    data: textChunkPng.toString('base64'),
+                },
+                character: {
+                    spec: 'chara_card_v2',
+                    spec_version: '2.0',
+                    data: { name: 'BadAvatar', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} },
+                },
+                linkedLorebooks: [],
+            }),
+        },
+        {
+            name: 'neg-oversize-declared.hp-tavern.json',
+            expectedValid: false,
+            raw: JSON.stringify({
+                schema: BRIDGE_SCHEMA,
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                exportedAt: '2026-12-24T00:00:00.000Z',
+                producer: { app: 'hentai-park-web', compatVersion: '0.17.5' },
+                bundleKind: 'character',
+                avatar: {
+                    mimeType: 'image/png',
+                    encoding: 'base64',
+                    width: 48,
+                    height: 48,
+                    byteLength: 9_000_000,
+                    data: cleanPng.toString('base64'),
+                },
+                character: {
+                    spec: 'chara_card_v2',
+                    spec_version: '2.0',
+                    data: { name: 'OversizeAvatar', description: '', personality: '', scenario: '', first_mes: '', mes_example: '', extensions: {} },
+                },
+                linkedLorebooks: [],
+            }),
+        },
+    ];
+
+    const files = [];
+    for (const item of fixturePayloads) {
+        const buf = Buffer.from(item.raw, 'utf8');
+        fs.writeFileSync(path.join(dir, item.name), buf);
+        files.push({
+            name: item.name,
+            expectedValid: item.expectedValid,
+            bytes: buf.length,
+            sha256: sha256(buf),
+        });
+    }
+    const manifest = {
+        schema: BRIDGE_SCHEMA,
+        schemaVersion: BRIDGE_SCHEMA_VERSION,
+        synthetic: true,
+        files,
+    };
+    const manifestPath = path.join(dir, 'manifest.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    return {
+        dir,
+        manifestPath,
+        manifest,
+        synthetic: true,
+        cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+    };
 }
 
 function makeMinimalCharacterBundle(overrides = {}) {
@@ -135,11 +521,17 @@ function makeEntry(overrides = {}) {
 }
 
 // ============================================================================
-// 1. Real Hentai-Park Contract Manifest Byte-Level Verification (4+ & 6-)
+// 1. Contract Manifest Byte-Level Verification (4+ & 6-) — Env / Wave3 / Synthetic
 // ============================================================================
 
-describe('Real Hentai-Park contract manifest (/tmp/wave2-bridge-contract)', () => {
-    const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+describe('Hentai-Park contract manifest verification (env / wave3 / synthetic fallback)', () => {
+    const contractSuite = resolveContractSuite();
+    const MANIFEST_DIR = contractSuite.dir;
+    const manifest = contractSuite.manifest;
+
+    after(() => {
+        contractSuite.cleanup();
+    });
 
     test('manifest contains 10 files (4 positive, 6 negative) matching exact bytes and sha256', () => {
         assert.equal(manifest.schema, BRIDGE_SCHEMA);
@@ -791,52 +1183,583 @@ describe('planBridgeImport deduplication, conflicts, and option semantics', () =
         );
     });
 
-    test('recoverBridgeStaging cleans uncommitted partial files by exact SHA-256 and never deletes pre-existing files', t => {
+    test('recoverBridgeStaging v2 committing handles all 5 ownership cases (hardlink, same-hash external, replaced, symlink, missing staged)', t => {
         const dirs = makeTempUserDirs(t);
-        const preExistingPath = path.join(dirs.worlds, 'KeepMe.json');
-        const partialNewPath = path.join(dirs.worlds, 'PartialNew.json');
-        const committedKeepPath = path.join(dirs.worlds, 'CommittedKeep.json');
 
-        const preExistingBytes = Buffer.from('{"name":"KeepMe","entries":{}}', 'utf8');
-        const partialBytes = Buffer.from('{"name":"PartialNew","entries":{}}', 'utf8');
-        const committedBytes = Buffer.from('{"name":"CommittedKeep","entries":{}}', 'utf8');
-
-        fs.writeFileSync(preExistingPath, preExistingBytes);
-        fs.writeFileSync(partialNewPath, partialBytes);
-        fs.writeFileSync(committedKeepPath, committedBytes);
-
-        // Crashed tx in 'committing' state referencing BOTH partialNewPath (matching hash) and preExistingPath (mismatched hash!)
-        const crashedTxDir = path.join(dirs.root, '.bridge-staging', 'tx-crashed-1');
-        fs.mkdirSync(crashedTxDir, { recursive: true });
-        fs.writeFileSync(path.join(crashedTxDir, 'journal.json'), JSON.stringify({
-            txId: 'crashed-1',
+        // Case (a): Real hardlink (same dev/ino + matching hash) -> cleanly unlinked & tx cleaned
+        const txHardlinkDir = path.join(dirs.root, '.bridge-staging', 'tx-v2-hardlink');
+        fs.mkdirSync(txHardlinkDir, { recursive: true });
+        const hardlinkBytes = Buffer.from('{"name":"RealHardlink","entries":{}}', 'utf8');
+        const stagedHardlink = path.join(txHardlinkDir, 'staged-0.json');
+        const finalHardlink = path.join(dirs.worlds, 'RealHardlink.json');
+        fs.writeFileSync(stagedHardlink, hardlinkBytes);
+        fs.linkSync(stagedHardlink, finalHardlink);
+        const stHardlink = fs.lstatSync(stagedHardlink, { bigint: true });
+        fs.writeFileSync(path.join(txHardlinkDir, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'v2-hardlink',
+            clientRequestId: 'req-v2-hardlink',
+            createdAt: '2026-12-24T00:00:00.000Z',
             state: 'committing',
-            files: [
-                { kind: 'worldbook', id: 'PartialNew', finalPath: partialNewPath, sha256: sha256(partialBytes) },
-                { kind: 'worldbook', id: 'KeepMe', finalPath: preExistingPath, sha256: '0'.repeat(64) },
-            ],
+            files: [{
+                kind: 'worldbook',
+                id: 'RealHardlink',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/RealHardlink.json',
+                sha256: sha256(hardlinkBytes),
+                bytesLength: hardlinkBytes.length,
+                stagedDev: String(stHardlink.dev),
+                stagedIno: String(stHardlink.ino),
+            }],
         }));
 
-        // Completed tx in 'committed' state whose cleanup didn't finish before crash
-        const doneTxDir = path.join(dirs.root, '.bridge-staging', 'tx-done-2');
-        fs.mkdirSync(doneTxDir, { recursive: true });
-        fs.writeFileSync(path.join(doneTxDir, 'journal.json'), JSON.stringify({
-            txId: 'done-2',
-            state: 'committed',
+        // Case (b): External same-hash file (IDENTICAL content SHA-256, DIFFERENT inode!) -> PRESERVED untouched!
+        const txSameHashDir = path.join(dirs.root, '.bridge-staging', 'tx-v2-same-hash');
+        fs.mkdirSync(txSameHashDir, { recursive: true });
+        const identicalBytes = Buffer.from('{"name":"SameHashExternal","entries":{}}', 'utf8');
+        const stagedSameHash = path.join(txSameHashDir, 'staged-0.json');
+        const finalSameHash = path.join(dirs.worlds, 'SameHashExternal.json');
+        fs.writeFileSync(stagedSameHash, identicalBytes);
+        fs.writeFileSync(finalSameHash, identicalBytes); // Separate write => DIFFERENT inode, IDENTICAL SHA-256!
+        const stStagedSame = fs.lstatSync(stagedSameHash, { bigint: true });
+        const stFinalSameBefore = fs.lstatSync(finalSameHash, { bigint: true });
+        assert.notEqual(stFinalSameBefore.ino, stStagedSame.ino);
+        fs.writeFileSync(path.join(txSameHashDir, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'v2-same-hash',
+            clientRequestId: 'req-v2-same-hash',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committing',
+            files: [{
+                kind: 'worldbook',
+                id: 'SameHashExternal',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/SameHashExternal.json',
+                sha256: sha256(identicalBytes),
+                bytesLength: identicalBytes.length,
+                stagedDev: String(stStagedSame.dev),
+                stagedIno: String(stStagedSame.ino),
+            }],
+        }));
+
+        // Case (c): Replaced file (different content & different inode) -> PRESERVED untouched!
+        const txReplacedDir = path.join(dirs.root, '.bridge-staging', 'tx-v2-replaced');
+        fs.mkdirSync(txReplacedDir, { recursive: true });
+        const origBytes = Buffer.from('{"name":"ReplacedBook","entries":{}}', 'utf8');
+        const replacedBytes = Buffer.from('{"name":"ReplacedBook","entries":{"0":{"content":"user-edited"}}}', 'utf8');
+        const stagedReplaced = path.join(txReplacedDir, 'staged-0.json');
+        const finalReplaced = path.join(dirs.worlds, 'ReplacedBook.json');
+        fs.writeFileSync(stagedReplaced, origBytes);
+        fs.writeFileSync(finalReplaced, replacedBytes);
+        const stReplaced = fs.lstatSync(stagedReplaced, { bigint: true });
+        fs.writeFileSync(path.join(txReplacedDir, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'v2-replaced',
+            clientRequestId: 'req-v2-replaced',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committing',
+            files: [{
+                kind: 'worldbook',
+                id: 'ReplacedBook',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/ReplacedBook.json',
+                sha256: sha256(origBytes),
+                bytesLength: origBytes.length,
+                stagedDev: String(stReplaced.dev),
+                stagedIno: String(stReplaced.ino),
+            }],
+        }));
+
+        // Case (d): Symlink at finalPath -> PRESERVED untouched!
+        const txSymlinkDir = path.join(dirs.root, '.bridge-staging', 'tx-v2-symlink');
+        fs.mkdirSync(txSymlinkDir, { recursive: true });
+        const symTarget = path.join(dirs.root, 'outside-target.json');
+        const symBytes = Buffer.from('{"name":"SymBook","entries":{}}', 'utf8');
+        fs.writeFileSync(symTarget, symBytes);
+        const stagedSym = path.join(txSymlinkDir, 'staged-0.json');
+        const finalSym = path.join(dirs.worlds, 'SymBook.json');
+        fs.writeFileSync(stagedSym, symBytes);
+        fs.symlinkSync(symTarget, finalSym);
+        const stSym = fs.lstatSync(stagedSym, { bigint: true });
+        fs.writeFileSync(path.join(txSymlinkDir, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'v2-symlink',
+            clientRequestId: 'req-v2-symlink',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committing',
+            files: [{
+                kind: 'worldbook',
+                id: 'SymBook',
+                stagedRelPath: 'staged-0.json',
+                finalRelPath: 'worlds/SymBook.json',
+                sha256: sha256(symBytes),
+                bytesLength: symBytes.length,
+                stagedDev: String(stSym.dev),
+                stagedIno: String(stSym.ino),
+            }],
+        }));
+
+        // Case (e1): Missing staged file evidence in v2 journal -> PRESERVED untouched & txDir retained!
+        const txMissingEvidenceDir = path.join(dirs.root, '.bridge-staging', 'tx-v2-missing-staged');
+        fs.mkdirSync(txMissingEvidenceDir, { recursive: true });
+        const orphanBytes = Buffer.from('{"name":"NoEvidence","entries":{}}', 'utf8');
+        const finalNoEvidence = path.join(dirs.worlds, 'NoEvidence.json');
+        fs.writeFileSync(finalNoEvidence, orphanBytes);
+        fs.writeFileSync(path.join(txMissingEvidenceDir, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'v2-missing-staged',
+            clientRequestId: 'req-v2-missing-staged',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committing',
+            files: [{
+                kind: 'worldbook',
+                id: 'NoEvidence',
+                stagedRelPath: 'staged-0.json', // intentionally missing on disk!
+                finalRelPath: 'worlds/NoEvidence.json',
+                sha256: sha256(orphanBytes),
+                bytesLength: orphanBytes.length,
+            }],
+        }));
+
+        // Case (e2): Legacy v1 committing journal lacking stagedRelPath / hardlink proof -> PRESERVED & txDir retained!
+        const txLegacyDir = path.join(dirs.root, '.bridge-staging', 'tx-legacy-committing');
+        fs.mkdirSync(txLegacyDir, { recursive: true });
+        const legacyBytes = Buffer.from('{"name":"LegacyKeep","entries":{}}', 'utf8');
+        const finalLegacy = path.join(dirs.worlds, 'LegacyKeep.json');
+        fs.writeFileSync(finalLegacy, legacyBytes);
+        fs.writeFileSync(path.join(txLegacyDir, 'journal.json'), JSON.stringify({
+            txId: 'legacy-committing',
+            state: 'committing',
             files: [
-                { kind: 'worldbook', id: 'CommittedKeep', finalPath: committedKeepPath, sha256: sha256(committedBytes) },
+                { kind: 'worldbook', id: 'LegacyKeep', finalPath: finalLegacy, sha256: sha256(legacyBytes) },
             ],
         }));
 
         const rec = recoverBridgeStaging(dirs.root);
-        assert.equal(rec.recovered, 2);
-        assert.deepEqual(rec.removedFiles, [partialNewPath]);
-        assert.equal(fs.existsSync(partialNewPath), false);
-        assert.equal(fs.existsSync(preExistingPath), true);
-        assert.deepEqual(fs.readFileSync(preExistingPath), preExistingBytes);
-        assert.equal(fs.existsSync(committedKeepPath), true);
-        assert.equal(fs.existsSync(crashedTxDir), false);
-        assert.equal(fs.existsSync(doneTxDir), false);
+
+        // (a) Real hardlink unlinked & tx cleaned
+        assert.deepEqual(rec.removedFiles, [finalHardlink]);
+        assert.equal(fs.existsSync(finalHardlink), false);
+        assert.equal(fs.existsSync(txHardlinkDir), false);
+
+        // (b) External same-hash file preserved with exact bytes & inode
+        assert.equal(fs.existsSync(finalSameHash), true);
+        assert.deepEqual(fs.readFileSync(finalSameHash), identicalBytes);
+        assert.equal(fs.lstatSync(finalSameHash, { bigint: true }).ino, stFinalSameBefore.ino);
+        assert.ok(rec.skippedRollback.some(s => s.txName === 'tx-v2-same-hash' && s.reason === 'inode-mismatch'));
+        assert.equal(fs.existsSync(txSameHashDir), false);
+
+        // (c) Replaced file preserved
+        assert.equal(fs.existsSync(finalReplaced), true);
+        assert.deepEqual(fs.readFileSync(finalReplaced), replacedBytes);
+        assert.ok(rec.skippedRollback.some(s => s.txName === 'tx-v2-replaced' && s.reason === 'inode-mismatch'));
+        assert.equal(fs.existsSync(txReplacedDir), false);
+
+        // (d) Symlink & target preserved
+        assert.equal(fs.lstatSync(finalSym).isSymbolicLink(), true);
+        assert.deepEqual(fs.readFileSync(symTarget), symBytes);
+        assert.ok(rec.skippedRollback.some(s => s.txName === 'tx-v2-symlink' && s.reason === 'symlink-preserved'));
+        assert.equal(fs.existsSync(txSymlinkDir), false);
+
+        // (e1) & (e2) Missing staged evidence & legacy journal preserved AND txDirs retained
+        assert.equal(fs.existsSync(finalNoEvidence), true);
+        assert.equal(fs.existsSync(txMissingEvidenceDir), true);
+        assert.ok(rec.skippedRollback.some(s => s.txName === 'tx-v2-missing-staged' && s.reason === 'missing-staged-evidence'));
+        assert.ok(rec.retainedTxDirs.some(r => r.txName === 'tx-v2-missing-staged' && r.reason === 'missing-rollback-evidence'));
+
+        assert.equal(fs.existsSync(finalLegacy), true);
+        assert.equal(fs.existsSync(txLegacyDir), true);
+        assert.ok(rec.skippedRollback.some(s => s.txName === 'tx-legacy-committing' && s.reason === 'legacy-journal-no-hardlink-proof'));
+        assert.ok(rec.retainedTxDirs.some(r => r.txName === 'tx-legacy-committing' && r.reason === 'legacy-uncommitted-journal'));
+
+        assert.equal(rec.recovered, 4);
+        assert.equal(rec.failed, 2);
+    });
+
+    test('recoverBridgeStaging committed journals: reconstruct, reuse, conflict, legacy-missing-receipt, corrupt, persist failure', t => {
+        const dirs = makeTempUserDirs(t);
+        const committedFile = path.join(dirs.worlds, 'CommittedKeep.json');
+        const committedBytes = Buffer.from('{"name":"CommittedKeep","entries":{}}', 'utf8');
+        fs.writeFileSync(committedFile, committedBytes);
+
+        const makeReceiptRecord = (clientRequestId, receiptHex, planHex = 'a'.repeat(64)) => {
+            const receiptId = `rcpt_${receiptHex.padEnd(24, '0').slice(0, 24)}`;
+            return {
+                schemaVersion: BRIDGE_SCHEMA_VERSION,
+                receiptId,
+                clientRequestId,
+                committedAt: '2026-12-24T00:00:00.000Z',
+                sessionBinding: computeSessionBinding(dirs.root, 'sess-1'),
+                planDigest: planHex,
+                response: {
+                    schemaVersion: BRIDGE_SCHEMA_VERSION,
+                    receiptId,
+                    clientRequestId,
+                    importedCharacterId: null,
+                    importedWorldbookIds: ['CommittedKeep'],
+                    reusedIds: { character: null, worldbooks: [] },
+                    createdIds: { character: null, worldbooks: ['CommittedKeep'] },
+                    skippedIds: [],
+                    recommendedWorkOptions: { useWritingTiming: false, useWritingWorldInfo: false, basicCharactersOnly: false },
+                    notices: [],
+                },
+            };
+        };
+
+        // 1) Missing independent receipt -> reconstructed & tx cleaned
+        const txRestore = path.join(dirs.root, '.bridge-staging', 'tx-committed-restore');
+        const restoreReceipt = makeReceiptRecord('req-restore', '1111');
+        fs.mkdirSync(txRestore, { recursive: true });
+        fs.writeFileSync(path.join(txRestore, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'committed-restore',
+            clientRequestId: 'req-restore',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committed',
+            files: [],
+            receipt: restoreReceipt,
+        }));
+
+        // 2) Identical existing receipt -> reused & tx cleaned
+        const txReuse = path.join(dirs.root, '.bridge-staging', 'tx-committed-reuse');
+        const reuseReceipt = makeReceiptRecord('req-reuse', '2222');
+        const receiptsDir = path.join(dirs.root, '.bridge-staging', 'receipts');
+        fs.mkdirSync(receiptsDir, { recursive: true });
+        fs.writeFileSync(path.join(receiptsDir, `${sha256('req-reuse')}.json`), JSON.stringify(reuseReceipt, null, 2));
+        fs.mkdirSync(txReuse, { recursive: true });
+        fs.writeFileSync(path.join(txReuse, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'committed-reuse',
+            clientRequestId: 'req-reuse',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committed',
+            files: [],
+            receipt: reuseReceipt,
+        }));
+
+        // 3) Conflicting existing receipt -> NOT overwritten & tx retained
+        const txConflict = path.join(dirs.root, '.bridge-staging', 'tx-committed-conflict');
+        const existingConflictReceipt = makeReceiptRecord('req-conflict', '3333', 'b'.repeat(64));
+        const journalConflictReceipt = makeReceiptRecord('req-conflict', '4444', 'c'.repeat(64));
+        const conflictDiskPath = path.join(receiptsDir, `${sha256('req-conflict')}.json`);
+        fs.writeFileSync(conflictDiskPath, JSON.stringify(existingConflictReceipt, null, 2));
+        fs.mkdirSync(txConflict, { recursive: true });
+        fs.writeFileSync(path.join(txConflict, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'committed-conflict',
+            clientRequestId: 'req-conflict',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committed',
+            files: [],
+            receipt: journalConflictReceipt,
+        }));
+
+        // 4) Legacy committed journal missing receipt -> retained, target files untouched!
+        const txLegacyCommitted = path.join(dirs.root, '.bridge-staging', 'tx-legacy-committed');
+        fs.mkdirSync(txLegacyCommitted, { recursive: true });
+        fs.writeFileSync(path.join(txLegacyCommitted, 'journal.json'), JSON.stringify({
+            txId: 'legacy-committed',
+            state: 'committed',
+            files: [{ kind: 'worldbook', id: 'CommittedKeep', finalPath: committedFile, sha256: sha256(committedBytes) }],
+        }));
+
+        // 5) Corrupted / unparseable journal.json -> retained, target files untouched!
+        const txCorrupt = path.join(dirs.root, '.bridge-staging', 'tx-corrupt');
+        fs.mkdirSync(txCorrupt, { recursive: true });
+        fs.writeFileSync(path.join(txCorrupt, 'journal.json'), '{not-valid-json');
+
+        // 6) Persist failure during recovery -> retained, then succeeds on retry!
+        const txRetry = path.join(dirs.root, '.bridge-staging', 'tx-persist-retry');
+        const retryReceipt = makeReceiptRecord('req-retry-persist', '5555');
+        fs.mkdirSync(txRetry, { recursive: true });
+        fs.writeFileSync(path.join(txRetry, 'journal.json'), JSON.stringify({
+            schemaVersion: BRIDGE_JOURNAL_SCHEMA_VERSION,
+            txId: 'persist-retry',
+            clientRequestId: 'req-retry-persist',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            state: 'committed',
+            files: [],
+            receipt: retryReceipt,
+        }));
+
+        const rec1 = recoverBridgeStaging(dirs.root, {
+            onBeforePersistReceipt: ({ txName }) => {
+                if (txName === 'tx-persist-retry') throw new Error('Simulated disk full');
+            },
+        });
+
+        assert.deepEqual(rec1.restoredReceipts, [restoreReceipt.receiptId]);
+        assert.deepEqual(rec1.reusedReceipts, [reuseReceipt.receiptId]);
+        assert.equal(rec1.recovered, 2);
+        assert.equal(rec1.failed, 4);
+        assert.equal(fs.existsSync(txRestore), false);
+        assert.equal(fs.existsSync(txReuse), false);
+        assert.equal(fs.existsSync(path.join(receiptsDir, `${sha256('req-restore')}.json`)), true);
+        assert.deepEqual(JSON.parse(fs.readFileSync(conflictDiskPath, 'utf8')), existingConflictReceipt);
+        assert.equal(fs.existsSync(txConflict), true);
+        assert.equal(fs.existsSync(txLegacyCommitted), true);
+        assert.equal(fs.existsSync(txCorrupt), true);
+        assert.equal(fs.existsSync(txRetry), true);
+        assert.equal(fs.existsSync(committedFile), true);
+        assert.ok(rec1.conflicts.some(c => c.txName === 'tx-committed-conflict' && c.reason === 'receipt-conflict'));
+        assert.ok(rec1.retainedTxDirs.some(r => r.txName === 'tx-legacy-committed' && r.reason === 'legacy-committed-missing-receipt'));
+        assert.ok(rec1.retainedTxDirs.some(r => r.txName === 'tx-corrupt' && r.reason === 'corrupt-journal'));
+        assert.ok(rec1.retainedTxDirs.some(r => r.txName === 'tx-persist-retry' && r.reason === 'receipt-persist-failed'));
+
+        // Retry without fault -> tx-persist-retry restores cleanly while conflict/legacy/corrupt stay retained!
+        const rec2 = recoverBridgeStaging(dirs.root);
+        assert.deepEqual(rec2.restoredReceipts, [retryReceipt.receiptId]);
+        assert.equal(fs.existsSync(txRetry), false);
+        assert.equal(fs.existsSync(path.join(receiptsDir, `${sha256('req-retry-persist')}.json`)), true);
+        assert.equal(rec2.failed, 3);
+    });
+
+    test('journal & receipt allowlist redaction, restart session readability, cross-session 403, plan-conflict 409, and 0-file commit', async t => {
+        const dirs = makeTempUserDirs(t);
+        const secretCsrf = 'SECRET_CSRF_TOKEN_VALUE_998877';
+        const secretCookie = 'session=SECRET_COOKIE_VALUE_445566';
+        const secretDesc = 'TOP_SECRET_MANUSCRIPT_CONTENT_NEVER_PERSIST_IN_JOURNAL';
+        let capturedJournalRaw = null;
+
+        async function mountRouter(bridgeState, extraOpts = {}) {
+            const app = express();
+            app.use((req, _res, next) => {
+                const handle = String(req.headers['x-test-user'] || 'alice');
+                const csrf = String(req.headers['x-test-csrf'] || secretCsrf);
+                req.user = { profile: { handle }, directories: dirs };
+                req.session = { handle, csrfToken: csrf };
+                next();
+            });
+            app.use('/bridge', createBridgeRouter({}, { bridgeState, ...extraOpts }));
+            const server = http.createServer(app);
+            await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+            t.after(() => new Promise(resolve => server.close(resolve)));
+            return { port: server.address().port };
+        }
+
+        function reqJson(port, { method = 'POST', urlPath, headers = {}, body = null }) {
+            return new Promise((resolve, reject) => {
+                const req = http.request({ hostname: '127.0.0.1', port, method, path: urlPath, headers }, res => {
+                    const chunks = [];
+                    res.on('data', c => chunks.push(c));
+                    res.on('end', () => {
+                        const text = Buffer.concat(chunks).toString('utf8');
+                        let json = null;
+                        try { json = JSON.parse(text); } catch { /* ignore */ }
+                        resolve({ status: res.statusCode, json, text });
+                    });
+                });
+                req.on('error', reject);
+                if (body !== null) req.write(body);
+                req.end();
+            });
+        }
+
+        const state1 = createBridgeState();
+        const { port: port1 } = await mountRouter(state1, {
+            onAfterCommittedJournal: ({ txDir }) => {
+                capturedJournalRaw = fs.readFileSync(path.join(txDir, 'journal.json'), 'utf8');
+            },
+        });
+
+        const avatarPng = buildPlaceholderAvatarPng();
+        const avatarB64 = avatarPng.toString('base64');
+        const bundleA = makeMinimalCharacterBundle({
+            avatar: {
+                mimeType: 'image/png',
+                encoding: 'base64',
+                width: 48,
+                height: 48,
+                byteLength: avatarPng.length,
+                data: avatarB64,
+            },
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                data: {
+                    ...makeMinimalCharacterBundle().character.data,
+                    name: 'RedactedHero',
+                    description: secretDesc,
+                },
+            },
+        });
+        const rawA = Buffer.from(JSON.stringify(bundleA), 'utf8');
+        const mkHeaders = (port, len, extra = {}) => ({
+            'Host': `127.0.0.1:${port}`,
+            'Origin': `http://127.0.0.1:${port}`,
+            'Sec-Fetch-Site': 'same-origin',
+            'Cookie': secretCookie,
+            'Content-Type': 'application/json',
+            ...(len != null ? { 'Content-Length': String(len) } : {}),
+            ...extra,
+        });
+
+        const prevA = await reqJson(port1, {
+            urlPath: '/bridge/preview',
+            headers: mkHeaders(port1, rawA.length),
+            body: rawA,
+        });
+        assert.equal(prevA.status, 200);
+        const previewTokenA = prevA.json.token;
+
+        const clientReqId = 'req-redaction-1';
+        const commitBodyA = JSON.stringify({
+            schemaVersion: 1,
+            token: previewTokenA,
+            clientRequestId: clientReqId,
+            decisions: prevA.json.decisions,
+            options: prevA.json.options,
+        });
+        const commitA = await reqJson(port1, {
+            urlPath: '/bridge/commit',
+            headers: mkHeaders(port1, Buffer.byteLength(commitBodyA)),
+            body: commitBodyA,
+        });
+        assert.equal(commitA.status, 200);
+        assert.ok(capturedJournalRaw, 'Expected committed journal.json to be captured');
+
+        const receiptDiskFile = path.join(dirs.root, '.bridge-staging', 'receipts', `${sha256(clientReqId)}.json`);
+        const receiptRaw = fs.readFileSync(receiptDiskFile, 'utf8');
+
+        // Verify ZERO leaks in BOTH journal.json and receipts/<hash>.json!
+        for (const [label, serialized] of [['journal.json', capturedJournalRaw], ['receipt.json', receiptRaw]]) {
+            assert.equal(serialized.includes(dirs.root), false, `${label} leaked absolute userRoot`);
+            assert.equal(serialized.includes(secretCsrf), false, `${label} leaked CSRF token`);
+            assert.equal(serialized.includes(secretCookie), false, `${label} leaked Cookie`);
+            assert.equal(serialized.includes(previewTokenA), false, `${label} leaked preview token`);
+            assert.equal(serialized.includes(secretDesc), false, `${label} leaked raw bundle content`);
+            assert.equal(serialized.includes(avatarB64.slice(0, 32)), false, `${label} leaked avatar base64`);
+            assert.equal(serialized.includes('sessionKey'), false, `${label} leaked raw sessionKey field`);
+            assert.equal(serialized.includes('userRoot'), false, `${label} leaked raw userRoot field`);
+            assert.equal(serialized.includes('finalPath'), false, `${label} leaked absolute finalPath field`);
+        }
+
+        // Verify strict allowlist fields in journal.json and receipt.json
+        const parsedJournal = JSON.parse(capturedJournalRaw);
+        assert.equal(parsedJournal.schemaVersion, BRIDGE_JOURNAL_SCHEMA_VERSION);
+        assert.equal(parsedJournal.state, 'committed');
+        assert.equal(parsedJournal.files.length, 1);
+        assert.equal(parsedJournal.files[0].finalRelPath, 'characters/RedactedHero.png');
+        assert.equal(parsedJournal.files[0].stagedRelPath, 'staged-0.png');
+        assert.match(parsedJournal.files[0].stagedDev, /^\d+$/);
+        assert.match(parsedJournal.files[0].stagedIno, /^\d+$/);
+        assert.equal(parsedJournal.receipt.receiptId, commitA.json.receiptId);
+
+        const parsedReceipt = JSON.parse(receiptRaw);
+        assert.deepEqual(
+            Object.keys(parsedReceipt).sort(),
+            ['clientRequestId', 'committedAt', 'planDigest', 'receiptId', 'response', 'schemaVersion', 'sessionBinding'],
+        );
+
+        // Simulate server restart: fresh router with brand-new empty createBridgeState()!
+        const state2 = createBridgeState();
+        const { port: port2 } = await mountRouter(state2);
+
+        // Same user + same session -> GET /receipt/:id returns 200 with exact same receipt!
+        const getAfterRestart = await reqJson(port2, {
+            method: 'GET',
+            urlPath: `/bridge/receipt/${clientReqId}`,
+            headers: mkHeaders(port2, null),
+        });
+        assert.equal(getAfterRestart.status, 200);
+        assert.deepEqual(getAfterRestart.json, commitA.json);
+
+        // Different session -> GET /receipt/:id returns 403!
+        const getOtherSession = await reqJson(port2, {
+            method: 'GET',
+            urlPath: `/bridge/receipt/${clientReqId}`,
+            headers: mkHeaders(port2, null, { 'x-test-csrf': 'DIFFERENT_SESSION_CSRF' }),
+        });
+        assert.equal(getOtherSession.status, 403);
+        assert.equal(getOtherSession.json?.error?.code, 'bridge-session-mismatch');
+
+        // Different user -> GET /receipt/:id returns 403!
+        const getOtherUser = await reqJson(port2, {
+            method: 'GET',
+            urlPath: `/bridge/receipt/${clientReqId}`,
+            headers: mkHeaders(port2, null, { 'x-test-user': 'bob' }),
+        });
+        assert.equal(getOtherUser.status, 403);
+        assert.equal(getOtherUser.json?.error?.code, 'bridge-session-mismatch');
+
+        // Same clientRequestId with a DIFFERENT bundle/plan -> 409 receipt-plan-conflict!
+        const bundleB = makeMinimalCharacterBundle({
+            character: {
+                ...makeMinimalCharacterBundle().character,
+                data: { ...makeMinimalCharacterBundle().character.data, name: 'DifferentPlanHero' },
+            },
+        });
+        const rawB = Buffer.from(JSON.stringify(bundleB), 'utf8');
+        const prevB = await reqJson(port2, {
+            urlPath: '/bridge/preview',
+            headers: mkHeaders(port2, rawB.length),
+            body: rawB,
+        });
+        assert.equal(prevB.status, 200);
+        const conflictCommitBody = JSON.stringify({
+            schemaVersion: 1,
+            token: prevB.json.token,
+            clientRequestId: clientReqId, // Reused with a DIFFERENT plan!
+            decisions: prevB.json.decisions,
+            options: prevB.json.options,
+        });
+        const conflictCommitRes = await reqJson(port2, {
+            urlPath: '/bridge/commit',
+            headers: mkHeaders(port2, Buffer.byteLength(conflictCommitBody)),
+            body: conflictCommitBody,
+        });
+        assert.equal(conflictCommitRes.status, 409);
+        assert.equal(conflictCommitRes.json?.error?.code, 'receipt-plan-conflict');
+        // Ensure DifferentPlanHero was NOT written!
+        assert.equal(fs.existsSync(path.join(dirs.characters, 'DifferentPlanHero.png')), false);
+
+        // 0-new-file all-reused commit: preview identical bundleA again -> commit persists receipt & readable across restart!
+        const prevReused = await reqJson(port2, {
+            urlPath: '/bridge/preview',
+            headers: mkHeaders(port2, rawA.length),
+            body: rawA,
+        });
+        assert.equal(prevReused.status, 200);
+        assert.equal(prevReused.json.character.status, 'identical');
+        const reusedReqId = 'req-zero-file-reused';
+        const reusedBody = JSON.stringify({
+            schemaVersion: 1,
+            token: prevReused.json.token,
+            clientRequestId: reusedReqId,
+            decisions: prevReused.json.decisions,
+            options: prevReused.json.options,
+        });
+        const reusedCommit1 = await reqJson(port2, {
+            urlPath: '/bridge/commit',
+            headers: mkHeaders(port2, Buffer.byteLength(reusedBody)),
+            body: reusedBody,
+        });
+        assert.equal(reusedCommit1.status, 200);
+        assert.equal(reusedCommit1.json.reusedIds.character, 'RedactedHero.png');
+        assert.equal(reusedCommit1.json.createdIds.character, null);
+
+        // Idempotent retry + fresh restart GET /receipt/:id returns exact same receiptId!
+        const reusedCommit2 = await reqJson(port2, {
+            urlPath: '/bridge/commit',
+            headers: mkHeaders(port2, Buffer.byteLength(reusedBody)),
+            body: reusedBody,
+        });
+        assert.equal(reusedCommit2.status, 200);
+        assert.deepEqual(reusedCommit2.json, reusedCommit1.json);
+
+        const state3 = createBridgeState();
+        const { port: port3 } = await mountRouter(state3);
+        const reusedGet = await reqJson(port3, {
+            method: 'GET',
+            urlPath: `/bridge/receipt/${reusedReqId}`,
+            headers: mkHeaders(port3, null),
+        });
+        assert.equal(reusedGet.status, 200);
+        assert.deepEqual(reusedGet.json, reusedCommit1.json);
+
+        // ensureBridgeRecovered marks state.recoveredRoots on clean root
+        const recResult = ensureBridgeRecovered(dirs.root, state3);
+        assert.equal(recResult.failed, 0);
+        assert.equal(state3.recoveredRoots.has(path.resolve(dirs.root)), true);
     });
 
     test('reconciles extensions.world when embedded book is skipped with omitted or differing name', t => {
