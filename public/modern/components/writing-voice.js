@@ -66,7 +66,7 @@ export function renderVoicePanelBody({ voiceState, characters = [], error = '', 
             <textarea class="text-input" rows="4" data-voice-field="anchor-text" placeholder="粘贴一段代表本作句式、节奏与叙述距离的样段（仅模仿文风，不采用其中事实）…">${escapeHtml(anchor.text)}</textarea>
         </label>
         <label class="checkbox-label">
-            <input type="checkbox" data-voice-field="anchor-public" ${anchor.public ? 'checked' : ''}>
+            <input type="checkbox" data-voice-field="anchorPublic" ${anchor.public ? 'checked' : ''}>
             <span>允许在严格视点与公开重写中携带该样段</span>
         </label>
         <p class="writing-muted">未勾选时，严格视点角色演绎和无角色严格重写都不会收到该样段，以防泄露幕后信息。</p>
@@ -91,6 +91,18 @@ export function renderBridgeStarterSlot() {
             <summary>角色卡开场白与语癖带入（纯本地）</summary>
             <div class="writing-details" data-starter="body"></div>
         </details>`;
+}
+
+export function renderStarterWarnings(selected) {
+    const macroBadges = selected?.residualMacros?.length
+        ? `<p class="writing-director-hint is-warning">检测到未替换宏：${selected.residualMacros.map(token => `<span class="writing-kind">${escapeHtml(token)}</span>`).join(' ')}</p>`
+        : '';
+
+    const secondPersonHint = selected?.hasSecondPerson
+        ? '<p class="writing-muted">提示：该开场白含第二人称「你」称呼，可按需在正文中手动调整（不会自动改写原文）。</p>'
+        : '';
+
+    return macroBadges + secondPersonHint;
 }
 
 export function renderBridgeStarterBody({
@@ -126,14 +138,6 @@ export function renderBridgeStarterBody({
             <option value="${escapeHtml(String(item.index))}" ${String(selectedValue) === String(item.index) ? 'selected' : ''}>${escapeHtml(item.label)}</option>`),
     ].join('');
 
-    const macroBadges = selected?.residualMacros?.length
-        ? `<p class="writing-director-hint is-warning">检测到未替换宏：${selected.residualMacros.map(token => `<span class="writing-kind">${escapeHtml(token)}</span>`).join(' ')}</p>`
-        : '';
-
-    const secondPersonHint = selected?.hasSecondPerson
-        ? '<p class="writing-muted">提示：该开场白含第二人称「你」称呼，可按需在正文中手动调整（不会自动改写原文）。</p>'
-        : '';
-
     const previewHtml = selected
         ? `<pre class="writing-context-text" data-starter="preview">${escapeHtml(selected.text)}</pre>`
         : '<p class="writing-muted" data-starter="preview">当前选择「空白开始」，不会向开篇正文写入开场白。</p>';
@@ -162,8 +166,7 @@ export function renderBridgeStarterBody({
             </label>
         </div>
         ${previewHtml}
-        ${macroBadges}
-        ${secondPersonHint}
+        <div data-starter="warnings">${renderStarterWarnings(selected)}</div>
         <div class="writing-details">
             ${starter.suggestedTitle ? `
                 <label class="checkbox-label">

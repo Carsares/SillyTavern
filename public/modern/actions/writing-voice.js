@@ -76,7 +76,7 @@ export function extractCharacterDialogueSamples(mesExample, charName = '', limit
     const resolvedName = String(charName ?? '').trim();
     const namePattern = resolvedName ? `|\\{\\{char\\}\\}|${escapeRegExp(resolvedName)}` : '|\\{\\{char\\}\\}';
     const charLineRe = new RegExp(`^\\s*(?:${namePattern.slice(1)})\\s*[:：]\\s*(.*)$`, 'i');
-    const userLineRe = /^\s*\{\{user\}\}\s*[:：]\s*(.*)$/i;
+    const speakerLineRe = /^\s*(?:\{\{[^}]+\}\}|[^\s:：]{1,32})\s*[:：]/;
     const startRe = /^\s*<START>\s*$/i;
 
     const lines = mesExample.replace(/\r\n?/g, '\n').split('\n');
@@ -110,12 +110,12 @@ export function extractCharacterDialogueSamples(mesExample, charName = '', limit
             speaker = null;
             continue;
         }
-        if (userLineRe.test(line)) {
+        const charMatch = charLineRe.exec(line);
+        if (!charMatch && speakerLineRe.test(line)) {
             flush();
-            speaker = 'user';
+            speaker = null;
             continue;
         }
-        const charMatch = charLineRe.exec(line);
         if (charMatch) {
             flush();
             if (samples.length >= limit) break;
@@ -298,7 +298,7 @@ export function mergeSelectedQuirkSamples(existingText, samples) {
 
 /**
  * After `api.create(draft)` finishes, re-read the created work via `api.open(workId)` and locate
- * the bound character resource by exact index in `work.writing.sources.characterIds`.
+ * the bound character resource using the verified filename mapping.
  * Never guesses by display name, never auto-saves, and never triggers any model call.
  */
 export async function resolvePostCreateQuirkTarget({ api, workId, characterFilename, selectedSamples, isCurrent }) {
@@ -309,12 +309,9 @@ export async function resolvePostCreateQuirkTarget({ api, workId, characterFilen
     const work = await api.open(workId);
     if (typeof isCurrent === 'function' && !isCurrent()) return null;
 
-    const sourceIds = Array.isArray(work?.writing?.sources?.characterIds) ? work.writing.sources.characterIds : [];
-    const chars = Array.isArray(work?.characters) ? work.characters : [];
-    const idx = sourceIds.indexOf(characterFilename);
-    if (idx < 0 || idx >= chars.length) return null;
-
-    const actor = chars[idx];
+    const bindings = work?.reliableCharacterBindings;
+    if (!(bindings instanceof Map) || !bindings.has(characterFilename) || !Array.isArray(work.characters)) return null;
+    const actor = work.characters.find(item => item.id === bindings.get(characterFilename));
     if (!actor?.id) return null;
 
     const voiceState = readVoiceState(work.writing);
@@ -328,6 +325,7 @@ export async function resolvePostCreateQuirkTarget({ api, workId, characterFilen
         work,
         actorId: actor.id,
         actorName: actor.name || characterFilename,
+        baseQuirkText: existing,
         proposedText,
     };
 }

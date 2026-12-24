@@ -284,8 +284,16 @@ for (const combo of MATRIX_COMBOS) {
             await expect(quirkTextarea).toHaveValue(/柜台后面第二格，别碰错了。/);
 
             const anchorSample = '句式简短克制，少用虚饰。';
-            await voicePanel.locator('[data-voice-field="anchor-text"]').fill(anchorSample);
-            await voicePanel.locator('[data-voice-field="anchor-public"]').check();
+            const anchor = voicePanel.locator('[data-voice-field="anchor-text"]');
+            await anchor.fill('甲'.repeat(1201));
+            await expect(voicePanel.locator('[data-voice-field="anchorPublic"]')).toBeDisabled();
+            await page.locator('[data-writing-action="save"]').click();
+            await expect(page.locator('[data-writing-feedback]')).toContainText('请先修正');
+            await page.locator('[data-writing-tab="director"]').click();
+            await expect(page.locator('[data-director="hint"]')).toContainText('请先修正');
+            await page.locator('[data-writing-tab="sources"]').click();
+            await anchor.fill(anchorSample);
+            await voicePanel.locator('[data-voice-field="anchorPublic"]').check();
             await expect(voicePanel.locator('[data-voice="anchor-count"]')).toHaveText(`${Array.from(anchorSample).length}/1200`);
             await saveWorkAndWait(page);
 
@@ -295,7 +303,7 @@ for (const combo of MATRIX_COMBOS) {
             await expect(page.locator('[data-writing-heading]')).toHaveText(workTitle);
             await page.locator('[data-voice="panel"] summary').click();
             await expect(page.locator('[data-voice-field="anchor-text"]')).toHaveValue(anchorSample);
-            await expect(page.locator('[data-voice-field="anchor-public"]')).toBeChecked();
+            await expect(page.locator('[data-voice-field="anchorPublic"]')).toBeChecked();
 
             // =================================================================
             // 3. M-3 Pure-Local Deslop, Read-Only Locate & Targeted Rewrite
@@ -335,6 +343,8 @@ for (const combo of MATRIX_COMBOS) {
                 '[data-voice="panel"]',
                 'details.writing-chapter-group',
             ]);
+            await voicePanel.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+            await expect(voicePanel.locator('[data-voice-field="anchor-text"]')).toBeInViewport();
             await saveShot(page, combo.prefix, '02-voice-chapters');
 
             // Open Review tab -> expand Deslop panel
@@ -394,6 +404,8 @@ for (const combo of MATRIX_COMBOS) {
                 '[data-deslop="panel"]',
                 '[data-deslop="preview"]',
             ]);
+            await deslopPreview.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+            await expect(deslopPreview.locator('mark')).toBeInViewport();
             await saveShot(page, combo.prefix, '03-deslop-locate');
 
             // Click 本作保留 on one finding -> verify literal added to allow & hint disappears after save
@@ -422,11 +434,42 @@ for (const combo of MATRIX_COMBOS) {
             expect(rewriteInstruction.length).toBeGreaterThan(5);
             expect(stub.requests.length).toBe(0);
 
+            // Refusing to discard a pending memory must leave both scene and memory untouched.
+            await page.locator('[data-writing-tab="timeline"]').click();
+            const memory = page.locator('[data-timeline-field="memory"]');
+            await memory.fill('尚未确认');
+            await page.locator('[data-writing-tab="review"]').click();
+            const crossRewrite = scene2Finding.locator('[data-deslop-action="rewrite"]');
+            const prompts = [];
+            const handleDialog = async dialog => {
+                prompts.push(dialog.message());
+                if (prompts.length === 2) await dialog.dismiss();
+                else await dialog.accept();
+            };
+            page.on('dialog', handleDialog);
+            await crossRewrite.click();
+            expect(prompts[1]).toContain('放弃尚未确认的记忆');
+            await expect(memory).toHaveValue('尚未确认');
+            await expect(manuscript).toHaveValue(scene1Slop);
+            const secondId = await page.locator('[data-writing-scene]').nth(1).getAttribute('data-writing-scene');
+            const [switchResponse] = await Promise.all([
+                page.waitForResponse(res => res.request().method() === 'POST' && res.url().endsWith('/commands')),
+                crossRewrite.click(),
+            ]);
+            page.off('dialog', handleDialog);
+            expect(switchResponse.status()).toBe(200);
+            expect(switchResponse.request().postDataJSON().settings.writing.activeSceneId).toBe(secondId);
+            await expect(page.locator('#writing-panel-director')).toBeVisible();
+            await expect(page.locator('[data-writing-status]')).toContainText('已保存');
+            await expect(manuscript).toHaveValue(scene2Slop);
+            expect(stub.requests.length).toBe(0);
+
             const selInfo = await manuscript.evaluate(el => ({
                 start: el.selectionStart,
                 end: el.selectionEnd,
                 value: el.value,
             }));
+            expect(selInfo.value.slice(selInfo.start, selInfo.end)).toBe(scene2Slop.split('\n')[0]);
             expect(selInfo.end).toBeGreaterThan(selInfo.start);
             const expectedPrefix = selInfo.value.slice(0, selInfo.start);
             const expectedSuffix = selInfo.value.slice(selInfo.end);
@@ -441,6 +484,12 @@ for (const combo of MATRIX_COMBOS) {
             await expect(page.locator('[data-director-action="adopt"]')).toBeEnabled();
             expect(stub.requests.length).toBe(1);
 
+            await page.locator('[data-writing-tab="review"]').click();
+            await scene1Finding.locator('[data-deslop-action="rewrite"]').click();
+            await expect(deslopPanel.locator('[data-deslop="error"]')).toContainText('未处理的候选结果');
+            await expect(manuscript).toHaveValue(scene2Slop);
+            await page.locator('[data-writing-tab="director"]').click();
+            await expect(page.locator('[data-director="diff"]')).toBeVisible();
             await page.locator('[data-director-action="adopt"]').click();
             const adoptedText = await manuscript.inputValue();
             expect(adoptedText).toBe(expectedPrefix + rewrittenParagraph + expectedSuffix);
@@ -493,9 +542,9 @@ for (const combo of MATRIX_COMBOS) {
             if (!matrixOpen) await matrixPanel.locator('summary').click();
             await expect(matrixPanel.locator('[data-matrix="static"]')).not.toContainText('红漆木匣里的密信已被调包');
 
-            // Timeline tab: verify 轻快照 defaults checked, save light checkpoint
+            // Timeline tab: select 轻快照, save light checkpoint
             await page.locator('[data-writing-tab="timeline"]').click();
-            await expect(page.locator('[data-timeline-field="light"]')).toBeChecked();
+            await page.locator('[data-timeline-field="light"]').check();
             await page.locator('[data-timeline-field="name"]').fill('轻快照检查点');
             await page.locator('[data-timeline-action="checkpoint"]').click();
             await saveWorkAndWait(page);
@@ -521,6 +570,7 @@ for (const combo of MATRIX_COMBOS) {
             const diffHost = page.locator('[data-timeline="branch-diff"]');
             await expect(diffHost).toBeVisible();
             await expect(diffHost.locator('.writing-branch-compare')).toBeVisible();
+            expect(await diffHost.locator('.writing-branch-compare-list').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length)).toBe(1);
             await expect(page.locator('[data-writing-branch]')).toHaveText(branchBeforeCompare);
             await expect(page.locator('[data-writing-status]')).toContainText('已保存');
 

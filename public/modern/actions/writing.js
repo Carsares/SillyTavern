@@ -99,10 +99,27 @@ function readWork(conversation, id) {
 function readCharacters({ conversation, resources = [] }) {
     const { characterId, groupId } = conversation.settings;
     const ids = resources.find(item => item.kind === 'group' && item.id === groupId)?.data?.members || [characterId];
+    if (!Array.isArray(ids)) return [];
     return ids.flatMap(id => {
         const item = resources.find(value => value.kind === 'character' && value.id === id && !value.missing);
         return item ? [{ id, name: item.name }] : [];
     });
+}
+
+function characterBindings({ conversation, resources = [] }) {
+    const { characterId, groupId, writing } = conversation.settings;
+    const names = writing.sources.characterIds;
+    if (!isIdList(names) || names.some(name => !name.trim()) || new Set(names).size !== names.length) return null;
+    let ids = [characterId];
+    if (groupId) {
+        const group = resources.find(item => item.kind === 'group' && item.id === groupId);
+        if (!group || group.missing || group.revision !== 1) return null;
+        ids = group.data?.members;
+    }
+    if (!isIdList(ids) || ids.length !== names.length) return null;
+    const present = new Set(resources.filter(item => item.kind === 'character' && !item.missing).map(item => item.id));
+    if (!ids.every(id => present.has(id))) return null;
+    return new Map(names.map((name, index) => [name, ids[index]]));
 }
 
 function creationBody(draft) {
@@ -156,7 +173,7 @@ export function createWritingActions({ apiFetch }) {
         const work = readWork(snapshot?.conversation, id);
         const books = snapshot.conversation.settings.worldbookIds || [];
         return {
-            ...work, characters: readCharacters(snapshot),
+            ...work, characters: readCharacters(snapshot), reliableCharacterBindings: characterBindings(snapshot),
             useWritingWorldInfo: (snapshot.resources || []).some(item => item.data?.tavern === true && books.includes(item.id)),
         };
     }
@@ -179,7 +196,8 @@ export function createWritingActions({ apiFetch }) {
             request,
             readSnapshot: workId => request(path(workId)),
             isCurrent: conversation => workBaseline(conversation) === baseline && (!frozen ||
-                frozen.workId === id && frozen.sceneId === spec.sceneId && frozen.contentRevision === conversation.contentRevision),
+                frozen.workId === id && frozen.sceneId === spec.sceneId && frozen.contentRevision === conversation.contentRevision)
+                && (!spec.validateBeforeSend || spec.validateBeforeSend()),
         }, id, applyWritingSkills(draft, spec));
     }
 

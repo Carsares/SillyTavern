@@ -49,7 +49,7 @@ export const STYLE_REWRITE_QUESTIONS = Object.freeze({
     cliche_dialectic: '压缩“仿佛/一丝/缓缓/换言之”这类虚饰与论文腔过渡词，保留核心动词和直白叙述，让句子更干脆。',
 });
 
-const SPOKEN_QUOTE_RE = /“[^”\r\n]*”|「[^」\r\n]*」|『[^』\r\n]*』|"[^"\r\n]*"/g;
+const quotePairs = { '“': '”', '「': '」', '『': '』', '"': '"' };
 
 const NEGATION_FLIP_PATTERNS = [
     /(?:并不是|不是|并非|绝非|不再是)[^。！？!?\r\n]{1,28}?(?:而是|反而是|却成了|却是)[^。！？!?\r\n]{1,24}/g,
@@ -167,46 +167,58 @@ export function maskAllowedLiterals(text, allowList) {
  */
 export function maskQuotedDialogue(text) {
     if (typeof text !== 'string' || !text) return '';
-    const intervals = [];
-    SPOKEN_QUOTE_RE.lastIndex = 0;
-    let match;
-    while ((match = SPOKEN_QUOTE_RE.exec(text)) !== null) {
-        intervals.push([match.index, match.index + match[0].length]);
+    let close = '';
+    let start = 0;
+    let cursor = 0;
+    let masked = '';
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '\n' || ch === '\r') {
+            close = '';
+        } else if (!close) {
+            close = quotePairs[ch] || '';
+            start = i;
+        } else if (ch === close) {
+            masked += text.slice(cursor, start) + FILLER_CHAR.repeat(i + 1 - start);
+            cursor = i + 1;
+            close = '';
+        }
     }
-    return maskIntervals(text, intervals);
+    return masked + text.slice(cursor);
+}
+
+function paragraphIntervals(text) {
+    const intervals = [];
+    let start = -1;
+    let end = 0;
+    for (let i = 0; i <= text.length; i++) {
+        if (i === text.length || text[i] === '\n' || text[i] === '\r') {
+            if (start >= 0) intervals.push([start, end]);
+            start = -1;
+        } else if (!/\s/.test(text[i])) {
+            if (start < 0) start = i;
+            end = i + 1;
+        }
+    }
+    return intervals;
 }
 
 /**
  * 找到包含 [start, end) 的非空段落边界，严格对齐字符/CRLF 边界。
  */
-export function findParagraphBounds(text, start, end) {
-    let rawStart = start;
-    while (rawStart > 0 && text[rawStart - 1] !== '\n' && text[rawStart - 1] !== '\r') {
-        rawStart--;
+export function findParagraphBounds(text, start, end, intervals = paragraphIntervals(text)) {
+    let low = 0;
+    let high = intervals.length;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (intervals[mid][1] <= start) low = mid + 1;
+        else high = mid;
     }
-    let rawEnd = end;
-    while (rawEnd < text.length && text[rawEnd] !== '\r' && text[rawEnd] !== '\n') {
-        rawEnd++;
-    }
-    const raw = text.slice(rawStart, rawEnd);
-    const leadingTrim = raw.length - raw.trimStart().length;
-    const trailingTrim = raw.length - raw.trimEnd().length;
-
-    let paragraphStart = rawStart + leadingTrim;
-    let paragraphEnd = rawEnd - trailingTrim;
-    if (paragraphStart > start) paragraphStart = start;
-    if (paragraphEnd < end) paragraphEnd = end;
-    if (paragraphStart >= paragraphEnd) {
-        paragraphStart = start;
-        paragraphEnd = end;
-    }
-    paragraphStart = snapBoundary(text, paragraphStart, false);
-    paragraphEnd = snapBoundary(text, paragraphEnd, true);
-    return {
-        paragraphStart,
-        paragraphEnd,
-        paragraph: text.slice(paragraphStart, paragraphEnd),
-    };
+    const bounds = intervals[low];
+    const overlaps = bounds && bounds[0] < end;
+    const paragraphStart = snapBoundary(text, overlaps ? Math.min(start, bounds[0]) : start, false);
+    const paragraphEnd = snapBoundary(text, overlaps ? Math.max(end, bounds[1]) : end, true);
+    return { paragraphStart, paragraphEnd, paragraph: text.slice(paragraphStart, paragraphEnd) };
 }
 
 function collectPatternMatches(scannedText, patterns) {
@@ -270,8 +282,10 @@ function computeEndingWindowStart(text) {
     return Math.min(byChars, lastParaStart);
 }
 
-function makeCandidate({ scene, sceneIndex, category, start, end, extra = {} }) {
-    const { paragraphStart, paragraphEnd, paragraph } = findParagraphBounds(scene.text, start, end);
+function materializeHint(scene, intervals, { sceneIndex, category, start, end }) {
+    start = snapBoundary(scene.text, start, false);
+    end = snapBoundary(scene.text, end, true);
+    const { paragraphStart, paragraphEnd, paragraph } = findParagraphBounds(scene.text, start, end, intervals);
     const meta = DESLOP_CATEGORIES[category];
     return {
         id: `${category}:${scene.id}:${start}:${end}`,
@@ -287,7 +301,6 @@ function makeCandidate({ scene, sceneIndex, category, start, end, extra = {} }) 
         paragraphEnd,
         paragraph,
         question: STYLE_REWRITE_QUESTIONS[category],
-        ...extra,
     };
 }
 
@@ -325,29 +338,22 @@ export function findStyleHints(writing, { rulesVersion = DESLOP_RULES_VERSION } 
         const endingStart = computeEndingWindowStart(text);
 
         for (const [start, end] of collectPatternMatches(narrationMasked, NEGATION_FLIP_PATTERNS)) {
-            buckets.negation_flip.push(makeCandidate({ scene, sceneIndex, category: 'negation_flip', start, end }));
+            buckets.negation_flip.push({ sceneIndex, category: 'negation_flip', start, end });
         }
         for (const [start, end] of collectPatternMatches(narrationMasked, VOICE_CALM_SIMILE_PATTERNS)) {
-            buckets.voice_calm_simile.push(makeCandidate({ scene, sceneIndex, category: 'voice_calm_simile', start, end }));
+            buckets.voice_calm_simile.push({ sceneIndex, category: 'voice_calm_simile', start, end });
         }
         for (const [start, end] of collectPatternMatches(narrationMasked, STOCK_REACTION_PATTERNS)) {
-            buckets.stock_reaction.push(makeCandidate({ scene, sceneIndex, category: 'stock_reaction', start, end }));
+            buckets.stock_reaction.push({ sceneIndex, category: 'stock_reaction', start, end });
         }
         for (const [start, end] of collectPatternMatches(narrationMasked, ABSTRACT_ENDING_PATTERNS)) {
-            buckets.abstract_ending.push(makeCandidate({
-                scene,
-                sceneIndex,
-                category: 'abstract_ending',
-                start,
-                end,
-                extra: { inEndingWindow: end >= endingStart },
-            }));
+            buckets.abstract_ending.push({ sceneIndex, category: 'abstract_ending', start, end, inEndingWindow: end >= endingStart });
         }
         for (const [start, end] of collectPatternMatches(narrationMasked, CLICHE_DIALECTIC_PATTERNS)) {
-            buckets.cliche_dialectic_a.push(makeCandidate({ scene, sceneIndex, category: 'cliche_dialectic', start, end }));
+            buckets.cliche_dialectic_a.push({ sceneIndex, category: 'cliche_dialectic', start, end });
         }
         for (const [start, end] of collectPatternMatches(narrationMasked, CLICHE_FILLER_PATTERNS)) {
-            buckets.cliche_dialectic_b.push(makeCandidate({ scene, sceneIndex, category: 'cliche_dialectic', start, end }));
+            buckets.cliche_dialectic_b.push({ sceneIndex, category: 'cliche_dialectic', start, end });
         }
     }
 
@@ -370,14 +376,8 @@ export function findStyleHints(writing, { rulesVersion = DESLOP_RULES_VERSION } 
         accepted.push(...buckets.stock_reaction);
     }
 
-    if (buckets.abstract_ending.length >= DESLOP_CATEGORIES.abstract_ending.minCount) {
-        for (const item of buckets.abstract_ending) {
-            const { inEndingWindow: _ignored, ...clean } = item;
-            accepted.push(clean);
-        }
-    } else if (buckets.abstract_ending.length === 1 && buckets.abstract_ending[0].inEndingWindow) {
-        const { inEndingWindow: _ignored, ...clean } = buckets.abstract_ending[0];
-        accepted.push(clean);
+    if (buckets.abstract_ending.length >= DESLOP_CATEGORIES.abstract_ending.minCount || buckets.abstract_ending[0]?.inEndingWindow) {
+        accepted.push(...buckets.abstract_ending);
     }
 
     const dialecticAccepted = [];
@@ -401,7 +401,12 @@ export function findStyleHints(writing, { rulesVersion = DESLOP_RULES_VERSION } 
     }
 
     accepted.sort((a, b) => a.sceneIndex - b.sceneIndex || a.start - b.start || a.end - b.end || a.category.localeCompare(b.category));
-    return accepted.slice(0, MAX_STYLE_HINTS);
+    const paragraphs = new Map();
+    return accepted.slice(0, MAX_STYLE_HINTS).map(item => {
+        const scene = scenes[item.sceneIndex];
+        if (!paragraphs.has(scene)) paragraphs.set(scene, paragraphIntervals(scene.text));
+        return materializeHint(scene, paragraphs.get(scene), item);
+    });
 }
 
 function fastHash(text) {

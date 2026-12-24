@@ -218,10 +218,11 @@ function createWorkspace(ctx, ownerDocument) {
         find,
         view,
         api,
-        changed: () => {},
+        getEdits: () => edits,
+        getGeneration: () => workspaceGeneration,
+        locked: () => taskReason('') || (view.busy || view.conflict ? '请等待保存完成并处理版本冲突。' : ''),
         onSaved: () => {
-            showScene();
-            setDirty(false);
+            setDirty(view.dirty);
             voice.refresh();
             deslop.refresh();
             updateFeedback();
@@ -230,7 +231,7 @@ function createWorkspace(ctx, ownerDocument) {
     const deslop = createDeslopController({
         find,
         view,
-        locked: () => taskReason(''),
+        locked: () => director.pending ? '导演区已有未处理的候选结果，请先采纳或放弃后再带入新的选区重写。' : taskReason(''),
         addAllowLiteral: literal => voice.addAllowLiteral(literal),
         switchSceneForRewrite,
         prepareRewrite,
@@ -434,6 +435,8 @@ function createWorkspace(ctx, ownerDocument) {
 
     /** @param {string} self @returns {string} 其他工具占用时的原因 */
     function taskReason(self) {
+        if (voice.hasInvalidInput()) return '请先修正文风参考样段或角色语癖中的超长内容或非法字符，再保存或生成。';
+        if (postQuirk.busy) return '正在写入角色语癖，请稍候。';
         return tasks().find(({ name, tool }) => name !== self && tool.active)?.reason || '';
     }
 
@@ -736,14 +739,14 @@ function createWorkspace(ctx, ownerDocument) {
         return true;
     }
 
-    function applyToNewWork({ title, brief, text, fillTitle, fillBrief } = {}) {
+    function applyToNewWork({ title, brief, text } = {}) {
         if (!view.draft || view.draft.id) return;
-        if (fillTitle && typeof title === 'string') {
+        if (typeof title === 'string') {
             view.draft.title = title;
             const titleEl = field('title');
             if (titleEl) titleEl.value = title;
         }
-        if (fillBrief && typeof brief === 'string') {
+        if (typeof brief === 'string') {
             view.draft.writing.brief = brief;
             const briefEl = field('brief');
             if (briefEl) briefEl.value = brief;
@@ -759,21 +762,46 @@ function createWorkspace(ctx, ownerDocument) {
                 }
             }
         }
+        changed();
     }
 
-    function switchSceneForRewrite(sceneId) {
-        const { writing } = view.draft || {};
-        if (!writing || !sceneId || sceneId === writing.activeSceneId || taskBlocks('切换场景', 'active')) return;
+    async function switchSceneForRewrite(sceneId) {
+        const failed = { ok: false };
+        if (taskBlocks('切换场景', 'active')) return failed;
+        if (timeline.pending && !window.confirm('切换场景将放弃尚未确认的记忆，确定继续吗？')) return failed;
+        const draft = view.draft;
+        if (view.dirty || view.conflict || view.busy || taskReason('') || director.pending
+            || !draft?.writing.scenes.some(scene => scene.id === sceneId)) return failed;
+        const { writing } = draft;
+        const previous = writing.activeSceneId;
+        const display = id => {
+            writing.activeSceneId = id;
+            showScene();
+            research.showScene();
+            review.showVersions();
+            director.refresh();
+            find('[data-writing-scene][aria-current="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        };
         const text = field('text');
-        if (text && activeScene) {
-            scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
-        }
-        writing.activeSceneId = sceneId;
-        showScene();
-        research.showScene();
-        review.showVersions();
-        director.refresh();
-        find('[data-writing-scene][aria-current="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        scenePositions.set(activeScene, { start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop });
+        let result = failed;
+        await run('save', async (submitted, generation) => {
+            try {
+                display(sceneId);
+                const saved = await api.save(structuredClone(draft));
+                if (generation !== workspaceGeneration) return;
+                draft.contentRevision = saved.contentRevision;
+                draft.baseline = saved.baseline;
+                draft.savedConnectionId = saved.connectionId;
+                if (submitted !== edits) return;
+                setDirty(false);
+                result = { ok: true, revision: draft.contentRevision };
+            } catch (error) {
+                if (generation === workspaceGeneration) display(previous);
+                throw error;
+            }
+        });
+        return result;
     }
 
     function prepareRewrite(spec) {
@@ -877,6 +905,11 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     async function submit(action) {
+        if (voice.hasInvalidInput() || postQuirk.busy) {
+            view.error = taskReason('');
+            updateFeedback();
+            return;
+        }
         if (view.busy || view.conflict || taskBlocks('保存')) return;
         const { draft } = view;
         if (!draft.title.trim() || draft.title.length > 256) {
@@ -1124,7 +1157,7 @@ function createWorkspace(ctx, ownerDocument) {
         if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
-        if (target.dataset.voiceField === 'anchor-public') return voice.handleInput(target);
+        if (['anchor-public', 'anchorPublic'].includes(target.dataset.voiceField)) return voice.handleInput(target);
         if (['greeting', 'fill-title', 'fill-brief'].includes(target.dataset.starterField) || target.dataset.starterSample !== undefined) {
             return starter.handleInput(target);
         }

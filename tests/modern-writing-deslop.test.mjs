@@ -448,6 +448,7 @@ test('控制器：只读定位绝不切场不改稿；跨场带去重写须二�
         switchSceneForRewrite: sceneId => {
             switchCalls.push(sceneId);
             view.draft.writing.activeSceneId = sceneId;
+            return { ok: true, revision: 8 };
         },
         prepareRewrite: payload => {
             prepareCalls.push(payload);
@@ -489,7 +490,7 @@ test('控制器：只读定位绝不切场不改稿；跨场带去重写须二�
     assert.deepEqual(switchCalls, ['s2']);
     assert.equal(prepareCalls.length, 1);
     assert.equal(prepareCalls[0].sceneId, 's2');
-    assert.equal(prepareCalls[0].expectedRevision, 7);
+    assert.equal(prepareCalls[0].expectedRevision, 8);
     assert.equal(prepareCalls[0].expectedSlice, '<b>她的语气平静得像在宣判死刑。</b>');
     assert.equal(prepareCalls[0].instruction, STYLE_REWRITE_QUESTIONS.voice_calm_simile);
 
@@ -611,4 +612,185 @@ test('verifyRewriteTarget + applyRewrite：重复句、CRLF 与 emoji 精确命�
         range: { start: emojiIndex + 1, end: emojiIndex + 3 },
         expectedSlice: text.slice(emojiIndex + 1, emojiIndex + 3),
     }).ok, false);
+});
+
+test('16k 未闭合引号线性扫描，换行重置，长段命中不截断表情', () => {
+    const raw = '“'.repeat(16000);
+    const start = performance.now();
+    const masked = maskQuotedDialogue(raw);
+    const elapsed = performance.now() - start;
+    assert.equal(masked, raw);
+    assert.ok(elapsed < 5, String(elapsed));
+    assert.equal(maskQuotedDialogue('“未闭合\n「你好」'), '“未闭合\n？？？？');
+    const paragraph = ('声音不大却' + '甲'.repeat(23) + '😀。').repeat(500);
+    const text = '前段\r\n  ' + paragraph + '  \n后段';
+    const hints = findStyleHints(makeWriting([{ id: 's', text }]));
+    assert.equal(hints.length, MAX_STYLE_HINTS);
+    for (const hint of hints) {
+        assert.ok(hint.quote.endsWith('😀'));
+        assert.equal(text.slice(hint.start, hint.end), hint.quote);
+        assert.equal(hint.paragraph, paragraph);
+    }
+});
+
+test('已有缓存时折叠面板也不读取正文，切场保存失败不带入选区', async () => {
+    const dom = makeFakeDom({ panelOpen: true });
+    const draft = { id: 'w', writing: makeWriting([{ id: 's1', text: '' }, { id: 's2', text: '声音不大却清晰。声音不大却清晰。' }]) };
+    let attempted = false;
+    const ctrl = createDeslopController({
+        find: dom.find, view: { draft }, confirmFn: () => true,
+        switchSceneForRewrite: async () => { attempted = true; return { ok: false }; },
+        prepareRewrite: () => assert.fail('切场失败不得预填'),
+    });
+    ctrl.open();
+    await ctrl.handleAction('rewrite', { dataset: { deslopIndex: '0' } });
+    assert.ok(attempted);
+    dom.panel.open = false;
+    Object.defineProperty(draft.writing.scenes[0], 'text', { get: () => assert.fail('折叠时读取了正文') });
+    ctrl.refresh();
+});
+
+test('快照请求期间选区漂移，在发送 turns 前复验并中止', async () => {
+    const { createWritingActions, newWork } = await import('../public/modern/actions/writing.js');
+    const writing = newWork().writing;
+    writing.scenes[0].text = '原文';
+    const conversation = { id: 'w', title: '标题', contentRevision: 1, settings: { writing } };
+    let gets = 0;
+    let checked = false;
+    const api = createWritingActions({ apiFetch: async url => {
+        assert.doesNotMatch(url, /turns/);
+        gets++;
+        return structuredClone({ conversation });
+    } });
+    const draft = await api.open('w');
+    const scene = draft.writing.scenes[0];
+    const task = api.createTask(draft, {
+        kind: 'rewrite', content: '重写', sceneId: scene.id,
+        validateBeforeSend: () => {
+            checked = true;
+            return verifyRewriteTarget({ scene, expectedSceneId: scene.id, range: { start: 0, end: 2 }, expectedSlice: '原文' }).ok;
+        },
+    });
+    const running = task.run();
+    scene.text = '手改';
+    await assert.rejects(running, /更新/);
+    assert.equal(gets, 2);
+    assert.ok(checked);
+});
+
+test('导演已有可采纳候选时拒绝新目标，保留原选区及其前后文', async () => {
+    const { createDirector } = await import('../public/modern/routes/writing-director.js');
+    const controls = new Map();
+    const find = selector => {
+        if (!controls.has(selector)) controls.set(selector, {
+            value: '', classList: { toggle() {} },
+            setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+        });
+        return controls.get(selector);
+    };
+    const scene = { id: 's', title: '场景', text: '前文\n原段\n后文' };
+    const work = {
+        id: 'w', title: '标题', connectionId: 'c', contentRevision: 2, characters: [],
+        writing: { ...makeWriting([scene]), kind: 'original', brief: '' },
+    };
+    let adopted;
+    let verify;
+    const director = createDirector({
+        find, view: { connections: [] }, locked: () => '', pendingChanged() {},
+        replaceText: text => { adopted = text; },
+        api: { createTask(_draft, spec) {
+            verify = spec.validateBeforeSend;
+            return { run: async () => '新段' };
+        } },
+    });
+    director.setWork(work);
+    director.open();
+    const target = { sceneId: 's', expectedRevision: 2, start: 3, end: 5, expectedSlice: '原段', instruction: '改写' };
+    assert.ok(director.prepareTargetedRewrite(target));
+    await director.handleAction('rewrite');
+    assert.equal(director.pending, true);
+    assert.equal(director.active, false);
+    assert.ok(verify());
+    scene.text += '变动';
+    assert.equal(verify(), false);
+    scene.text = '前文\n原段\n后文';
+    assert.equal(director.prepareTargetedRewrite({ ...target, start: 0, end: 2, expectedSlice: '前文' }), false);
+    assert.match(find('[data-director="error"]').innerHTML, /未处理的候选结果/);
+    await director.handleAction('adopt');
+    assert.equal(adopted, '前文\n新段\n后文');
+});
+
+test('工作台切场确认、失败回滚、保存新版本后重写，非法文风拦截保存和生成', async t => {
+    const { createWritingRoute } = await import('../public/modern/routes/writing.js');
+    const previous = globalThis.window;
+    const prompts = [];
+    globalThis.window = Object.assign(new EventTarget(), {
+        confirm(message) { prompts.push(message); return prompts.length !== 2; },
+    });
+    t.after(() => {
+        if (previous === undefined) delete globalThis.window;
+        else globalThis.window = previous;
+    });
+    const controls = new Map();
+    const find = selector => {
+        if (!controls.has(selector)) controls.set(selector, {
+            value: '', dataset: {}, scrollTop: 0, open: selector === '[data-deslop="panel"]',
+            classList: { toggle() {} }, setAttribute() {}, focus() {}, scrollIntoView() {}, querySelectorAll: () => [],
+            setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+        });
+        return controls.get(selector);
+    };
+    const work = {
+        id: 'w', title: '标题', connectionId: 'c', contentRevision: 3, characters: [],
+        writing: {
+            version: 1, activeSceneId: 'a',
+            scenes: [{ id: 'a', title: '甲', text: '原场' }, { id: 'b', title: '乙', text: '前文\n声音不大却清晰。声音不大却清晰。\n后文' }],
+            kind: 'original', brief: '', sources: { characterIds: [], worldbookIds: [] },
+        },
+    };
+    const saves = [];
+    const tasks = [];
+    const route = createWritingRoute({
+        state: { loaded: true, route: 'writing', characters: [], worldbooks: [] }, pageHead: () => '', showToast() {},
+        writing: {
+            works: async () => [], connections: async () => [{ id: 'c', name: '模型' }], open: async () => work,
+            async save(draft) {
+                saves.push(draft);
+                if (saves.length === 1) throw new Error('失败');
+                return { ...draft, contentRevision: 4, baseline: '已保存' };
+            },
+            createTask(draft, spec) {
+                tasks.push({ draft, spec });
+                return { run: async () => '新段', turn: { id: 't' }, stop() {} };
+            },
+        },
+    });
+    const root = { querySelector: find, contains: () => true };
+    route.render({ ownerDocument: { createElement: () => root }, replaceChildren() {} }, '');
+    const click = dataset => route.handleClick({ target: { closest: () => ({ dataset, hasAttribute: () => false }) } });
+    const rewrite = () => click({ deslopAction: 'rewrite', deslopIndex: '0' });
+    await click({ writingOpen: 'w' });
+    await click({ writingTab: 'review' });
+    route.handleInput({ target: { dataset: { timelineField: 'memory' }, value: '待确认' } });
+    await rewrite();
+    assert.match(prompts[1], /尚未确认的记忆/);
+    assert.equal(saves.length, 0);
+    await rewrite();
+    assert.equal(work.writing.activeSceneId, 'a');
+    assert.equal(find('[data-writing-field="text"]').value, '原场');
+    assert.equal(saves[0].writing.activeSceneId, 'b');
+    await rewrite();
+    assert.equal(saves.length, 2);
+    assert.deepEqual([work.writing.activeSceneId, work.contentRevision, work.baseline, work.savedConnectionId], ['b', 4, '已保存', 'c']);
+    assert.equal(tasks.length, 0);
+    await click({ directorAction: 'rewrite' });
+    assert.equal(tasks[0].draft.contentRevision, 4);
+    await click({ directorAction: 'adopt' });
+    assert.equal(work.writing.scenes[1].text, '前文\n新段\n后文');
+    route.handleInput({ target: { dataset: { voiceQuirk: 'actor' }, value: '非法\x01' } });
+    await click({ writingAction: 'save' });
+    await click({ directorAction: 'rewrite' });
+    assert.equal(tasks.length, 1);
+    assert.equal(saves.length, 2);
+    assert.match(find('[data-writing-feedback]').innerHTML, /请先修正/);
 });

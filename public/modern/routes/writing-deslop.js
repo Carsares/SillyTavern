@@ -164,19 +164,8 @@ export function createDeslopController({
     }
 
     function refresh() {
-        const draft = view.draft?.id ? view.draft : null;
-        if (!draft || view.dirty || view.conflict) {
-            clearCache();
-        } else if (cachedKey && deslopCacheKey(draft) !== cachedKey) {
-            clearCache();
-        }
-
-        if (!isPanelVisible()) {
-            dirtyRender = true;
-            return;
-        }
-        dirtyRender = false;
-        renderNow();
+        dirtyRender = true;
+        flushIfVisible();
     }
 
     function open() {
@@ -279,11 +268,14 @@ export function createDeslopController({
             return;
         }
 
+        let expectedRevision = draft.contentRevision;
         if (hint.sceneId !== draft.writing.activeSceneId) {
             const sceneName = scene.title || '未命名场景';
             const confirmed = confirmFn(`该条提示位于其他场景「${sceneName}」，是否切换到该场景并预填选区重写？（不会自动发送模型请求）`);
             if (!confirmed) return;
-            await switchSceneForRewrite(hint.sceneId);
+            const result = await switchSceneForRewrite(hint.sceneId);
+            if (!result?.ok || view.draft !== draft || view.dirty || view.conflict) return;
+            expectedRevision = result.revision ?? view.draft.contentRevision;
         }
 
         showError('');
@@ -292,7 +284,7 @@ export function createDeslopController({
             start: hint.paragraphStart,
             end: hint.paragraphEnd,
             expectedSlice: hint.paragraph,
-            expectedRevision: draft.contentRevision,
+            expectedRevision,
             instruction: hint.question,
         });
     }

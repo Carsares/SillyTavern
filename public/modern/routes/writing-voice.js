@@ -7,6 +7,7 @@ import { writingProblem } from '../actions/writing.js';
 import {
     addVoiceAllowLiteral,
     extractCardStarter,
+    mergeSelectedQuirkSamples,
     readVoiceState,
     removeVoiceAllowLiteral,
     resolvePostCreateQuirkTarget,
@@ -14,14 +15,13 @@ import {
 } from '../actions/writing-voice.js';
 import {
     renderBridgeStarterBody,
+    renderStarterWarnings,
     renderPostCreateQuirkBanner,
     renderVoicePanelBody,
 } from '../components/writing-voice.js';
 
-function safeCount(text) {
-    const count = countVoiceChars(typeof text === 'string' ? text : '');
-    return Number.isFinite(count) ? count : 0;
-}
+// eslint-disable-next-line no-control-regex
+const forbiddenControls = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
 
 /**
  * Manages the collapsible Voice panel in the writing editor Sources tab.
@@ -30,6 +30,10 @@ function safeCount(text) {
  */
 export function createVoiceController({ find, view, api, changed, refresh: onRefresh } = {}) {
     let session = {};
+    let invalidAnchor = false;
+    const invalidQuirks = new Set();
+    const hasInvalidInput = () => Boolean(invalidAnchor || invalidQuirks.size);
+    const publicToggle = () => find('[data-voice-field="anchorPublic"]') || find('[data-voice-field="anchor-public"]');
     let error = '';
     let notice = '';
     let boundPanel = null;
@@ -62,6 +66,7 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     }
 
     function renderBody() {
+        if (hasInvalidInput()) return;
         const host = body();
         const work = view.draft;
         if (!host) return;
@@ -106,6 +111,8 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     function reset() {
         unbindPanel();
         session = {};
+        invalidAnchor = false;
+        invalidQuirks.clear();
         error = '';
         notice = '';
         const host = body();
@@ -113,7 +120,7 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
     }
 
     function updateStatus(nextError, nextNotice = '') {
-        error = nextError;
+        error = nextError || (hasInvalidInput() ? '请先修正文风参考样段或角色语癖中的超长内容或非法字符。' : '');
         notice = nextNotice;
         const statusEl = find('[data-voice="status"]');
         if (statusEl) {
@@ -133,11 +140,15 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
 
         if (field === 'anchor-text') {
             const text = String(target.value ?? '');
-            const count = safeCount(text);
+            const count = countVoiceChars(text);
             const counter = find('[data-voice="anchor-count"]');
             if (counter) counter.textContent = `${count}/${VOICE_ANCHOR_MAX_CHARS}`;
-            if (count > VOICE_ANCHOR_MAX_CHARS) {
-                updateStatus(`文风参考样段最多 ${VOICE_ANCHOR_MAX_CHARS} 字，请精简后再保存。`);
+            invalidAnchor = count > VOICE_ANCHOR_MAX_CHARS || forbiddenControls.test(text);
+            const toggle = publicToggle();
+            if (toggle) toggle.disabled = invalidAnchor;
+            if (invalidAnchor) {
+                changed?.();
+                updateStatus(`文风参考样段最多 ${VOICE_ANCHOR_MAX_CHARS} 字，不能含非法字符，请修正后再保存。`);
                 return true;
             }
             const nextVoice = {
@@ -151,7 +162,12 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
             return true;
         }
 
-        if (field === 'anchor-public') {
+        if (field === 'anchor-public' || field === 'anchorPublic') {
+            if (invalidAnchor) {
+                target.checked = state.voice.anchor.public;
+                updateStatus('请先修正超出字数上限或含非法字符的参考样段，再更改公开状态。');
+                return true;
+            }
             const nextVoice = {
                 ...state.voice,
                 anchor: { ...state.voice.anchor, public: Boolean(target.checked) },
@@ -165,13 +181,16 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
 
         if (quirkActorId) {
             const text = String(target.value ?? '');
-            const count = safeCount(text);
+            const count = countVoiceChars(text);
             const counter = find(`[data-voice-quirk-count="${quirkActorId}"]`);
             if (counter) counter.textContent = `${count}/${VOICE_QUIRK_MAX_CHARS}`;
-            if (count > VOICE_QUIRK_MAX_CHARS) {
-                updateStatus(`角色语癖最多 ${VOICE_QUIRK_MAX_CHARS} 字，请精简后再保存。`);
+            if (count > VOICE_QUIRK_MAX_CHARS || forbiddenControls.test(text)) {
+                invalidQuirks.add(quirkActorId);
+                changed?.();
+                updateStatus(`角色语癖最多 ${VOICE_QUIRK_MAX_CHARS} 字，不能含非法字符，请修正后再保存。`);
                 return true;
             }
+            invalidQuirks.delete(quirkActorId);
             const filtered = state.voice.quirks.filter(item => item.actorId !== quirkActorId);
             const quirks = text.trim() ? [...filtered, { actorId: quirkActorId, text }] : filtered;
             const nextVoice = { ...state.voice, quirks };
@@ -255,6 +274,7 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
         open,
         refresh,
         reset,
+        hasInvalidInput,
         addAllowLiteral,
         handleInput,
         handleClick,
@@ -265,10 +285,11 @@ export function createVoiceController({ find, view, api, changed, refresh: onRef
  * Manages the pure-local Bridge Starter card on the New Work screen when
  * `draft.starterCharacterFilename` is present. Zero model calls.
  */
-export function createBridgeStarterController({ find, view, apiFetch, applyToNewWork } = {}) {
+export function createBridgeStarterController({ find, view, apiFetch, applyToNewWork, confirmFn = message => window.confirm(message) } = {}) {
     let generation = 0;
     let abortController = null;
     let characterFilename = '';
+    let lastApplied = { title: null, brief: null, text: null };
     let rawCard = null;
     let starter = null;
     let selectedValue = '';
@@ -311,22 +332,22 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
         });
     }
 
-    function syncToNewWork() {
-        if (!starter || typeof applyToNewWork !== 'function') return;
-        const selected = selectedValue === ''
-            ? null
-            : starter.greetings.find(item => String(item.index) === String(selectedValue)) || null;
-        applyToNewWork({
-            text: selected ? selected.text : '',
-            title: fillTitle ? starter.suggestedTitle : undefined,
-            brief: fillBrief ? starter.suggestedBrief : undefined,
-            fillTitle,
-            fillBrief,
-        });
+    function applyField(field, value, automatic = false) {
+        const draft = view.draft;
+        const current = (field === 'text' ? draft?.writing?.scenes?.[0]?.text
+            : field === 'title' ? draft?.title : draft?.writing?.brief) || '';
+        if (current === value) return true;
+        if (current.trim() && current !== lastApplied[field]) {
+            if (automatic || !confirmFn('该字段已有手动编辑的内容，确定用角色卡内容覆盖吗？')) return false;
+        }
+        applyToNewWork?.({ [field]: value });
+        lastApplied[field] = value;
+        return true;
     }
 
     async function load(filename) {
         cancelInFlight();
+        lastApplied = { title: null, brief: null, text: null };
         generation += 1;
         const current = generation;
         characterFilename = typeof filename === 'string' ? filename.trim() : '';
@@ -380,9 +401,10 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
         const sampleIndex = target.dataset?.starterSample;
 
         if (field === 'greeting') {
-            selectedValue = String(target.value ?? '');
+            const value = String(target.value ?? '');
+            const greeting = starter.greetings.find(item => String(item.index) === value);
+            if (applyField('text', greeting?.text || '')) selectedValue = value;
             render();
-            syncToNewWork();
             return true;
         }
 
@@ -396,19 +418,21 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
             if (preview) {
                 preview.textContent = selected ? selected.text : '当前选择「空白开始」，不会向开篇正文写入开场白。';
             }
-            syncToNewWork();
+            const warnings = find('[data-starter="warnings"]');
+            if (warnings) warnings.innerHTML = renderStarterWarnings(selected);
+            if (selected?.text.trim()) applyField('text', selected.text, true);
             return true;
         }
 
         if (field === 'fill-title') {
-            fillTitle = Boolean(target.checked);
-            syncToNewWork();
+            if (applyField('title', target.checked ? starter.suggestedTitle : '')) fillTitle = Boolean(target.checked);
+            else target.checked = fillTitle;
             return true;
         }
 
         if (field === 'fill-brief') {
-            fillBrief = Boolean(target.checked);
-            syncToNewWork();
+            if (applyField('brief', target.checked ? starter.suggestedBrief : '')) fillBrief = Boolean(target.checked);
+            else target.checked = fillBrief;
             return true;
         }
 
@@ -474,7 +498,7 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
  * checked dialogue samples into `writing.voice.quirks`.
  * Guards against cancel, work switch, offline/save errors, and never overwrites manual edits.
  */
-export function createPostCreateQuirkController({ find, view, api, changed, onSaved } = {}) {
+export function createPostCreateQuirkController({ find, view, api, getEdits = () => 0, getGeneration = () => 0, locked = () => '', onSaved } = {}) {
     let generation = 0;
     let pending = null;
     let busy = false;
@@ -528,6 +552,8 @@ export function createPostCreateQuirkController({ find, view, api, changed, onSa
                 actorId: target.actorId,
                 actorName: target.actorName,
                 proposedText: target.proposedText,
+                baseQuirkText: target.baseQuirkText,
+                selectedSamples: [...selectedSamples],
             };
             render();
             return pending;
@@ -550,7 +576,13 @@ export function createPostCreateQuirkController({ find, view, api, changed, onSa
 
         const current = generation;
         const target = pending;
-        const nextWriting = structuredClone(draft.writing);
+        error = locked();
+        if (error) {
+            render();
+            return false;
+        }
+        const sent = structuredClone(draft);
+        const nextWriting = sent.writing;
         const voiceState = readVoiceState(nextWriting);
         if (voiceState.legacy) {
             error = '当前作品包含旧版文风扩展，无法自动写入角色语癖。';
@@ -558,34 +590,46 @@ export function createPostCreateQuirkController({ find, view, api, changed, onSa
             return false;
         }
 
-        const filtered = voiceState.voice.quirks.filter(item => item.actorId !== target.actorId);
-        const nextVoice = {
-            ...voiceState.voice,
-            quirks: [...filtered, { actorId: target.actorId, text: target.proposedText }],
-        };
-        writeVoiceToWriting(nextWriting, nextVoice);
+        const quirkText = voice => voice.quirks.find(item => item.actorId === target.actorId)?.text || '';
+        const currentText = quirkText(voiceState.voice);
+        if (currentText !== target.baseQuirkText) {
+            target.baseQuirkText = currentText;
+            target.proposedText = mergeSelectedQuirkSamples(currentText, target.selectedSamples);
+            error = '检测到该角色语癖已手动修改，已重新合并预览，请再次确认后再写入。';
+            render();
+            return false;
+        }
+        const merge = (writing, voice) => writeVoiceToWriting(writing, {
+            ...voice,
+            quirks: [...voice.quirks.filter(item => item.actorId !== target.actorId),
+                { actorId: target.actorId, text: target.proposedText }],
+        });
+        merge(nextWriting, voiceState.voice);
 
         busy = true;
         error = '';
         render();
 
+        const workspace = getGeneration();
+        const isCurrent = () => current === generation && workspace === getGeneration() && view.draft?.id === target.workId;
+        const submitted = getEdits();
         try {
-            const saved = await api.save({ ...draft, writing: nextWriting });
-            if (current !== generation || view.draft?.id !== target.workId) return false;
+            const saved = await api.save(sent);
+            if (!isCurrent()) return false;
             busy = false;
             pending = null;
-            error = '';
-            Object.assign(draft, saved, {
-                characters: draft.characters,
-                useWritingWorldInfo: draft.useWritingWorldInfo,
-            });
-            view.draft = draft;
+            const live = view.draft;
+            live.contentRevision = saved.contentRevision;
+            live.baseline = saved.baseline;
+            live.savedConnectionId = saved.connectionId;
+            const state = readVoiceState(live.writing);
+            if (!state.legacy && quirkText(state.voice) === target.baseQuirkText) merge(live.writing, state.voice);
+            view.dirty = getEdits() !== submitted;
             render();
-            onSaved?.(view.draft);
-            changed?.();
+            onSaved?.(live);
             return true;
         } catch (err) {
-            if (current !== generation || view.draft?.id !== target.workId) return false;
+            if (!isCurrent()) return false;
             busy = false;
             error = `写入失败，未覆盖正文内容。${writingProblem(err).message}`;
             render();
@@ -609,6 +653,8 @@ export function createPostCreateQuirkController({ find, view, api, changed, onSa
 
     return {
         prepare,
+        confirm,
+        get busy() { return busy; },
         handleClick,
         reset,
         dispose: reset,

@@ -478,7 +478,7 @@ function createDomStub() {
     return { find: get, get };
 }
 
-test('resolvePostCreateQuirkTarget 按 sources.characterIds 精确下标定位同名角色，绝不自动保存或调用模型', async () => {
+test('resolvePostCreateQuirkTarget 按可靠绑定定位同名角色，绝不自动保存或调用模型', async () => {
     let openCalls = 0;
     let saveCalls = 0;
     let taskCalls = 0;
@@ -494,7 +494,7 @@ test('resolvePostCreateQuirkTarget 按 sources.characterIds 精确下标定位�
                     scenes: [{ id: 's1', title: '一', text: '' }],
                     activeSceneId: 's1',
                 },
-                // Duplicate display names — must match by exact index 1 -> actor-2
+                reliableCharacterBindings: new Map([['second.png', 'actor-2']]),
                 characters: [{ id: 'actor-1', name: '同名角色' }, { id: 'actor-2', name: '同名角色' }],
             };
         },
@@ -570,6 +570,7 @@ test('BridgeStarter 与 PostCreateQuirk 控制器：取消/切作品防迟到、
     // Post-create quirk controller: prepare -> manual edit -> save failure -> retry success
     const createdWork = {
         id: 'w-new',
+        reliableCharacterBindings: new Map([['b.png', 'actor-b']]),
         contentRevision: 1,
         writing: {
             version: 1,
@@ -626,4 +627,148 @@ test('BridgeStarter 与 PostCreateQuirk 控制器：取消/切作品防迟到、
     assert.equal(allowResult.ok, true);
     assert.equal(dirtyCount, 1);
     assert.deepEqual(view.draft.writing.voice.allow, ['罢了']);
+});
+
+test('角色绑定要求完整的初版组或唯一单人，拒绝缺员、重排和重复文件名', async () => {
+    const { createWritingActions } = await import('../public/modern/actions/writing.js');
+    const { snapshot } = buildFixture();
+    const settings = snapshot.settings;
+    const names = settings.writing.sources.characterIds;
+    const group = snapshot.resources.find(item => item.kind === 'group');
+    group.revision = 1;
+    snapshot.conversation = { ...snapshot.conversation, title: '标题', settings };
+    const api = createWritingActions({ apiFetch: async () => snapshot });
+    const open = () => api.open('work-1');
+    const target = async work => resolvePostCreateQuirkTarget({
+        api: { open: () => work }, workId: work.id, characterFilename: names[0], selectedSamples: ['样本'],
+    });
+    const work = await open();
+    work.characters.reverse();
+    assert.equal((await target(work)).actorId, group.data.members[0]);
+    assert.equal(await target({ ...work, characters: [] }), null);
+    assert.equal(await target({ ...work, reliableCharacterBindings: undefined }), null);
+    snapshot.resources.find(item => item.id === group.data.members[0]).missing = true;
+    assert.equal(await target(await open()), null);
+    snapshot.resources.find(item => item.id === group.data.members[0]).missing = false;
+    group.data.members.reverse();
+    group.revision++;
+    assert.equal((await open()).reliableCharacterBindings, null);
+    group.revision = 1;
+    group.data.members.pop();
+    assert.equal((await open()).reliableCharacterBindings, null);
+    group.data.members.push('a');
+    names[1] = names[0];
+    assert.equal((await open()).reliableCharacterBindings, null);
+    settings.groupId = '';
+    settings.writing.sources.characterIds = [names[0]];
+    assert.equal((await target(await open())).actorId, 'a');
+    settings.characterId = 'missing';
+    assert.equal((await open()).reliableCharacterBindings, null);
+});
+
+test('手改语癖需复核，保存期间保留新正文、资料、其他角色和脏状态，切工作区丢弃回执', async () => {
+    const dom = createDomStub();
+    const draft = {
+        id: 'w', characters: [{ id: 'a' }], reliableCharacterBindings: new Map([['a.png', 'a']]),
+        writing: { scenes: [{ text: '旧' }] },
+    };
+    const view = { draft };
+    let edits = 0;
+    let generation = 1;
+    let sent;
+    const ctrl = createPostCreateQuirkController({
+        view, find: dom.find, getEdits: () => edits, getGeneration: () => generation,
+        api: { open: () => draft, save: async value => {
+            sent = value;
+            return { ...value, contentRevision: 2, baseline: 'new', connectionId: 'c' };
+        } },
+    });
+    const prepare = () => ctrl.prepare({ workId: 'w', characterFilename: 'a.png', selectedSamples: ['样本'] });
+    await prepare();
+    draft.writing.voice = { anchor: { text: '', public: false }, quirks: [{ actorId: 'a', text: '手改' }], allow: [] };
+    assert.equal(await ctrl.confirm(), false);
+    assert.equal(sent, undefined);
+    assert.match(dom.get('[data-post-quirk="slot"]').innerHTML, /重新合并预览/);
+    const saving = ctrl.confirm();
+    edits++;
+    draft.writing.scenes[0].text = '新';
+    draft.title = '标题';
+    draft.writing.brief = '提要';
+    draft.writing.voice.quirks.push({ actorId: 'b', text: '另一位' });
+    assert.ok(await saving);
+    assert.equal(sent.writing.scenes[0].text, '旧');
+    assert.deepEqual([draft.title, draft.writing.brief, draft.writing.scenes[0].text], ['标题', '提要', '新']);
+    assert.deepEqual(draft.writing.voice.quirks.map(item => item.text), ['另一位', '手改\n样本']);
+    assert.deepEqual([draft.baseline, draft.savedConnectionId, draft.contentRevision, view.dirty], ['new', 'c', 2, true]);
+    await prepare();
+    const late = ctrl.confirm();
+    generation++;
+    draft.contentRevision = 9;
+    assert.equal(await late, false);
+    assert.equal(draft.contentRevision, 9);
+});
+
+test('无效文风输入逐字段阻止保存和公开，修正全部字段后恢复', () => {
+    const dom = createDomStub();
+    const view = { draft: { writing: {} } };
+    const ctrl = createVoiceController({ view, find: dom.find });
+    const anchor = value => ctrl.handleInput({ dataset: { voiceField: 'anchor-text' }, value });
+    const quirk = (voiceQuirk, value) => ctrl.handleInput({ dataset: { voiceQuirk }, value });
+    const toggle = dom.get('[data-voice-field="anchorPublic"]');
+    anchor('私有');
+    for (const value of ['超'.repeat(1201), '非法\x01']) {
+        anchor(value);
+        assert.equal(toggle.disabled, true);
+        ctrl.handleInput({ dataset: { voiceField: 'anchorPublic' }, checked: true });
+        assert.deepEqual(view.draft.writing.voice.anchor, { text: '私有', public: false });
+        assert.match(dom.get('[data-voice="status"]').textContent, /再更改公开状态/);
+    }
+    quirk('a', '超'.repeat(401));
+    quirk('b', '非法\x7f');
+    anchor('修正');
+    assert.equal(toggle.disabled, false);
+    quirk('a', '正常');
+    assert.equal(ctrl.hasInvalidInput(), true);
+    quirk('b', '');
+    assert.equal(ctrl.hasInvalidInput(), false);
+});
+
+test('开篇只改目标字段，称呼实时刷新转义警告，不串入其他说话人', async () => {
+    assert.deepEqual(extractCharacterDialogueSamples('{{char}}: mine\nBob: private\nsecret\nALICE：mine2\n{{other name}}：private', 'Alice'), ['mine', 'mine2']);
+    const dom = createDomStub();
+    const scene = { text: '手稿' };
+    const draft = { title: '手填', writing: { brief: '手填简介', scenes: [scene] } };
+    let prompts = 0;
+    let accept = false;
+    const ctrl = createBridgeStarterController({
+        view: { draft }, find: dom.find, confirmFn: () => { prompts++; return accept; },
+        apiFetch: async () => ({ name: 'Alice', first_mes: '早，{{user}}', scenario: '推荐' }),
+        applyToNewWork({ text, title, brief }) {
+            if (text !== undefined) scene.text = text;
+            if (title !== undefined) draft.title = title;
+            if (brief !== undefined) draft.writing.brief = brief;
+        },
+    });
+    await ctrl.load('a.png');
+    const input = (starterField, value) => ctrl.handleInput({ dataset: { starterField }, value, checked: true });
+    input('user-name', '甲');
+    input('fill-title');
+    input('fill-brief');
+    input('greeting', '0');
+    assert.equal(prompts, 3);
+    assert.deepEqual([scene.text, draft.title, draft.writing.brief], ['手稿', '手填', '手填简介']);
+    accept = true;
+    input('greeting', '0');
+    input('user-name', '乙');
+    assert.equal(scene.text, '早，乙');
+    scene.text = '新手稿';
+    input('fill-title');
+    input('user-name', '你{{<img>}}');
+    assert.equal(scene.text, '新手稿');
+    assert.equal(draft.title, 'Alice');
+    const warnings = dom.get('[data-starter="warnings"]');
+    assert.match(warnings.innerHTML, /第二人称/);
+    assert.match(warnings.innerHTML, /&lt;img&gt;/);
+    input('user-name', '丙');
+    assert.equal(warnings.innerHTML, '');
 });

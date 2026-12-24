@@ -1739,3 +1739,7 @@ html:has(.writing-editor) {
         grid-template-columns: minmax(0, 1fr) !important;
     }
 }
+
+.writing-settings .writing-branch-compare-list {
+    grid-template-columns: minmax(0, 1fr) !important;
+}

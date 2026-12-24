@@ -98,8 +98,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
 
     function prepareTargetedRewrite({ sceneId, start, end, expectedSlice, expectedRevision, instruction } = {}) {
         if (!work) return false;
-        if (active()) {
-            showError('导演正在推进场景，请等待完成或先停止后再定位重写。');
+        if (run) {
+            showError('导演区已有未处理的候选结果，请先采纳或放弃后再带入新的选区重写。');
             return false;
         }
         const scene = currentScene();
@@ -344,6 +344,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             current.strictMulti = false;
             createTask({
                 kind: 'rewrite',
+                validateBeforeSend: () => run === current && !staleReason() && verifyPendingTarget(current.targeted).ok,
                 ...(rewriteActor ? { actorId: rewriteActor.id } : {}),
                 content: rewriteContent({
                     work: details, scene, range: current.range, instructions: field('rewrite').value.trim(),
