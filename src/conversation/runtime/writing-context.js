@@ -6,7 +6,7 @@ const MAX_ITEMS = 256;
 const MAX_TEXT = 65536;
 
 // IDs can include private names or original entry keys. Only expose their category.
-function source(id) {
+export function blockCategory(id) {
     if (id === 'draft') return 'draft';
     if (id === 'writing:cast') return 'cast';
     if (id === 'writing:voice') return 'voice';
@@ -17,6 +17,7 @@ function source(id) {
     if (id.startsWith('world:')) return 'world';
     return 'instruction';
 }
+const source = blockCategory;
 
 export function summarizeOmissions(omitted) {
     const budget = { world: 0, memory: 0, other: 0, total: 0 };
@@ -38,7 +39,7 @@ export function summarizeOmissions(omitted) {
 }
 
 /** Freeze a display-only projection of the plan handed to the executor, never the snapshot or wire request. */
-export function writingContext(plan, kind, skills, connection, memoryStats) {
+export function writingContext(plan, kind, skills, connection, memoryStats, audit = undefined) {
     const scrub = createRedactor(connection);
     const clean = value => redact(scrub(value))
         .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
@@ -75,6 +76,17 @@ export function writingContext(plan, kind, skills, connection, memoryStats) {
         }
     }
     const { workingBudget, hardInputBudget, safetyTokens } = plan.budget;
+    const auditFields = audit ? {
+        ...(typeof audit.planFingerprint === 'string' ? { planFingerprint: audit.planFingerprint } : {}),
+        ...(audit.overrides ? {
+            overrides: {
+                muteCategories: [...(audit.overrides.muteCategories ?? [])],
+                slimMode: audit.overrides.slimMode ?? 'none',
+                pinMemorySceneIds: [...(audit.overrides.pinMemorySceneIds ?? [])],
+            },
+        } : {}),
+        ...(Array.isArray(audit.pinnedMemorySceneIds) ? { pinnedMemorySceneIds: [...audit.pinnedMemorySceneIds] } : {}),
+    } : {};
     return {
         version: 1, kind, mode: plan.mode, messages,
         ...(plan.mode === 'text' ? { prompt: clip(plan.prompt, MAX_TEXT) } : {}),
@@ -84,5 +96,6 @@ export function writingContext(plan, kind, skills, connection, memoryStats) {
         memoryStats, omittedSummary: summarizeOmissions(plan.omitted),
         omitted,
         truncated,
+        ...auditFields,
     };
 }

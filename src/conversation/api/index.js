@@ -90,6 +90,7 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
     router.get('/conversations/:id', wrap((req, res) => res.json(store.getConversation(req.params.id))));
     router.delete('/conversations/:id', wrap((req, res) => res.json(store.deleteConversation(req.params.id, requireRevision(req.body.expectedContentRevision)))));
     router.post('/conversations/:id/turns', wrap((req, res) => res.status(202).json(runtime.start(req.params.id, req.body))));
+    router.post('/conversations/:id/writing-preview-context', wrap((req, res) => res.json(runtime.previewWritingContext(req.params.id, req.body))));
     router.get('/conversations/:id/writing-contexts', wrap((req, res) => res.json(writingHistory(store, req.params.id, req.query))));
     router.get('/conversations/:id/turns/by-request/:requestId', wrap((req, res) => {
         const turn = store.findTurnByRequest(req.params.id, requireString(req.params.requestId, 'clientRequestId', 128));

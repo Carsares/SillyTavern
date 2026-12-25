@@ -1,0 +1,1079 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { compileContext } from '../public/shared/conversation/assembly/index.js';
+import {
+    MUTEABLE_CATEGORIES,
+    NON_MUTEABLE_CATEGORIES,
+    PLAN_FINGERPRINT_MISMATCH_MESSAGE,
+    SLIM_MODES,
+    UNIFORM_PIN_MEMORY_ERROR,
+} from '../public/shared/conversation/writing-overrides.js';
+import {
+    MAX_HUNK_PARTS,
+    applyHunkDecisions,
+    buildHunks,
+    composeHunks,
+    sha256Hex,
+    sha256HexSyncFallback,
+} from '../public/modern/actions/writing-hunk.js';
+import { compileWritingPlan } from '../src/conversation/runtime/writing.js';
+import { prepareWriting } from '../src/conversation/workspace/writing.js';
+import { startFixture } from './conversation/integration/fixture.mjs';
+
+function makeSeededRng(seed) {
+    let state = seed >>> 0;
+    return () => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state / 0x100000000;
+    };
+}
+
+function buildAdversarialFixtureData() {
+    const characters = [
+        { kind: 'character', name: '林舟', data: { description: '林舟是码头巡夜人。', personality: '沉稳警觉。', scenario: '雾港夜巡。' } },
+        { kind: 'character', name: '沈遥', data: { description: '沈遥暗中持有旧印信。', personality: '不动声色。', scenario: '隐秘潜伏。' } },
+    ];
+    const worldbooks = [{
+        kind: 'worldbook',
+        name: '雾港档案',
+        data: {
+            entries: [
+                {
+                    id: 'wb-secret-entry-id',
+                    keys: ['灯塔'],
+                    content: 'WB_OPTIONAL_SECRET_33 塔顶铜钟只敲三声。',
+                    cooldown: 3,
+                    duration: 2,
+                    required: false,
+                },
+                {
+                    id: 'wb-required-entry-id',
+                    constant: true,
+                    content: 'WB_REQUIRED_CORE_99 雾港潮汐规则必须遵守。',
+                    required: true,
+                },
+            ],
+        },
+    }];
+
+    // 12 scenes: indices 0..9 are past scenes, index 10 is activeSceneId, index 11 is future scene.
+    const scenes = [];
+    for (let i = 0; i < 12; i++) {
+        const id = `scene-${i}`;
+        const baseText = `第${i + 1}场正文：雾港夜色深沉，灯火映照石阶与潮水，远处传来隐约汽笛声与木桨拍水声。`;
+        const scene = {
+            id,
+            title: i === 2 || i === 5 ? `SECRET_PRIVATE_TITLE_X99_${i}` : `雾港第${i + 1}场`,
+            text: baseText,
+        };
+        if (i === 0) {
+            scene.memory = { text: `PUBLIC_OLD_MEM_0 最初线索在零号船坞。`, sourceText: baseText, visibleTo: null };
+        } else if (i === 1) {
+            scene.memory = { text: `PUBLIC_MEM_1 码头钟楼响过一次。`, sourceText: baseText, visibleTo: null };
+        } else if (i === 2) {
+            // Private to Shen (filled after actor IDs exist)
+            scene.memory = { text: `SECRET_MEM_SHEN_66 沈遥在暗巷藏好密信。`, sourceText: baseText, visibleTo: ['__SHEN__'] };
+        } else if (i === 3) {
+            // Narrator-only memory
+            scene.memory = { text: `SECRET_MEM_NARRATOR_55 仅叙述者知晓幕后交易。`, sourceText: baseText, visibleTo: [] };
+        } else if (i === 4) {
+            // Stale memory: scene text diverges completely from sourceText
+            scene.text = '第5场已彻底重写为白日集市与喧嚣人潮，与旧草稿剧情完全不同，人物关系亦全部推翻。';
+            scene.memory = { text: `SECRET_STALE_MEM_44 旧版已作废的错误记忆。`, sourceText: baseText, visibleTo: null };
+        } else if (i === 5) {
+            // Scene with NO memory at all
+        } else if (i >= 6 && i <= 9) {
+            scene.memory = { text: `PUBLIC_RECENT_MEM_${i} 第${i + 1}场公开推进记录。`, sourceText: baseText, visibleTo: null };
+            if (i === 9) {
+                scene.progress = { rotation: 0, location: '雾港北码头', relationships: '林舟疑心未消', notes: '潮水将涨' };
+            }
+        } else if (i === 10) {
+            // Active scene (cannot be pinned)
+            scene.memory = { text: `ACTIVE_SCENE_MEM_10 当前场景记忆不可置顶。`, sourceText: baseText, visibleTo: null };
+        } else if (i === 11) {
+            // Future scene (cannot be pinned)
+            scene.memory = { text: `FUTURE_SCENE_MEM_11 未来场景记忆不可置顶。`, sourceText: baseText, visibleTo: null };
+        }
+        scenes.push(scene);
+    }
+
+    const baseWriting = {
+        version: 1,
+        kind: 'original',
+        activeSceneId: 'scene-10',
+        brief: '雾港悬疑长篇大纲',
+        scenes,
+        taste: { enabled: true, text: 'TASTE_PROFILE_MARKER 保持克制留白，减少过度解释。' },
+        sources: { characterIds: ['lin.png', 'shen.png'], worldbookIds: ['雾港档案'] },
+    };
+    return { characters, worldbooks, baseWriting };
+}
+
+async function setupRichWork(t, { strict = true, publicAnchor = false } = {}) {
+    const app = await startFixture();
+    t.after(() => app.close());
+    const { services } = app.application;
+    const { characters, worldbooks, baseWriting } = buildAdversarialFixtureData();
+
+    // Create with empty visibleTo placeholder resolved after character IDs are allocated.
+    const initialWriting = structuredClone(baseWriting);
+    for (const s of initialWriting.scenes) {
+        if (Array.isArray(s.memory?.visibleTo) && s.memory.visibleTo.includes('__SHEN__')) {
+            s.memory.visibleTo = [];
+        }
+    }
+
+    const { build } = prepareWriting(services, {
+        title: '雾港暗潮',
+        characters,
+        worldbooks,
+        connectionId: app.connection.id,
+        writing: initialWriting,
+    });
+    const conversationId = services.store.createConversationWithResources(build).id;
+    const path = `/conversations/${conversationId}`;
+    const snap = await app.snapshot(conversationId);
+    const [actorLin, actorShen] = snap.resources.find(r => r.kind === 'group').data.members;
+    const bookResource = snap.resources.find(r => r.kind === 'worldbook');
+    const linResource = snap.resources.find(r => r.id === actorLin);
+
+    const configuredWriting = structuredClone(baseWriting);
+    for (const s of configuredWriting.scenes) {
+        if (Array.isArray(s.memory?.visibleTo) && s.memory.visibleTo.includes('__SHEN__')) {
+            s.memory.visibleTo = [actorShen];
+        }
+    }
+    configuredWriting.voice = {
+        anchor: { text: 'SECRET_PRIVATE_ANCHOR_42 潮声压过铁链，短句收尾。', public: publicAnchor },
+        quirks: [
+            { actorId: actorLin, text: 'QUIRK_LIN 习惯先看风向再开口。' },
+            { actorId: actorShen, text: 'QUIRK_SHEN_SECRET 语尾极轻，从不正面作答。' },
+        ],
+        allow: [],
+    };
+    configuredWriting.research = {
+        strict,
+        publicBrief: '公开卷宗：雾港今夜戒严。',
+        aliases: [{ actorId: actorShen, label: '来客' }],
+        facts: [
+            {
+                id: 'fact-public-canon',
+                kind: 'canon',
+                text: 'OVERRIDDEN_CANON_HOT_11 旧设定称北塔今夜熄灯。',
+                visibleTo: null,
+                fromSceneId: '',
+                overrides: '',
+                source: '旧志',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:00.000Z',
+            },
+            {
+                id: 'fact-public-adapt-hot',
+                kind: 'adaptation',
+                text: 'ADAPTATION_HOT_11 改编设定：北塔今夜亮起蓝灯。',
+                visibleTo: null,
+                fromSceneId: '',
+                overrides: 'fact-public-canon',
+                source: '',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:01.000Z',
+            },
+            {
+                id: 'fact-canon-covered-by-retired',
+                kind: 'canon',
+                text: 'OVERRIDDEN_CANON_RETIRED_22 已彻底被归档改编覆盖的旧设定。',
+                visibleTo: null,
+                fromSceneId: '',
+                overrides: '',
+                source: '旧志',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:02.000Z',
+            },
+            {
+                id: 'fact-adapt-retired',
+                kind: 'adaptation',
+                retired: true,
+                text: 'ADAPTATION_RETIRED_22 已归档改编条目。',
+                visibleTo: null,
+                fromSceneId: '',
+                overrides: 'fact-canon-covered-by-retired',
+                source: '',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:03.000Z',
+            },
+            {
+                id: 'fact-shen-secret',
+                kind: 'canon',
+                text: 'SECRET_FACT_SHEN_88 沈遥实为督察署密探。',
+                visibleTo: [actorShen],
+                fromSceneId: 'scene-2',
+                overrides: '',
+                source: '密档',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:04.000Z',
+            },
+            {
+                id: 'fact-narrator-secret',
+                kind: 'canon',
+                text: 'SECRET_FACT_NARRATOR_77 幕后黑手藏在南仓。',
+                visibleTo: [],
+                fromSceneId: 'scene-3',
+                overrides: '',
+                source: '大纲密注',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:05.000Z',
+            },
+            {
+                id: 'fact-public-steady',
+                kind: 'canon',
+                text: 'PUBLIC_STEADY_FACT 码头每晚子时换防。',
+                visibleTo: null,
+                fromSceneId: '',
+                overrides: '',
+                source: '港规',
+                quote: '',
+                url: '',
+                at: '2026-12-01T00:00:06.000Z',
+            },
+        ],
+    };
+
+    const saveRes = await app.api(`${path}/commands`, {
+        type: 'conversation.configure',
+        expectedContentRevision: 0,
+        settings: { writing: configuredWriting },
+    });
+    assert.equal(saveRes.status, 200, JSON.stringify(saveRes.value));
+
+    return {
+        app,
+        services,
+        conversationId,
+        path,
+        actorLin,
+        actorShen,
+        bookResource,
+        linResource,
+        writing: configuredWriting,
+    };
+}
+
+test('5B-1 Same-Source Parity + Zero Side Effects on Preview', async t => {
+    const { app, services, conversationId, path, actorLin } = await setupRichWork(t, { strict: true });
+
+    const beforeConv = services.store.getConversation(conversationId);
+    const beforeEvents = services.store.events(conversationId, 0);
+    const beforeWriting = structuredClone(beforeConv.settings.writing);
+    const beforeWorldInfo = structuredClone(beforeConv.settings.worldInfo);
+    const beforeTurns = services.store.listTraces(conversationId);
+
+    const reqContent = '灯塔旁海雾渐浓，继续推进当前场景。';
+    const overrides = {
+        muteCategories: ['voice'],
+        slimMode: 'none',
+        pinMemorySceneIds: ['scene-0', 'scene-1'],
+    };
+
+    // Call preview multiple times with different overrides, including worldbook-active narrator mode
+    const previewRes1 = await app.api(`${path}/writing-preview-context`, {
+        expectedContentRevision: beforeConv.conversation.contentRevision,
+        content: reqContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: overrides },
+    });
+    assert.equal(previewRes1.status, 200, JSON.stringify(previewRes1.value));
+
+    const previewRes2 = await app.api(`${path}/writing-preview-context`, {
+        content: reqContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', actorId: actorLin, contextOverrides: { slimMode: 'compact' } },
+    });
+    assert.equal(previewRes2.status, 200, JSON.stringify(previewRes2.value));
+
+    const previewRes3 = await app.api(`${path}/writing-preview-context`, {
+        content: reqContent,
+        writingTask: { kind: 'review', sceneId: 'scene-10', taste: true, contextOverrides: { muteCategories: ['world', 'taste'] } },
+    });
+    assert.equal(previewRes3.status, 200, JSON.stringify(previewRes3.value));
+
+    // Zero side effects verification
+    const afterConv = services.store.getConversation(conversationId);
+    const afterEvents = services.store.events(conversationId, 0);
+    assert.equal(afterConv.conversation.contentRevision, beforeConv.conversation.contentRevision);
+    assert.equal(afterConv.conversation.activeTurnId, null);
+    assert.deepEqual(afterConv.settings.writing, beforeWriting);
+    assert.deepEqual(afterConv.settings.worldInfo, beforeWorldInfo);
+    assert.equal(afterEvents.length, beforeEvents.length);
+    assert.equal(services.store.listTraces(conversationId).length, beforeTurns.length);
+    assert.equal(app.captured.length, 0, 'Preview MUST make 0 upstream LLM requests');
+
+    // Now run a real turn with identical inputs & overrides and verify 100% same-source parity
+    const preview = previewRes1.value;
+    assert.match(preview.planFingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(preview.contentRevision, beforeConv.conversation.contentRevision);
+    assert.equal(preview.kind, 'direct');
+    assert.equal(preview.sceneId, 'scene-10');
+    assert.equal(preview.actorId, null);
+    assert.deepEqual(preview.overrides, {
+        muteCategories: ['voice'],
+        slimMode: 'none',
+        pinMemorySceneIds: ['scene-0', 'scene-1'],
+    });
+    // Voice was muted; memory pins scene-0 & scene-1 are included
+    assert.ok(preview.blocks.some(b => b.category === 'voice' && b.included === false && b.reason === 'muted' && b.canMute === true));
+    assert.ok(preview.blocks.some(b => b.key === 'memory:0' && b.included === true));
+    assert.ok(preview.blocks.some(b => b.key === 'memory:1' && b.included === true));
+
+    const startRes = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: beforeConv.conversation.contentRevision,
+        type: 'auxiliary',
+        content: reqContent,
+        writingTask: {
+            kind: 'direct',
+            sceneId: 'scene-10',
+            contextOverrides: overrides,
+            expectedPlanFingerprint: preview.planFingerprint,
+        },
+    });
+    assert.equal(startRes.status, 202, JSON.stringify(startRes.value));
+    await app.wait(startRes.value.turnId);
+    const turn = (await app.api(`/turns/${startRes.value.turnId}`)).value;
+    assert.equal(turn.status, 'completed', JSON.stringify(turn.error));
+
+    // Exact same-source parity checks
+    assert.equal(turn.writingContext.planFingerprint, preview.planFingerprint);
+    assert.deepEqual(turn.writingContext.overrides, preview.overrides);
+    assert.deepEqual(turn.writingContext.pinnedMemorySceneIds, ['scene-0', 'scene-1']);
+    assert.equal(turn.writingContext.estimatedTokens, preview.budget.usedTokens);
+    assert.deepEqual(turn.writingContext.omittedSummary, preview.omittedSummary);
+    assert.deepEqual(turn.writingContext.memoryStats, preview.memoryStats);
+
+    const previewIncludedCategories = preview.blocks.filter(b => b.included).map(b => b.category);
+    const turnMessageCategories = turn.writingContext.messages.map(m => m.source);
+    assert.deepEqual(turnMessageCategories, previewIncludedCategories);
+
+    // Confirm contextOverrides NEVER persisted into conversation.settings.writing
+    const postTurnConv = services.store.getConversation(conversationId);
+    assert.deepEqual(postTurnConv.settings.writing, beforeWriting);
+    assert.equal(postTurnConv.settings.writing.contextOverrides, undefined);
+});
+
+test('5B-1 Hard 422 Security Rejections & Uniform Pin Error Oracle Prevention', async t => {
+    const { app, conversationId, path, actorLin, actorShen } = await setupRichWork(t, { strict: true });
+    const rev = (await app.snapshot(conversationId)).conversation.contentRevision;
+
+    const previewPost = (writingTask, extra = {}) => app.api(`${path}/writing-preview-context`, {
+        content: '测试输入',
+        writingTask: { kind: 'direct', sceneId: 'scene-10', ...writingTask },
+        ...extra,
+    });
+    const turnPost = (writingTask, extra = {}) => app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: rev,
+        type: 'auxiliary',
+        content: '测试输入',
+        writingTask: { kind: 'direct', sceneId: 'scene-10', ...writingTask },
+        ...extra,
+    });
+
+    // 1. Non-muteable categories, fact IDs, unknown values
+    for (const forbidden of [...NON_MUTEABLE_CATEGORIES, 'canon', 'adaptation', 'fact-public-canon', 'unknown-cat', '', 123]) {
+        const p = await previewPost({ contextOverrides: { muteCategories: [forbidden] } });
+        assert.equal(p.status, 422, `preview should reject muteCategories=[${String(forbidden)}]`);
+        assert.equal(p.value.error.code, 'invalid-context-overrides');
+
+        const s = await turnPost({ contextOverrides: { muteCategories: [forbidden] } });
+        assert.equal(s.status, 422, `turns should reject muteCategories=[${String(forbidden)}]`);
+        assert.equal(s.value.error.code, 'invalid-context-overrides');
+    }
+
+    // 2. Malformed contextOverrides shapes & unknown keys
+    for (const badOverride of [
+        null,
+        [],
+        'compact',
+        42,
+        { unknownKey: true },
+        { muteCategories: 'voice' },
+        { muteCategories: ['voice', 'voice'] },
+        { slimMode: 'ultra' },
+        { slimMode: 1 },
+        { pinMemorySceneIds: 'scene-0' },
+        { pinMemorySceneIds: ['scene-0', 'scene-0'] },
+        { pinMemorySceneIds: ['scene-0', 'scene-1', 'scene-6', 'scene-7'] }, // > 3
+        { pinMemorySceneIds: [''] },
+        { pinMemorySceneIds: ['x'.repeat(129)] },
+        { pinMemorySceneIds: ['__proto__'] },
+        { pinMemorySceneIds: ['constructor'] },
+        { pinMemorySceneIds: [123] },
+    ]) {
+        const res = await previewPost({ contextOverrides: badOverride });
+        assert.equal(res.status, 422, `should reject ${JSON.stringify(badOverride)}`);
+        assert.equal(res.value.error.code, 'invalid-context-overrides');
+    }
+
+    // 3. Malformed expectedPlanFingerprint
+    for (const badFp of ['', 'abc', '0'.repeat(63), '0'.repeat(65), 'A'.repeat(64), 'z'.repeat(64), 123, null]) {
+        const res = await turnPost({ expectedPlanFingerprint: badFp });
+        assert.equal(res.status, 422, `should reject expectedPlanFingerprint=${JSON.stringify(badFp)}`);
+        assert.equal(res.value.error.code, 'invalid-plan-fingerprint');
+    }
+
+    // 4. Duplicate placement (both top-level and writingTask)
+    const dupRes = await turnPost(
+        { contextOverrides: { slimMode: 'balanced' } },
+        { contextOverrides: { slimMode: 'compact' } },
+    );
+    assert.equal(dupRes.status, 422);
+    assert.equal(dupRes.value.error.code, 'invalid-context-overrides');
+
+    // 5. Uniform generic 422 message for EVERY invalid pin scenario (zero existence/staleness/auth oracle!)
+    const badPinCases = [
+        { label: 'nonexistent scene', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-does-not-exist'] } } },
+        { label: 'active scene', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-10'] } } },
+        { label: 'future scene', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-11'] } } },
+        { label: 'no memory scene', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-5'] } } },
+        { label: 'stale memory scene', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-4'] } } },
+        { label: 'private Shen scene queried by Lin', task: { kind: 'direct', actorId: actorLin, contextOverrides: { pinMemorySceneIds: ['scene-2'] } } },
+        { label: 'narrator-only scene queried by Shen', task: { kind: 'direct', actorId: actorShen, contextOverrides: { pinMemorySceneIds: ['scene-3'] } } },
+        { label: 'private Shen scene in publicOnlyPlan', task: { kind: 'plan', contextOverrides: { pinMemorySceneIds: ['scene-2'] } } },
+        { label: 'private Shen scene in publicOnlyRewrite', task: { kind: 'rewrite', contextOverrides: { pinMemorySceneIds: ['scene-2'] } } },
+        { label: 'extract zero memory window', task: { kind: 'extract', contextOverrides: { pinMemorySceneIds: ['scene-0'] } } },
+        { label: 'summarize zero memory window', task: { kind: 'summarize', contextOverrides: { pinMemorySceneIds: ['scene-0'] } } },
+    ];
+    for (const { label, task } of badPinCases) {
+        const res = await previewPost(task);
+        assert.equal(res.status, 422, `${label} must fail 422`);
+        assert.equal(res.value.error.code, 'invalid-context-overrides', `${label} code`);
+        assert.equal(res.value.error.message, UNIFORM_PIN_MEMORY_ERROR, `${label} must return uniform generic message`);
+        assert.deepEqual(res.value.error.details, {}, `${label} must not leak details`);
+        assert.doesNotMatch(JSON.stringify(res.value), /SECRET_PRIVATE_TITLE_X99|SECRET_MEM|scene-2|scene-3|scene-4|scene-5/);
+    }
+
+    // Starter zero-memory window rejection check (must target scene-0 as activeSceneId for starter)
+    const snapBefore = await app.snapshot(conversationId);
+    const starterWriting = structuredClone(snapBefore.conversation.settings.writing);
+    starterWriting.activeSceneId = 'scene-0';
+    // Even if scene-0 had memory, starter has 0 memory window; configure temporarily on a fresh copy via direct compileWritingPlan or API:
+    const startCopy = structuredClone(snapBefore);
+    startCopy.settings.writing.activeSceneId = 'scene-0';
+    const starterRevs = {};
+    for (const r of startCopy.resources) {
+        if (r.kind === 'group' || r.kind === 'character') starterRevs[r.id] = r.revision;
+    }
+    assert.throws(
+        () => compileWritingPlan(
+            app.application.services.store,
+            startCopy,
+            {
+                schemaVersion: 1,
+                type: 'auxiliary',
+                content: '生成起稿卡',
+                writingTask: {
+                    kind: 'starter',
+                    sceneId: 'scene-0',
+                    resourceRevisions: starterRevs,
+                    contextOverrides: { pinMemorySceneIds: ['scene-0'] },
+                },
+            },
+            { compile: compileContext, preflight: () => ({ connection: app.connection.data, capability: { supported: true }, chosen: {} }) },
+        ),
+        error => error.status === 422 && error.code === 'invalid-context-overrides' && error.message === UNIFORM_PIN_MEMORY_ERROR,
+    );
+
+    assert.equal(app.captured.length, 0);
+});
+
+test('5B-1 Strict-Perspective Adversarial Matrix + 120 Randomized Property Tests + Pin Cap Promotion + Required Worldbook Preservation', async t => {
+    const { app, services, conversationId, path, actorLin, actorShen } = await setupRichWork(t, { strict: true, publicAnchor: false });
+    const snapshot = services.store.getConversation(conversationId);
+
+    // Pre-verify worldbook optional vs required muting in narrator mode
+    const narratorBase = await app.api(`${path}/writing-preview-context`, {
+        content: '灯塔海雾弥漫，继续叙述。',
+        writingTask: { kind: 'direct', sceneId: 'scene-10' },
+    });
+    assert.equal(narratorBase.status, 200);
+    const baseWorldBlocks = narratorBase.value.blocks.filter(b => b.category === 'world');
+    assert.ok(baseWorldBlocks.some(b => b.required === true && b.canMute === false && b.included === true), 'required worldbook entry must have canMute=false');
+    assert.ok(baseWorldBlocks.some(b => b.required === false && b.canMute === true && b.included === true), 'optional worldbook entry must have canMute=true');
+    // Raw worldbook entry IDs must NEVER appear in preview response
+    assert.doesNotMatch(JSON.stringify(narratorBase.value), /wb-secret-entry-id|wb-required-entry-id/);
+
+    // Mute 'world' -> optional entry muted, required:true entry STILL included!
+    const narratorWorldMuted = await app.api(`${path}/writing-preview-context`, {
+        content: '灯塔海雾弥漫，继续叙述。',
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: { muteCategories: ['world'] } },
+    });
+    assert.equal(narratorWorldMuted.status, 200);
+    const mutedWorldBlocks = narratorWorldMuted.value.blocks.filter(b => b.category === 'world');
+    assert.ok(mutedWorldBlocks.some(b => b.required === true && b.canMute === false && b.included === true), 'muting world MUST NOT mute required:true worldbook entry');
+    assert.ok(mutedWorldBlocks.some(b => b.required === false && b.canMute === true && b.included === false && b.reason === 'muted'), 'optional worldbook entry must be marked muted');
+
+    // Verify pin promotion beyond 8-block memory cap!
+    // In narrator mode, scenes 0,1,2,3,6,7,8,9 = 8 eligible memories. Add one more eligible scene (total 9) by checking scene-0 promotion:
+    // Actually let's test with a dedicated 11-memory-scene snapshot via compileWritingPlan to guarantee > 8 eligible memories!
+    const manyMemSnap = structuredClone(snapshot);
+    manyMemSnap.settings.writing.scenes = [];
+    for (let i = 0; i < 12; i++) {
+        const text = `第${i + 1}场正文内容足够长以保证记忆新鲜稳定，夜雨海风与石阶灯光交错。`;
+        manyMemSnap.settings.writing.scenes.push({
+            id: `m-${i}`,
+            title: `SECRET_PRIVATE_TITLE_X99_${i}`,
+            text,
+            memory: { text: `MEM_MARKER_${i} ` + '风'.repeat(700), sourceText: text, visibleTo: null },
+        });
+    }
+    manyMemSnap.settings.writing.activeSceneId = 'm-11';
+    manyMemSnap.settings.writing.research.facts = []; // avoid sceneId ref mismatch
+    const dummyPreflight = () => ({
+        connection: { ...app.connection.data, id: app.connection.id, revision: 1 },
+        capability: { supported: true, types: ['auxiliary'], tools: false, media: [] },
+        chosen: {},
+    });
+    const unpinnedMany = compileWritingPlan(services.store, manyMemSnap, {
+        schemaVersion: 1, type: 'auxiliary', content: '继续', writingTask: { kind: 'direct', sceneId: 'm-11' },
+    }, { compile: compileContext, preflight: dummyPreflight });
+    const unpinnedMemIds = unpinnedMany.plan.blocks.filter(b => b.id.startsWith('writing:memory:')).map(b => b.id);
+    assert.equal(unpinnedMemIds.length, 8, 'unpinned memory capped at 8 blocks');
+    assert.ok(!unpinnedMemIds.includes('writing:memory:0'), 'oldest scene-0 is dropped without pin');
+
+    const pinnedMany = compileWritingPlan(services.store, manyMemSnap, {
+        schemaVersion: 1,
+        type: 'auxiliary',
+        content: '继续',
+        writingTask: { kind: 'direct', sceneId: 'm-11', contextOverrides: { pinMemorySceneIds: ['m-0', 'm-1'] } },
+    }, { compile: compileContext, preflight: dummyPreflight });
+    const pinnedMemBlocks = pinnedMany.plan.blocks.filter(b => b.id.startsWith('writing:memory:'));
+    const pinnedMemIds = pinnedMemBlocks.map(b => b.id);
+    assert.ok(pinnedMemIds.length <= 8, 'pinned memory MUST stay <= 8 blocks');
+    const totalCodePoints = pinnedMemBlocks.reduce((sum, b) => sum + Array.from(String(b.content)).length, 0);
+    assert.ok(totalCodePoints <= 6000, `pinned memory MUST stay <= 6000 code points, got ${totalCodePoints}`);
+    assert.ok(pinnedMemIds.includes('writing:memory:0'), 'pinned m-0 MUST be promoted into active blocks');
+    assert.ok(pinnedMemIds.includes('writing:memory:1'), 'pinned m-1 MUST be promoted into active blocks');
+    assert.deepEqual(pinnedMany.pinnedMemorySceneIds, ['m-0', 'm-1']);
+
+    // Build all 6 adversarial perspectives
+    const perspectives = [
+        {
+            name: 'strict-actor-lin',
+            task: { kind: 'direct', sceneId: 'scene-10', actorId: actorLin },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_PRIVATE_TITLE_X99',
+                'SECRET_FACT_SHEN_88',
+                'SECRET_FACT_NARRATOR_77',
+                'SECRET_MEM_SHEN_66',
+                'SECRET_MEM_NARRATOR_55',
+                'SECRET_STALE_MEM_44',
+                'SECRET_PRIVATE_ANCHOR_42',
+                'QUIRK_SHEN_SECRET',
+                'WB_OPTIONAL_SECRET_33',
+                'WB_REQUIRED_CORE_99',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_HOT_11',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+        },
+        {
+            name: 'strict-actor-shen',
+            task: { kind: 'direct', sceneId: 'scene-10', actorId: actorShen },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_PRIVATE_TITLE_X99',
+                'SECRET_FACT_NARRATOR_77',
+                'SECRET_MEM_NARRATOR_55',
+                'SECRET_STALE_MEM_44',
+                'SECRET_PRIVATE_ANCHOR_42',
+                'QUIRK_LIN',
+                'WB_OPTIONAL_SECRET_33',
+                'WB_REQUIRED_CORE_99',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_HOT_11',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+        },
+        {
+            name: 'publicOnlyRewrite',
+            task: { kind: 'rewrite', sceneId: 'scene-10' },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_PRIVATE_TITLE_X99',
+                'SECRET_FACT_SHEN_88',
+                'SECRET_FACT_NARRATOR_77',
+                'SECRET_MEM_SHEN_66',
+                'SECRET_MEM_NARRATOR_55',
+                'SECRET_STALE_MEM_44',
+                'SECRET_PRIVATE_ANCHOR_42',
+                'QUIRK_LIN',
+                'QUIRK_SHEN_SECRET',
+                'WB_OPTIONAL_SECRET_33',
+                'WB_REQUIRED_CORE_99',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_HOT_11',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+        },
+        {
+            name: 'publicOnlyPlan',
+            task: { kind: 'plan', sceneId: 'scene-10' },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_PRIVATE_TITLE_X99',
+                'SECRET_FACT_SHEN_88',
+                'SECRET_FACT_NARRATOR_77',
+                'SECRET_MEM_SHEN_66',
+                'SECRET_MEM_NARRATOR_55',
+                'SECRET_STALE_MEM_44',
+                'SECRET_PRIVATE_ANCHOR_42',
+                'QUIRK_LIN',
+                'QUIRK_SHEN_SECRET',
+                'WB_OPTIONAL_SECRET_33',
+                'WB_REQUIRED_CORE_99',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_HOT_11',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+        },
+        {
+            name: 'narrator-direct',
+            task: { kind: 'direct', sceneId: 'scene-10' },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_STALE_MEM_44',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+            forbiddenInPreviewOnly: ['SECRET_PRIVATE_TITLE_X99', 'SECRET_FACT_SHEN_88', 'SECRET_MEM_SHEN_66', 'SECRET_PRIVATE_ANCHOR_42'],
+        },
+        {
+            name: 'review-with-taste',
+            task: { kind: 'review', sceneId: 'scene-10', taste: true },
+            forbiddenInPreviewAndPrompt: [
+                'SECRET_STALE_MEM_44',
+                'wb-secret-entry-id',
+                'OVERRIDDEN_CANON_RETIRED_22',
+            ],
+            forbiddenInPreviewOnly: ['SECRET_PRIVATE_TITLE_X99', 'SECRET_FACT_SHEN_88', 'SECRET_MEM_SHEN_66', 'TASTE_PROFILE_MARKER'],
+        },
+    ];
+
+    // Capture authorized baseline candidate sets for each perspective (without overrides)
+    const baselines = new Map();
+    for (const p of perspectives) {
+        const basePreview = await app.api(`${path}/writing-preview-context`, {
+            content: '灯塔雾气重重，请执行当前任务。',
+            writingTask: p.task,
+        });
+        assert.equal(basePreview.status, 200, `${p.name} baseline preview failed: ${JSON.stringify(basePreview.value)}`);
+        const baseCompiled = compileWritingPlan(services.store, snapshot, {
+            schemaVersion: 1,
+            type: 'auxiliary',
+            content: '灯塔雾气重重，请执行当前任务。',
+            writingTask: p.task,
+        }, { compile: compileContext, preflight: dummyPreflight });
+
+        const eligibleIds = basePreview.value.availableMemoryPins.map(x => x.sceneId);
+        // Under strict, availableMemoryPins labels MUST be strictly `第 N 场记忆`
+        for (const pin of basePreview.value.availableMemoryPins) {
+            assert.equal(pin.label, `第 ${pin.sceneIndex + 1} 场记忆`, `${p.name} strict pin label must not leak scene title`);
+        }
+
+        const baselineBlockIds = new Set(baseCompiled.plan.blocks.map(b => b.id));
+        const baselineContents = new Map(baseCompiled.plan.blocks.map(b => [b.id, String(b.content)]));
+        // Also allow eligible memories that might have been dropped only by 8-block cap (none dropped here since <=8)
+        for (const pin of basePreview.value.availableMemoryPins) {
+            baselineBlockIds.add(`writing:memory:${pin.sceneIndex}`);
+        }
+        baselines.set(p.name, { eligibleIds, baselineBlockIds, baselineContents });
+    }
+
+    // 120 randomized valid override/pin combinations across all 6 perspectives
+    const rng = makeSeededRng(20260512);
+    for (let trial = 0; trial < 120; trial++) {
+        const p = perspectives[trial % perspectives.length];
+        const base = baselines.get(p.name);
+
+        const muteCategories = MUTEABLE_CATEGORIES.filter(() => rng() < 0.35);
+        const slimMode = SLIM_MODES[Math.floor(rng() * SLIM_MODES.length)];
+        const pinCount = Math.min(base.eligibleIds.length, Math.floor(rng() * 4)); // 0..3
+        const shuffledEligible = [...base.eligibleIds].sort(() => rng() - 0.5);
+        const pinMemorySceneIds = shuffledEligible.slice(0, pinCount);
+        const contextOverrides = { muteCategories, slimMode, pinMemorySceneIds };
+
+        const previewRes = await app.api(`${path}/writing-preview-context`, {
+            content: '灯塔雾气重重，请执行当前任务。',
+            writingTask: { ...p.task, contextOverrides },
+        });
+        assert.equal(previewRes.status, 200, `trial ${trial} (${p.name}) preview failed: ${JSON.stringify(previewRes.value)}`);
+        const previewJson = JSON.stringify(previewRes.value);
+
+        const compiled = compileWritingPlan(services.store, snapshot, {
+            schemaVersion: 1,
+            type: 'auxiliary',
+            content: '灯塔雾气重重，请执行当前任务。',
+            writingTask: { ...p.task, contextOverrides },
+        }, { compile: compileContext, preflight: dummyPreflight });
+        const promptJson = JSON.stringify(compiled.plan.messages);
+
+        // Invariant 1: Every emitted block ID & content is a subset of authorized baseline (NEVER elevates privilege!)
+        for (const block of compiled.plan.blocks) {
+            assert.ok(base.baselineBlockIds.has(block.id), `trial ${trial} (${p.name}): block ${block.id} must be in baseline`);
+            if (base.baselineContents.has(block.id)) {
+                assert.equal(String(block.content), base.baselineContents.get(block.id), `trial ${trial} (${p.name}): content of ${block.id} must not escalate`);
+            }
+        }
+
+        // Invariant 2: Preview block canMute invariants
+        for (const b of previewRes.value.blocks) {
+            if (b.required || NON_MUTEABLE_CATEGORIES.includes(b.category)) {
+                assert.equal(b.canMute, false, `trial ${trial}: block ${b.key} (${b.category}) MUST have canMute=false`);
+            } else {
+                assert.ok(MUTEABLE_CATEGORIES.includes(b.category));
+                assert.equal(b.canMute, true, `trial ${trial}: optional block ${b.key} must have canMute=true`);
+            }
+        }
+
+        // Invariant 3: Zero secret sentinels or resurrected canons in preview OR prompt
+        for (const sentinel of p.forbiddenInPreviewAndPrompt) {
+            assert.ok(!previewJson.includes(sentinel), `trial ${trial} (${p.name}): preview leaked ${sentinel}`);
+            assert.ok(!promptJson.includes(sentinel), `trial ${trial} (${p.name}): prompt leaked ${sentinel}`);
+        }
+        for (const sentinel of p.forbiddenInPreviewOnly ?? []) {
+            assert.ok(!previewJson.includes(sentinel), `trial ${trial} (${p.name}): preview leaked ${sentinel}`);
+        }
+
+        // Invariant 4: Pin memory cap bounds
+        const memBlocks = compiled.plan.blocks.filter(b => b.id.startsWith('writing:memory:'));
+        assert.ok(memBlocks.length <= 8);
+        assert.ok(memBlocks.reduce((s, b) => s + Array.from(String(b.content)).length, 0) <= 6000);
+    }
+
+    assert.equal(app.captured.length, 0, 'All 120+ preview trials MUST trigger 0 LLM requests');
+});
+
+test('5B-1 Non-strict narrator/review preview shows truncated scene title in availableMemoryPins while actor hides it', async t => {
+    const { app, path, actorLin } = await setupRichWork(t, { strict: false });
+
+    const narratorPreview = await app.api(`${path}/writing-preview-context`, {
+        content: '审稿检查。',
+        writingTask: { kind: 'review', sceneId: 'scene-10' },
+    });
+    assert.equal(narratorPreview.status, 200);
+    const pin0 = narratorPreview.value.availableMemoryPins.find(p => p.sceneId === 'scene-0');
+    assert.equal(pin0.label, '第 1 场·雾港第1场');
+
+    const actorPreview = await app.api(`${path}/writing-preview-context`, {
+        content: '林舟视角推进。',
+        writingTask: { kind: 'direct', sceneId: 'scene-10', actorId: actorLin },
+    });
+    assert.equal(actorPreview.status, 200);
+    const actorPin0 = actorPreview.value.availableMemoryPins.find(p => p.sceneId === 'scene-0');
+    assert.equal(actorPin0.label, '第 1 场记忆');
+});
+
+test('5B-1 HTTP 409 expectedPlanFingerprint Drift Guard blocks stale sends with 0 LLM calls and 0 persisted turns', async t => {
+    const { app, services, conversationId, path, linResource } = await setupRichWork(t, { strict: true });
+
+    const getRev = () => services.store.getConversation(conversationId).conversation.contentRevision;
+    const baseContent = '灯塔旁海雾渐浓，继续写下去。';
+    const baseOverrides = { muteCategories: ['voice'], slimMode: 'none', pinMemorySceneIds: ['scene-0'] };
+
+    const preview1 = await app.api(`${path}/writing-preview-context`, {
+        expectedContentRevision: getRev(),
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides },
+    });
+    assert.equal(preview1.status, 200);
+    const fp1 = preview1.value.planFingerprint;
+
+    // Preview with mismatched expectedContentRevision -> 409
+    const stalePreview = await app.api(`${path}/writing-preview-context`, {
+        expectedContentRevision: getRev() + 99,
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10' },
+    });
+    assert.equal(stalePreview.status, 409);
+    assert.equal(stalePreview.value.error.code, 'revision-conflict');
+
+    const countTurns = () => services.store.events(conversationId, 0).filter(e => e.type === 'turn.accepted').length;
+
+    // Drift 1: request.content mutated
+    const driftContent = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent + '（多加一句）',
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides, expectedPlanFingerprint: fp1 },
+    });
+    assert.equal(driftContent.status, 409);
+    assert.equal(driftContent.value.error.code, 'plan-fingerprint-mismatch');
+    assert.equal(driftContent.value.error.message, PLAN_FINGERPRINT_MISMATCH_MESSAGE);
+    assert.equal(app.captured.length, 0);
+    assert.equal(countTurns(), 0);
+
+    // Drift 2: contextOverrides mutated
+    const driftOverrides = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: { slimMode: 'compact' }, expectedPlanFingerprint: fp1 },
+    });
+    assert.equal(driftOverrides.status, 409);
+    assert.equal(driftOverrides.value.error.code, 'plan-fingerprint-mismatch');
+    assert.equal(app.captured.length, 0);
+    assert.equal(countTurns(), 0);
+
+    // Drift 3: bound character resource revision mutated
+    const patchChar = await app.api(`/resources/${linResource.id}`, {
+        expectedRevision: linResource.revision,
+        data: { ...linResource.data, personality: '更加沉稳警觉。' },
+    }, 'PATCH');
+    assert.equal(patchChar.status, 200);
+    const driftChar = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides, expectedPlanFingerprint: fp1 },
+    });
+    assert.equal(driftChar.status, 409);
+    assert.equal(driftChar.value.error.code, 'plan-fingerprint-mismatch');
+    assert.equal(app.captured.length, 0);
+    assert.equal(countTurns(), 0);
+
+    // Drift 4: connection revision mutated
+    const preview2 = await app.api(`${path}/writing-preview-context`, {
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides },
+    });
+    assert.equal(preview2.status, 200);
+    const fp2 = preview2.value.planFingerprint;
+    assert.notEqual(fp2, fp1);
+
+    const patchConn = await app.api(`/resources/${app.connection.id}`, {
+        expectedRevision: app.connection.revision,
+        data: { ...app.connectionData, workingBudget: app.connectionData.workingBudget - 100 },
+    }, 'PATCH');
+    assert.equal(patchConn.status, 200);
+    const driftConn = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides, expectedPlanFingerprint: fp2 },
+    });
+    assert.equal(driftConn.status, 409);
+    assert.equal(driftConn.value.error.code, 'plan-fingerprint-mismatch');
+    assert.equal(app.captured.length, 0);
+    assert.equal(countTurns(), 0);
+
+    // Drift 5: work contentRevision mutated (scene edited)
+    const preview3 = await app.api(`${path}/writing-preview-context`, {
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides },
+    });
+    assert.equal(preview3.status, 200);
+    const fp3 = preview3.value.planFingerprint;
+
+    const currentWriting = structuredClone(services.store.getConversation(conversationId).settings.writing);
+    currentWriting.brief += '（已更新）';
+    const editRes = await app.api(`${path}/commands`, {
+        type: 'conversation.configure',
+        expectedContentRevision: getRev(),
+        settings: { writing: currentWriting },
+    });
+    assert.equal(editRes.status, 200);
+
+    const driftWork = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides, expectedPlanFingerprint: fp3 },
+    });
+    assert.equal(driftWork.status, 409);
+    assert.equal(driftWork.value.error.code, 'plan-fingerprint-mismatch');
+    assert.equal(app.captured.length, 0);
+    assert.equal(countTurns(), 0);
+
+    // Finally, re-preview & send with fresh matching expectedPlanFingerprint -> succeeds!
+    const freshPreview = await app.api(`${path}/writing-preview-context`, {
+        expectedContentRevision: getRev(),
+        content: baseContent,
+        writingTask: { kind: 'direct', sceneId: 'scene-10', contextOverrides: baseOverrides },
+    });
+    assert.equal(freshPreview.status, 200);
+    const okRes = await app.api(`${path}/turns`, {
+        clientRequestId: randomUUID(),
+        expectedContentRevision: getRev(),
+        type: 'auxiliary',
+        content: baseContent,
+        writingTask: {
+            kind: 'direct',
+            sceneId: 'scene-10',
+            contextOverrides: baseOverrides,
+            expectedPlanFingerprint: freshPreview.value.planFingerprint,
+        },
+    });
+    assert.equal(okRes.status, 202, JSON.stringify(okRes.value));
+    await app.wait(okRes.value.turnId);
+    const completedTurn = (await app.api(`/turns/${okRes.value.turnId}`)).value;
+    assert.equal(completedTurn.status, 'completed');
+    assert.equal(completedTurn.writingContext.planFingerprint, freshPreview.value.planFingerprint);
+    assert.equal(app.captured.length, 1);
+    assert.equal(countTurns(), 1);
+});
+
+test('5B-2 Pure Hunk Engine (writing-hunk.js) SHA-256 parity, 22+ byte-for-byte round-trips, bounded fallback & baseline guard', async () => {
+    // 1. Verify both Web Crypto sha256Hex and pure-JS fallback match Node crypto bit-for-bit
+    for (const sample of ['', 'hello', '雾港夜雨未歇。\r\n林舟站在灯塔下🌧️𠮷', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), '中'.repeat(500)]) {
+        const expected = createHash('sha256').update(sample, 'utf8').digest('hex');
+        assert.equal(await sha256Hex(sample), expected);
+        assert.equal(sha256HexSyncFallback(new TextEncoder().encode(sample)), expected);
+    }
+
+    // 2. 22+ round-trip cases (all-accept === proposedText, all-keep === originalText byte-for-byte!)
+    const hugeOrig = Array.from({ length: 2200 }, (_, i) => `第${i + 1}行旧稿内容。\n`).join('');
+    const hugeProp = Array.from({ length: 2200 }, (_, i) => (i < 5 || i >= 2195 ? `第${i + 1}行旧稿内容。\n` : `第${i + 1}行新稿改写！\n`)).join('');
+    const manyPartsOrig = Array.from({ length: 260 }, (_, i) => `稳行${i}\n变行旧${i}\n`).join('');
+    const manyPartsProp = Array.from({ length: 260 }, (_, i) => `稳行${i}\n变行新${i}\n`).join('');
+
+    const cases = [
+        { name: 'empty to empty', orig: '', prop: '', expectIdentical: true },
+        { name: 'empty to single line', orig: '', prop: '第一句' },
+        { name: 'empty to multiline', orig: '', prop: '第一行\n第二行\n' },
+        { name: 'text to empty', orig: '旧正文\n第二段', prop: '' },
+        { name: 'identical multiline', orig: '甲\r\n乙\n丙', prop: '甲\r\n乙\n丙', expectIdentical: true },
+        { name: 'single line edit no newline', orig: '夜雨未歇', prop: '夜雨骤歇' },
+        { name: 'trailing LF added', orig: '夜雨未歇', prop: '夜雨未歇\n' },
+        { name: 'trailing LF removed', orig: '夜雨未歇\n', prop: '夜雨未歇' },
+        { name: 'trailing CRLF added', orig: '夜雨未歇', prop: '夜雨未歇\r\n' },
+        { name: 'multiple trailing newlines', orig: '第一段\n', prop: '第一段\n\n\n' },
+        { name: 'CRLF preserved across hunks', orig: '一\r\n二\r\n三\r\n四\r\n五\r\n', prop: '一\r\n二改\r\n三\r\n四改\r\n五\r\n' },
+        { name: 'CRLF to LF conversion', orig: '甲\r\n乙\r\n丙\r\n', prop: '甲\n乙\n丙\n' },
+        { name: 'LF to CRLF conversion', orig: '甲\n乙\n丙\n', prop: '甲\r\n乙\r\n丙\r\n' },
+        { name: 'standalone CR line endings', orig: '甲\r乙\r丙', prop: '甲\r乙改\r丙' },
+        { name: 'mixed CRLF/LF/no-EOF', orig: '首行\r\n次行\n末行无换行', prop: '首行\r\n次行改\n末行改无换行' },
+        { name: 'emoji & surrogate pairs', orig: '雨夜🌧️灯火𠮷\n次行\n', prop: '雨夜🌩️灯火𠮷改\n次行\n' },
+        { name: 'delete first line', orig: '删首行\n保留A\n保留B\n', prop: '保留A\n保留B\n' },
+        { name: 'insert middle line no EOF newline', orig: '首\n尾', prop: '首\n插中\n尾' },
+        { name: 'delete middle line no EOF newline', orig: '首\n删中\n尾', prop: '首\n尾' },
+        { name: 'contiguous multi-line hunk merge', orig: '一\n二\n三\n四\n五\n', prop: '一\n贰\n叁\n肆\n五\n' },
+        {
+            name: 'multi-paragraph Chinese prose (3 hunks)',
+            orig: '第一段：雾港的钟声刚落。\n\n第二段：林舟收起手电，看向北塔。\n\n第三段：石阶湿滑。\n\n第四段：沈遥没有回头。',
+            prop: '第一段：雾港的钟声刚落，海风更冷。\n\n第二段：林舟收起手电，看向北塔。\n\n第三段：石阶湿滑，苔痕泛青。\n\n第四段：沈遥微微侧身，没有回头。',
+        },
+        { name: 'oversized >MAX_LCS_LINES bounded fallback', orig: hugeOrig, prop: hugeProp, expectBoundedFallback: true },
+        { name: 'oversized >MAX_HUNK_PARTS bounded fallback', orig: manyPartsOrig, prop: manyPartsProp, expectBoundedFallback: true },
+    ];
+    assert.ok(cases.length >= 22);
+
+    for (const c of cases) {
+        const plan = buildHunks(c.orig, c.prop);
+        assert.equal(plan.identical, Boolean(c.expectIdentical), `${c.name}: identical flag`);
+        if (c.expectIdentical) {
+            assert.equal(plan.hunks.length, 0, `${c.name}: 0 hunks`);
+        } else {
+            assert.ok(plan.hunks.length >= 1, `${c.name}: >= 1 hunk`);
+        }
+        if (c.expectBoundedFallback) {
+            assert.equal(plan.boundedFallback, true, `${c.name}: boundedFallback must be true`);
+            assert.ok(plan.hunks.length <= MAX_HUNK_PARTS / 2, `${c.name}: bounded hunk count`);
+        }
+
+        const allAccept = Object.fromEntries(plan.hunks.map(h => [h.id, 'accept']));
+        const allKeep = Object.fromEntries(plan.hunks.map(h => [h.id, 'keep']));
+        assert.strictEqual(composeHunks(plan, allAccept), c.prop, `${c.name}: all-accept === proposedText`);
+        assert.strictEqual(composeHunks(plan, allKeep), c.orig, `${c.name}: all-keep === originalText`);
+        assert.strictEqual(composeHunks(plan), c.prop, `${c.name}: default decisions === proposedText`);
+    }
+
+    // 3. Mixed accept/keep adjudication (both Map and plain object) + context lines check
+    const origProse = [
+        '第一行：序幕。\n',
+        '第二行：灯火。\n',
+        '第三行：旧句甲。\n',
+        '第四行：中段衔接一。\n',
+        '第五行：中段衔接二。\n',
+        '第六行：中段衔接三。\n',
+        '第七行：旧句乙。\n',
+        '第八行：尾声一。\n',
+        '第九行：尾声二。\n',
+        '第十行：旧句丙。',
+    ].join('');
+    const propProse = [
+        '第一行：序幕。\n',
+        '第二行：灯火。\n',
+        '第三行：新句甲。\n',
+        '第四行：中段衔接一。\n',
+        '第五行：中段衔接二。\n',
+        '第六行：中段衔接三。\n',
+        '第七行：新句乙。\n',
+        '第八行：尾声一。\n',
+        '第九行：尾声二。\n',
+        '第十行：新句丙。',
+    ].join('');
+
+    const plan = buildHunks(origProse, propProse, { contextLines: 2 });
+    assert.equal(plan.hunks.length, 3);
+    assert.deepEqual(plan.hunks[0].beforeContext, ['第一行：序幕。\n', '第二行：灯火。\n']);
+    assert.deepEqual(plan.hunks[0].afterContext, ['第四行：中段衔接一。\n', '第五行：中段衔接二。\n']);
+
+    const mixedDecisions = new Map([
+        ['hunk-0', 'accept'],
+        ['hunk-1', 'keep'],
+        ['hunk-2', 'accept'],
+    ]);
+    const expectedMixed = [
+        '第一行：序幕。\n',
+        '第二行：灯火。\n',
+        '第三行：新句甲。\n',
+        '第四行：中段衔接一。\n',
+        '第五行：中段衔接二。\n',
+        '第六行：中段衔接三。\n',
+        '第七行：旧句乙。\n',
+        '第八行：尾声一。\n',
+        '第九行：尾声二。\n',
+        '第十行：新句丙。',
+    ].join('');
+    assert.strictEqual(composeHunks(plan, mixedDecisions), expectedMixed);
+
+    // 4. applyHunkDecisions SHA-256 baseline guard
+    const baselineHash = await sha256Hex(origProse);
+    const applied = await applyHunkDecisions({
+        currentText: origProse,
+        baselineHash,
+        plan,
+        decisions: mixedDecisions,
+    });
+    assert.deepEqual(applied, {
+        text: expectedMixed,
+        acceptedCount: 2,
+        keptCount: 1,
+        totalCount: 3,
+        changed: true,
+    });
+
+    const allKeepApplied = await applyHunkDecisions({
+        currentText: origProse,
+        baselineHash,
+        plan,
+        decisions: { 'hunk-0': 'keep', 'hunk-1': 'keep', 'hunk-2': 'keep' },
+    });
+    assert.equal(allKeepApplied.text, origProse);
+    assert.equal(allKeepApplied.changed, false);
+    assert.equal(allKeepApplied.acceptedCount, 0);
+    assert.equal(allKeepApplied.keptCount, 3);
+
+    // Drift by a single character or trailing newline -> reject with hunk-baseline-mismatch!
+    for (const drifted of [origProse + '\n', origProse.replace('灯火', '微光'), '']) {
+        await assert.rejects(
+            () => applyHunkDecisions({ currentText: drifted, baselineHash, plan, decisions: mixedDecisions }),
+            err => err.code === 'hunk-baseline-mismatch' && /当前正文已被修改/.test(err.message),
+        );
+    }
+});

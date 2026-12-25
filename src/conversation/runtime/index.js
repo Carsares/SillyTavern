@@ -1,9 +1,27 @@
 import { countWritingTokens, isCalibratedWritingModel, measureWritingText, writingCalibration } from '../../../public/shared/conversation/tokens/writing-calibration.js';
 import { randomUUID } from 'node:crypto';
-import { CONNECTION_TIMEOUT_MS_MAX, ProtocolError, invariant, TERMINAL_STATES, TOOL_LIMITS, validateTurnRequest } from '../../../public/shared/conversation/schemas/index.js';
+import {
+    CONNECTION_TIMEOUT_MS_MAX,
+    PLAN_FINGERPRINT_MISMATCH_MESSAGE,
+    ProtocolError,
+    SCHEMA_VERSION,
+    TERMINAL_STATES,
+    TOOL_LIMITS,
+    invariant,
+    requireObject,
+    requireRevision,
+    validateTurnRequest,
+    validateWritingTask,
+} from '../../../public/shared/conversation/schemas/index.js';
 import { visibleWritingText } from '../../../public/shared/conversation/writing-json.js';
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
-import { prepareWritingTask, writingCandidate } from './writing.js';
+import {
+    buildWritingPreviewResponse,
+    compilePreparedWritingPlan,
+    compileWritingPlan,
+    prepareWritingTask,
+    writingCandidate,
+} from './writing.js';
 import { writingContext } from './writing-context.js';
 import { verifyStarter } from './writing-starter.js';
 
@@ -149,6 +167,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             preparedSnapshot = { ...snapshot, retrieval: matches.map((item, index) => ({ ...item, status: 'valid', id: `retrieved-${index}` })) };
         }
         let requestPlan;
+        let writingAudit;
         let lastCompression;
         const compressionBase = preparedSnapshot;
         const proposals = [];
@@ -171,6 +190,17 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         }
         // At most two speculative compressions per member run, committed once as a combined proposal.
         async function prepare() {
+            if (request.writingTask && preparedSnapshot.writingPlanMeta) {
+                check();
+                const compiled = compilePreparedWritingPlan(preparedSnapshot, request, { compile, preflight });
+                requestPlan = compiled.plan;
+                writingAudit = {
+                    planFingerprint: compiled.planFingerprint,
+                    overrides: compiled.overrides,
+                    pinnedMemorySceneIds: compiled.pinnedMemorySceneIds,
+                };
+                return;
+            }
             for (let attempt = proposals.length; attempt < 3; attempt++) {
                 check();
                 try {
@@ -192,7 +222,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             }
         }
         await prepare();
-        const contextView = request.writingTask && writingContext(requestPlan, request.writingTask.kind, snapshot.writingSkills, connection, snapshot.memoryStats);
+        const contextView = request.writingTask && writingContext(requestPlan, request.writingTask.kind, snapshot.writingSkills, connection, snapshot.memoryStats, writingAudit);
         let traceId;
         let callNumber = 0;
         const memoryProposals = [];
@@ -467,7 +497,18 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             validateTurnRequest(request);
             let writing;
             const accepted = store.beginTurn(conversationId, request, (snapshot, input) => {
-                if (input.writingTask !== undefined) writing = prepareWritingTask(store, snapshot, input);
+                if (input.writingTask !== undefined) {
+                    writing = prepareWritingTask(store, snapshot, input);
+                    const expectedFp = writing.writingPlanMeta?.expectedPlanFingerprint;
+                    if (expectedFp !== undefined) {
+                        invariant(
+                            writing.writingPlanMeta.planFingerprint === expectedFp,
+                            'plan-fingerprint-mismatch',
+                            PLAN_FINGERPRINT_MISMATCH_MESSAGE,
+                            409,
+                        );
+                    }
+                }
                 return preflight(writing ?? snapshot, input);
             });
             const { turn, snapshot, replayed } = accepted;
@@ -485,6 +526,31 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             const eventCursor = typeof store.latestSeq === 'function' ? store.latestSeq(conversationId) : (store.events(conversationId, 0).at(-1)?.seq ?? 0);
             const contentRevision = replayed ? store.getConversation(conversationId).conversation.contentRevision : snapshot.conversation.contentRevision;
             return { turnId: turn.id, status: turn.status, contentRevision, eventCursor, replayed };
+        },
+        previewWritingContext(conversationId, body) {
+            invariant(!closing, 'service-closing', 'Service is shutting down', 503);
+            requireObject(body);
+            invariant(body.schemaVersion === SCHEMA_VERSION, 'schema-version', 'Unsupported conversation protocol version', 409);
+            if (body.expectedContentRevision !== undefined) requireRevision(body.expectedContentRevision);
+            if (body.type !== undefined) invariant(body.type === 'auxiliary', 'invalid-request', '无效的写作任务');
+            const normalizedRequest = {
+                ...body,
+                type: 'auxiliary',
+                content: body.content ?? '',
+            };
+            validateWritingTask(normalizedRequest, { allowEmptyContent: true });
+            const snapshot = store.getConversation(conversationId);
+            if (body.expectedContentRevision !== undefined) {
+                invariant(
+                    snapshot.conversation.contentRevision === body.expectedContentRevision,
+                    'revision-conflict',
+                    'Revision changed',
+                    409,
+                    { currentRevision: snapshot.conversation.contentRevision },
+                );
+            }
+            const compiled = compileWritingPlan(store, snapshot, normalizedRequest, { compile, preflight, allowEmptyContent: true });
+            return buildWritingPreviewResponse(compiled);
         },
         stop(turnId) {
             active.get(turnId)?.flush?.({ ignoreErrors: true });

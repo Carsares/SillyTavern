@@ -1,4 +1,34 @@
 /** New conversation protocol. This module is shared with the browser. */
+import {
+    MUTEABLE_CATEGORIES,
+    SLIM_MODES,
+    SLIM_MODE_MUTES,
+    MAX_PIN_MEMORY_SCENES,
+    PLAN_FINGERPRINT_RE,
+    UNIFORM_PIN_MEMORY_ERROR,
+    PLAN_FINGERPRINT_MISMATCH_MESSAGE,
+    validateContextOverrides,
+    normalizeContextOverrides,
+    effectiveMutedCategories,
+    validateExpectedPlanFingerprint,
+    resolveWritingRequestOverrides,
+} from '../writing-overrides.js';
+
+export {
+    MUTEABLE_CATEGORIES,
+    SLIM_MODES,
+    SLIM_MODE_MUTES,
+    MAX_PIN_MEMORY_SCENES,
+    PLAN_FINGERPRINT_RE,
+    UNIFORM_PIN_MEMORY_ERROR,
+    PLAN_FINGERPRINT_MISMATCH_MESSAGE,
+    validateContextOverrides,
+    normalizeContextOverrides,
+    effectiveMutedCategories,
+    validateExpectedPlanFingerprint,
+    resolveWritingRequestOverrides,
+};
+
 export const SCHEMA_VERSION = 1;
 export const BACKUP_MAX_BYTES = 256 * 1024 * 1024;
 export const WRITING_MAX_BYTES = 16 * 1024 * 1024;
@@ -141,13 +171,30 @@ function validateStarterResourceRevisions(value) {
     return value;
 }
 
-export function validateWritingTask(body) {
+const WRITING_TASK_KEYS = new Set([
+    'kind',
+    'sceneId',
+    'actorId',
+    'connectionId',
+    'connectionRevision',
+    'previousTurnId',
+    'taste',
+    'resourceRevisions',
+    'contextOverrides',
+    'expectedPlanFingerprint',
+]);
+
+export function validateWritingTask(body, { allowEmptyContent = false } = {}) {
     const task = requireObject(body.writingTask, 'writingTask');
     invariant(body.type === 'auxiliary' && body.writingContext === undefined && WRITING_TASK_KINDS.includes(task.kind)
-        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'connectionRevision', 'previousTurnId', 'taste', 'resourceRevisions'].includes(key)), 'invalid-request', '无效的写作任务');
+        && Object.keys(task).every(key => WRITING_TASK_KEYS.has(key)), 'invalid-request', '无效的写作任务');
     invariant(body.targetMessageId === undefined && (body.media === undefined || Array.isArray(body.media) && !body.media.length),
         'invalid-request', '写作任务仅接受文本指令');
-    requireString(body.content, 'content');
+    if (allowEmptyContent) {
+        invariant(typeof body.content === 'string' && body.content.length <= 1000000, 'invalid-request', 'content must be a string (max 1000000)');
+    } else {
+        requireString(body.content, 'content');
+    }
     requireString(task.sceneId, 'writingTask.sceneId', 256);
     if (task.actorId !== undefined) {
         invariant(!['extract', 'plan', 'starter'].includes(task.kind), 'invalid-request', '提取、调度与起稿卡不能指定演员视角');
@@ -169,6 +216,7 @@ export function validateWritingTask(body) {
     } else {
         invariant(task.resourceRevisions === undefined, 'invalid-request', '仅起稿卡任务可提交资源版本映射');
     }
+    resolveWritingRequestOverrides(body);
     return task;
 }
 
