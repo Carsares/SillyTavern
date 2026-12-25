@@ -115,6 +115,107 @@ export function createTransportCache(createTransport, maxSize = MAX_TRANSPORTS) 
     };
 }
 
+export function createLeasedConnectionFetch(transports, connection) {
+    const key = JSON.stringify(connection);
+    return async (...args) => {
+        const lease = transports.acquire(key, connection);
+        const signal = args[1]?.signal ?? (args[0] && typeof args[0] === 'object' ? args[0].signal : undefined);
+        let released = false;
+        let reader;
+        const releaseOnce = () => {
+            if (released) return;
+            released = true;
+            signal?.removeEventListener('abort', onAbort);
+            lease.release();
+        };
+        const onAbort = () => {
+            try { reader?.cancel(signal?.reason).catch(() => {}); } catch { /* Ignore cancel failure on abort. */ }
+            releaseOnce();
+        };
+        let response;
+        try {
+            response = await lease.fetch(...args);
+        } catch (error) {
+            releaseOnce();
+            throw error;
+        }
+        if (!response?.body) {
+            releaseOnce();
+            return response;
+        }
+        if (typeof response.body.getReader === 'function') {
+            if (response.bodyUsed || response.body.locked) {
+                releaseOnce();
+                return response;
+            }
+            try {
+                reader = response.body.getReader();
+                if (signal) {
+                    if (signal.aborted) {
+                        onAbort();
+                    } else {
+                        signal.addEventListener('abort', onAbort, { once: true });
+                    }
+                }
+                const trackedBody = new ReadableStream({
+                    async pull(controller) {
+                        try {
+                            const { value, done } = await reader.read();
+                            if (done) {
+                                releaseOnce();
+                                controller.close();
+                            } else {
+                                controller.enqueue(value);
+                            }
+                        } catch (error) {
+                            releaseOnce();
+                            controller.error(error);
+                        }
+                    },
+                    async cancel(reason) {
+                        try {
+                            await reader.cancel(reason);
+                        } finally {
+                            releaseOnce();
+                        }
+                    },
+                }, { highWaterMark: 0 });
+                if (response instanceof Response) {
+                    const wrapped = new Response(trackedBody, {
+                        status: response.status,
+                        statusText: response.statusText,
+                        headers: response.headers,
+                    });
+                    Object.defineProperties(wrapped, {
+                        url: { value: response.url ?? '', enumerable: true },
+                        redirected: { value: Boolean(response.redirected), enumerable: true },
+                    });
+                    return wrapped;
+                }
+                return Object.assign(Object.create(Object.getPrototypeOf(response)), response, { body: trackedBody });
+            } catch (error) {
+                releaseOnce();
+                throw error;
+            }
+        }
+        if (typeof response.body.once === 'function') {
+            response.body.once('end', releaseOnce);
+            response.body.once('close', releaseOnce);
+            response.body.once('error', releaseOnce);
+            if (signal) {
+                if (signal.aborted) {
+                    onAbort();
+                } else {
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+            }
+            return response;
+        }
+        releaseOnce();
+        return response;
+    };
+}
+
 const defaults = { createStore, createRuntime, createMemoryService, createRetrieval, createToolRegistry, createGroupScheduler, createTraceService, createMaintenance, createResourceService, createAttachmentService, createPiExecutor, createClaudeExecutor, createCodexExecutor, getPiCapabilities, getChatCapabilities, getTextCapabilities, getAuxiliaryCapabilities, createProviderAdapter, compileContext, createProviderStream, createProviderModel };
 
 /** Factories are injectable for pure wiring tests; no network or migration at construction. */
@@ -135,15 +236,7 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
         }
     }
     function connectionFetch(connection) {
-        const key = JSON.stringify(connection);
-        return async (...args) => {
-            const lease = transports.acquire(key, connection);
-            try {
-                return await lease.fetch(...args);
-            } finally {
-                lease.release();
-            }
-        };
+        return createLeasedConnectionFetch(transports, connection);
     }
     try {
         const rawTrace = createTraceService({ store });

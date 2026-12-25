@@ -11,7 +11,7 @@ import { ENTITY_TABLES, STORAGE_VERSION, initializeDatabase } from '../src/conve
 import { createRuntime, DELTA_COALESCE_CHARS, DELTA_COALESCE_MS } from '../src/conversation/runtime/index.js';
 import { createMaintenance } from '../src/conversation/maintenance/index.js';
 import { createRouter } from '../src/conversation/api/index.js';
-import { createTransportCache, MAX_TRANSPORTS } from '../src/conversation/composition/index.js';
+import { createTransportCache, createLeasedConnectionFetch, MAX_TRANSPORTS } from '../src/conversation/composition/index.js';
 import { startServer } from '../src/conversation/server.js';
 import { WRITING_MAX_BYTES, WRITING_WARN_BYTES } from '../public/shared/conversation/schemas/index.js';
 import express from 'express';
@@ -688,4 +688,405 @@ test('unified 16 MiB writing limit rejects oversized new/growing works and allow
         settings: { writing: shrunkStillOver },
     });
     assert.equal(saved.settings.writing.scenes.length, 19);
+});
+
+test('P1-1: finishTurn compacts O(1) snapshots (only current writing turn + 1 newly-slid-out turn) and maintenance.pruneSnapshots compacts 65+ legacy snapshots in bounded batches', async t => {
+    const { dir, cleanup } = makeTempDir(t, 'wave5a-p1-1-');
+    const store = createStore({ directory: dir });
+    cleanup(() => store.close());
+    const conn = makeConnection(store);
+    const writing = makeWriting({ sceneCount: 3, charsPerScene: 200, versionsPerScene: 1, branchCount: 0 });
+    const conv = store.createConversation({ title: 'O(1) 快照测试', settings: { connectionId: conn.id, writing, tools: [] } });
+
+    // Create 80 terminal writing turns.
+    const turnRecords = [];
+    for (let i = 1; i <= 80; i++) {
+        const { turn } = store.beginTurn(conv.id, writingTurnRequest(conv.contentRevision, writing.activeSceneId, `o1-turn-${i}`));
+        store.finishTurn(turn.id, { status: 'completed' }, turn.attemptEpoch);
+        turnRecords.push({ turnId: turn.id, snapshotId: turn.snapshotId });
+    }
+    store.close();
+
+    // Re-inflate ALL 80 snapshots to legacy double-copy state directly in SQLite so we can prove
+    // which exact snapshots finishTurn touches on turn #81.
+    const db = new DatabaseSync(join(dir, 'store.sqlite'));
+    cleanup(() => { if (db.isOpen) db.close(); });
+    const selSnap = db.prepare('SELECT data FROM snapshots WHERE id=?');
+    const updSnap = db.prepare('UPDATE snapshots SET data=? WHERE id=?');
+    for (const rec of turnRecords) {
+        const snap = JSON.parse(selSnap.get(rec.snapshotId).data);
+        snap.settings.writing = structuredClone(writing);
+        snap.conversation.settings = structuredClone(snap.settings);
+        delete snap.writingPrunedAt;
+        updSnap.run(JSON.stringify(snap), rec.snapshotId);
+    }
+    db.exec('CREATE TABLE audit_snap_updates (snap_id TEXT)');
+    db.exec("CREATE TRIGGER aud_snap_upd AFTER UPDATE ON snapshots BEGIN INSERT INTO audit_snap_updates VALUES (NEW.id); END");
+    db.close();
+
+    // Reopen store and run turn #81 (a writing turn).
+    // With 81 terminal turns and retainRecent = 50:
+    // - Retained window = turns #32..#81 (0-indexed 31..80).
+    // - Newly slid-out turn = turn #31 (0-indexed 30 = 81 - 50 - 1).
+    // - Older turns #1..#30 (0-indexed 0..29) MUST NOT be touched!
+    const reopened = createStore({ directory: dir });
+    cleanup(() => reopened.close());
+    const turn81 = reopened.beginTurn(conv.id, writingTurnRequest(conv.contentRevision, writing.activeSceneId, 'o1-turn-81'));
+    reopened.finishTurn(turn81.turn.id, { status: 'completed' }, turn81.turn.attemptEpoch);
+
+    const observer = new DatabaseSync(join(dir, 'store.sqlite'));
+    cleanup(() => { if (observer.isOpen) observer.close(); });
+    const updatedSnapIds = observer.prepare('SELECT snap_id FROM audit_snap_updates').all().map(r => r.snap_id);
+    // ONLY turn #81's snapshot (current writing turn) + turn #31's snapshot (newly slid-out N-51) were updated!
+    assert.deepEqual(
+        [...new Set(updatedSnapIds)].sort(),
+        [turnRecords[30].snapshotId, turn81.turn.snapshotId].sort(),
+        `finishTurn must update ONLY current writing turn + 1 slid-out turn, got ${updatedSnapIds.length} updates`,
+    );
+
+    // Confirm older turns #1..#30 (0-indexed 0..29) were NOT compacted by finishTurn!
+    for (let i = 0; i < 30; i++) {
+        const snap = JSON.parse(observer.prepare('SELECT data FROM snapshots WHERE id=?').get(turnRecords[i].snapshotId).data);
+        assert.ok(Object.hasOwn(snap.conversation, 'settings'), `Older turn #${i + 1} must NOT be scanned/compacted on finishTurn`);
+        assert.ok(Object.hasOwn(snap.settings, 'writing'), `Older turn #${i + 1} must NOT be scanned/compacted on finishTurn`);
+    }
+    // Confirm newly slid-out turn #31 (0-indexed 30) WAS compacted!
+    const slidOutSnap = JSON.parse(observer.prepare('SELECT data FROM snapshots WHERE id=?').get(turnRecords[30].snapshotId).data);
+    assert.equal(Object.hasOwn(slidOutSnap.conversation, 'settings'), false);
+    assert.equal(Object.hasOwn(slidOutSnap.settings, 'writing'), false);
+
+    // Drop audit trigger before running maintenance.pruneSnapshots, then verify batched pruning on 65+ legacy snapshots!
+    observer.exec('DROP TRIGGER aud_snap_upd; DROP TABLE audit_snap_updates;');
+    observer.close();
+
+    // Currently turns #1..#30 (30 turns) + #32..#80 (49 turns) = 79 uncompacted legacy double-copy snapshots exist.
+    // With retainRecent = 10, candidate count = 81 - 10 = 71 (>= 65!), and 70 of them are uncompacted (all except #31).
+    const maintenance = createMaintenance({ store: reopened, directory: dir });
+    const pruneResult = maintenance.pruneSnapshots({ retainRecent: 10, batchSize: 10 });
+    assert.equal(pruneResult.batches, Math.ceil(71 / 10), 'pruneSnapshots must execute in bounded batches of 10');
+    assert.equal(pruneResult.pruned, 70, 'All 70 uncompacted legacy snapshots outside retainRecent=10 must be compacted');
+
+    // Verify backup + restore compatibility after batched maintenance.pruneSnapshots!
+    const backup = maintenance.backup();
+    const { dir: dirRestore, cleanup: cleanupRestore } = makeTempDir(t, 'wave5a-p1-1-restore-');
+    const restoredStore = createStore({ directory: dirRestore });
+    cleanupRestore(() => restoredStore.close());
+    const restoredMaint = createMaintenance({ store: restoredStore, directory: dirRestore });
+    const restored = await restoredMaint.restore(backup);
+    assert.equal(restored.restored, true);
+    assert.equal(restoredStore.getConversation(conv.id).settings.writing.scenes.length, 3);
+});
+
+test('P1-2: SSE subscription handles 150,000 backlog events without call stack overflow and streams cleanly', async t => {
+    const TOTAL = 150_000;
+    const backlog = new Array(TOTAL);
+    for (let i = 0; i < TOTAL; i++) {
+        backlog[i] = { seq: i + 1, conversationId: 'conv-huge', type: 't', payload: {} };
+    }
+    let subscribers = 0;
+    const stubStore = {
+        latestSeq: cid => {
+            if (cid !== 'conv-huge') throw Object.assign(new Error('not found'), { status: 404 });
+            return TOTAL;
+        },
+        events: (_cid, after) => (after === 0 ? backlog : []),
+        subscribe: () => {
+            subscribers++;
+            return () => { subscribers--; };
+        },
+    };
+
+    const app = express();
+    app.use('/api/conversation/v1', createRouter({ store: stubStore, runtime: {}, capabilities: () => ({}) }));
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(() => resolve())); });
+    const port = server.address().port;
+
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${port}/api/conversation/v1/conversations/conv-huge/events?after=0`, { signal: controller.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let count = 0;
+    let firstSeq = 0;
+    let lastSeq = 0;
+    try {
+        while (count < TOTAL) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf('\n\n')) !== -1) {
+                const frame = buffer.slice(0, idx);
+                buffer = buffer.slice(idx + 2);
+                const idLine = frame.split('\n').find(line => line.startsWith('id: '));
+                if (idLine) {
+                    const seq = Number(idLine.slice(4));
+                    if (!firstSeq) firstSeq = seq;
+                    lastSeq = seq;
+                    count++;
+                }
+            }
+        }
+    } finally {
+        controller.abort();
+    }
+    assert.equal(count, TOTAL, `Expected all ${TOTAL} SSE backlog events to stream cleanly`);
+    assert.equal(firstSeq, 1);
+    assert.equal(lastSeq, TOTAL);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(subscribers, 0, 'SSE subscriber must be cleaned up on close');
+});
+
+test('P2-1: SSE closes cleanly with zero leaked listeners when conversation is deleted or store is closed', async t => {
+    async function runCloseCase(mode) {
+        const { dir, cleanup } = makeTempDir(t, `wave5a-p2-1-${mode}-`);
+        const rawStore = createStore({ directory: dir });
+        cleanup(() => { try { rawStore.close(); } catch { /* already closed */ } });
+        const conv = rawStore.createConversation({ title: `SSE ${mode}` });
+
+        let activeListeners = 0;
+        const wrappedStore = Object.assign(Object.create(Object.getPrototypeOf(rawStore)), rawStore, {
+            subscribe(fn) {
+                activeListeners++;
+                const unsub = rawStore.subscribe(fn);
+                let unsubbed = false;
+                return () => {
+                    if (unsubbed) return;
+                    unsubbed = true;
+                    activeListeners--;
+                    unsub();
+                };
+            },
+        });
+
+        const app = express();
+        app.use('/api/conversation/v1', createRouter({
+            store: wrappedStore,
+            runtime: {},
+            capabilities: () => ({}),
+            sseHeartbeatMs: 25,
+        }));
+        const server = http.createServer(app);
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanup(() => { server.closeAllConnections(); return new Promise(resolve => server.close(() => resolve())); });
+        const port = server.address().port;
+
+        const res = await fetch(`http://127.0.0.1:${port}/api/conversation/v1/conversations/${conv.id}/events?after=0`);
+        assert.equal(res.status, 200);
+        const reader = res.body.getReader();
+        // Read initial event (seq 1: conversation.changed) so the stream is confirmed open.
+        const first = await reader.read();
+        assert.equal(first.done, false);
+        assert.equal(activeListeners, 1, `${mode}: listener should be active while SSE is open`);
+
+        if (mode === 'delete') {
+            rawStore.deleteConversation(conv.id, conv.contentRevision);
+        } else {
+            rawStore.close();
+        }
+
+        // Stream MUST end cleanly on next heartbeat tick without client aborting.
+        const drained = await Promise.race([
+            (async () => {
+                while (true) {
+                    const { done } = await reader.read();
+                    if (done) return 'closed';
+                }
+            })(),
+            new Promise(resolve => setTimeout(() => resolve('timeout'), 1500)),
+        ]);
+        assert.equal(drained, 'closed', `${mode}: SSE stream must close cleanly on heartbeat`);
+        assert.equal(activeListeners, 0, `${mode}: zero leaked store listeners after SSE closes`);
+    }
+
+    await runCloseCase('delete');
+    await runCloseCase('close');
+});
+
+test('P2-2: listConversationSummaries guards non-object elements in settings.writing.scenes without throwing malformed JSON', t => {
+    const { dir, cleanup } = makeTempDir(t, 'wave5a-p2-2-');
+    const store = createStore({ directory: dir });
+    cleanup(() => store.close());
+    const conn = makeConnection(store);
+    const validWriting = makeWriting({ sceneCount: 2, charsPerScene: 50, versionsPerScene: 0, branchCount: 0 });
+    const validConv = store.createConversation({ title: '正常作品', settings: { connectionId: conn.id, writing: validWriting, tools: [] } });
+    store.close();
+
+    // Inject malformed conversation rows directly into SQLite:
+    // 1. scenes = ["abc"] (non-object array element)
+    // 2. settings.writing = "not-an-object"
+    const db = new DatabaseSync(join(dir, 'store.sqlite'));
+    cleanup(() => { if (db.isOpen) db.close(); });
+    const badScenesConv = {
+        id: 'bad-scenes-conv',
+        title: '异常场景数组',
+        contentRevision: 0,
+        memoryRevision: 0,
+        activeTurnId: null,
+        resourceRefs: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        settings: {
+            writing: {
+                version: 1,
+                kind: 'original',
+                activeSceneId: 's1',
+                scenes: ['abc', 123, null],
+            },
+        },
+    };
+    const badWritingConv = {
+        id: 'bad-writing-conv',
+        title: '非对象写作字段',
+        contentRevision: 0,
+        memoryRevision: 0,
+        activeTurnId: null,
+        resourceRefs: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        settings: { writing: 'broken' },
+    };
+    db.prepare('INSERT INTO conversations(id, conversation_id, data) VALUES (?, ?, ?)').run(badScenesConv.id, badScenesConv.id, JSON.stringify(badScenesConv));
+    db.prepare('INSERT INTO conversations(id, conversation_id, data) VALUES (?, ?, ?)').run(badWritingConv.id, badWritingConv.id, JSON.stringify(badWritingConv));
+    db.close();
+
+    const reopened = createStore({ directory: dir });
+    cleanup(() => reopened.close());
+    const summaries = reopened.listConversationSummaries();
+    assert.equal(summaries.length, 3);
+
+    const validSummary = summaries.find(s => s.id === validConv.id);
+    assert.equal(validSummary.title, '正常作品');
+    assert.equal(validSummary.sceneCount, 2);
+    assert.equal(validSummary.activeSceneTitle, '场景标题 2');
+
+    const badScenesSummary = summaries.find(s => s.id === 'bad-scenes-conv');
+    assert.equal(badScenesSummary.sceneCount, 3);
+    assert.equal(badScenesSummary.activeSceneTitle, null);
+
+    const badWritingSummary = summaries.find(s => s.id === 'bad-writing-conv');
+    assert.equal(badWritingSummary.writingVersion, null);
+    assert.equal(badWritingSummary.sceneCount, 0);
+    assert.equal(badWritingSummary.writingBytes, 0);
+});
+
+test('P2-4: connectionFetch holds transport lease until response body stream completes or is cancelled', async () => {
+    const encoder = new TextEncoder();
+
+    // 1. Body read to completion: connection #0 stays open across 35 other connections until body finishes!
+    {
+        const closed = [];
+        const controllers = new Map();
+        const cache = createTransportCache(conn => {
+            let isClosed = false;
+            return {
+                id: conn.id,
+                async fetch() {
+                    if (isClosed) throw new Error('transport closed');
+                    const stream = new ReadableStream({
+                        start(controller) {
+                            controllers.set(conn.id, controller);
+                            controller.enqueue(encoder.encode('part-1:'));
+                        },
+                    });
+                    return new Response(stream, { status: 200, headers: { 'content-type': 'text/plain' } });
+                },
+                close() {
+                    isClosed = true;
+                    closed.push(conn.id);
+                    const ctrl = controllers.get(conn.id);
+                    if (ctrl) {
+                        try { ctrl.error(new Error('transport closed mid-stream')); } catch { /* already closed */ }
+                    }
+                },
+            };
+        }, MAX_TRANSPORTS);
+
+        const fetch0 = createLeasedConnectionFetch(cache, { id: 0 });
+        const res0 = await fetch0('https://example.test/stream');
+
+        // Push 35 other connections into cache while res0.body is still open and unread!
+        for (let i = 1; i <= 35; i++) {
+            cache.get(JSON.stringify({ id: i }), { id: i });
+        }
+        assert.equal(closed.includes(0), false, 'Connection #0 MUST NOT be closed while response body is still open');
+
+        // Complete stream and read full body -> succeeds without abort!
+        const ctrl0 = controllers.get(0);
+        ctrl0.enqueue(encoder.encode('part-2'));
+        ctrl0.close();
+        const text = await res0.text();
+        assert.equal(text, 'part-1:part-2');
+
+        // Once body completed, lease is released so filling 32 fresh keys evicts and closes #0 cleanly!
+        for (let i = 100; i < 132; i++) {
+            cache.get(JSON.stringify({ id: i }), { id: i });
+        }
+        assert.equal(closed.includes(0), true, 'Connection #0 should be evictable/closable after body completes');
+        cache.clear();
+    }
+
+    // 2. All 32 entries actively leased + eviction sets pendingClose: #0 closes ONLY when body is cancelled!
+    {
+        const closed = [];
+        const cache = createTransportCache(conn => ({
+            id: conn.id,
+            async fetch() {
+                const stream = new ReadableStream({
+                    start(controller) {
+                        controller.enqueue(encoder.encode('open-chunk'));
+                    },
+                });
+                return new Response(stream, { status: 200 });
+            },
+            close() { closed.push(conn.id); },
+        }), MAX_TRANSPORTS);
+
+        const fetch0 = createLeasedConnectionFetch(cache, { id: 0 });
+        const res0 = await fetch0('https://example.test/cancel');
+
+        // Hold 35 other active leases to force #0 to be evicted with pendingClose = true!
+        const otherLeases = [];
+        for (let i = 1; i <= 35; i++) {
+            otherLeases.push(cache.acquire(JSON.stringify({ id: i }), { id: i }));
+        }
+        assert.equal(closed.includes(0), false, 'Evicted connection #0 must NOT close while response body is still open');
+
+        // Cancelling response body releases lease and triggers deferred close immediately!
+        await res0.body.cancel();
+        assert.equal(closed.includes(0), true, 'Evicted connection #0 must close immediately once body is cancelled');
+
+        for (const lease of otherLeases) lease.release();
+        cache.clear();
+    }
+
+    // 3. Fetch rejection & AbortSignal abort release lease immediately (zero leaks).
+    {
+        const closed = [];
+        const cache = createTransportCache(conn => ({
+            id: conn.id,
+            async fetch() {
+                if (conn.fail) throw new Error('network boom');
+                return new Response(new ReadableStream({ start() {} }), { status: 200 });
+            },
+            close() { closed.push(conn.id); },
+        }), MAX_TRANSPORTS);
+
+        const failFetch = createLeasedConnectionFetch(cache, { id: 'fail', fail: true });
+        await assert.rejects(() => failFetch('https://example.test/fail'), /network boom/);
+
+        const ac = new AbortController();
+        const abortFetch = createLeasedConnectionFetch(cache, { id: 'abort' });
+        await abortFetch('https://example.test/abort', { signal: ac.signal });
+        // Evict both with 35 idle keys: 'fail' closes immediately (already released), 'abort' stays open until ac.abort()!
+        const extraLeases = [];
+        for (let i = 0; i < 35; i++) extraLeases.push(cache.acquire(`x-${i}`, { id: `x-${i}` }));
+        assert.equal(closed.includes('fail'), true, 'Rejected fetch must release lease immediately');
+        assert.equal(closed.includes('abort'), false, 'Open stream must hold lease before signal abort');
+        ac.abort();
+        assert.equal(closed.includes('abort'), true, 'AbortSignal abort must release lease even if body was never read');
+        for (const lease of extraLeases) lease.release();
+        cache.clear();
+    }
 });

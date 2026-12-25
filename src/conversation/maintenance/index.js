@@ -152,6 +152,14 @@ export function createMaintenance({ store, directory, retrieval, now = Date.now 
             previews.set(token, { entries, traces, snapshotRetainRecent, fingerprint: hash(canonicalJson(entries)), expiresAt: now() + 300000 });
             return { token, entries, traces: traces.map(({ id }) => ({ id })), bytes: entries.reduce((sum, entry) => sum + entry.size, 0), expiresInMs: 300000 };
         },
+        pruneSnapshots({ retainRecent = 50, conversationId, batchSize } = {}) {
+            if (typeof store.pruneSnapshots !== 'function') return { pruned: 0, batches: 0 };
+            return store.pruneSnapshots({
+                retainRecent,
+                ...(conversationId !== undefined ? { conversationId } : {}),
+                ...(batchSize !== undefined ? { batchSize } : {}),
+            });
+        },
         cleanup({ token }) {
             const preview = previews.get(token);
             invariant(preview && now() < preview.expiresAt, 'cleanup-preview-required', 'Create a fresh cleanup preview', 409);

@@ -123,17 +123,15 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         if (changed) snap.writingPrunedAt = now();
         return changed;
     };
-    const pruneConversationSnapshots = (s, cid, retainRecent = 50) => {
+    const compactSlidOutSnapshot = (s, cid, retainRecent = 50) => {
         const terminalTurns = s[UNIT].values('turns', cid).filter(terminal);
         if (terminalTurns.length <= retainRecent) return 0;
-        let pruned = 0;
-        for (const t of terminalTurns.slice(0, terminalTurns.length - retainRecent)) {
-            const snap = s.snapshots[t.snapshotId];
-            if (!snap) continue;
-            const isWritingTurn = t.type === 'auxiliary' && Boolean(t.request?.writingTask);
-            if (compactSnapshot(snap, { stripMessages: isWritingTurn })) pruned++;
-        }
-        return pruned;
+        const expired = terminalTurns[terminalTurns.length - retainRecent - 1];
+        if (!expired?.snapshotId) return 0;
+        const snap = s.snapshots[expired.snapshotId];
+        if (!snap) return 0;
+        const isWritingTurn = expired.type === 'auxiliary' && Boolean(expired.request?.writingTask);
+        return compactSnapshot(snap, { stripMessages: isWritingTurn }) ? 1 : 0;
     };
     const check = (actualRevision, expected) => invariant(Number.isSafeInteger(expected) && actualRevision === expected, 'revision-conflict', 'Revision changed', 409, { currentRevision: actualRevision });
     const idle = c => invariant(!c.activeTurnId, 'conversation-busy', 'Conversation has an active turn', 409);
@@ -347,7 +345,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                 snap.writingPrunedAt ??= now();
             }
         }
-        pruneConversationSnapshots(s, c.id, 50);
+        compactSlidOutSnapshot(s, c.id, 50);
         event(s, c.id, `turn.${t.status}`, { turnId: tid, status: t.status, recovery, ...(t.finishReason !== undefined ? { finishReason: t.finishReason } : {}) }, tid); return t;
     };
     const attachmentReferenced = (s, aid) => {
@@ -422,13 +420,36 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             if (closed) return 0;
             try { return statSync(resolve(actual, 'store.sqlite-wal')).size; } catch { return 0; }
         },
-        pruneSnapshots: ({ retainRecent = 50, conversationId } = {}) => tx(s => {
+        pruneSnapshots: ({ retainRecent = 50, conversationId, batchSize = 10 } = {}) => {
+            invariant(!closed && !busy, 'store-busy', 'Nested writes are not allowed', 409);
             invariant(Number.isSafeInteger(retainRecent) && retainRecent >= 0, 'invalid-retention', 'Snapshot retention must be a nonnegative integer');
-            const ids = conversationId ? (requireConvMeta(s, conversationId), [conversationId]) : s[UNIT].conversationIds();
+            invariant(Number.isSafeInteger(batchSize) && batchSize > 0, 'invalid-batch-size', 'Snapshot prune batch size must be a positive integer');
+            const s0 = read();
+            const ids = conversationId ? (requireConvMeta(s0, conversationId), [conversationId]) : s0[UNIT].conversationIds();
+            const candidates = [];
+            for (const cid of ids) {
+                for (const item of s0[UNIT].prunableSnapshotCandidates(cid, retainRecent)) {
+                    if (item.snapshotId) candidates.push(item);
+                }
+            }
             let pruned = 0;
-            for (const cid of ids) pruned += pruneConversationSnapshots(s, cid, retainRecent);
-            return { pruned };
-        }),
+            let batches = 0;
+            for (let i = 0; i < candidates.length; i += batchSize) {
+                const batch = candidates.slice(i, i + batchSize);
+                const batchPruned = tx(s => {
+                    let count = 0;
+                    for (const item of batch) {
+                        const snap = s.snapshots[item.snapshotId];
+                        if (!snap) continue;
+                        if (compactSnapshot(snap, { stripMessages: item.isWritingTurn })) count++;
+                    }
+                    return count;
+                });
+                pruned += batchPruned;
+                batches++;
+            }
+            return { pruned, batches };
+        },
         getConversation: cid => snapshot(read(), cid),
         getTurnSnapshot: tid => { const s = read(); return turnSnapshot(s, get(s.turns, tid)); },
         deleteConversation: (cid, revision) => tx(s => { const c = conv(s, cid); idle(c); check(c.contentRevision, revision); for (const kind of ['messages', 'turns', 'snapshots', 'summaries', 'memories', 'folds', 'jobs', 'tools', 'traces']) for (const [key, value] of Object.entries(s[kind])) if (value.conversationId === cid) delete s[kind][key]; delete s.events[cid]; delete s.conversations[cid]; return { deleted: true }; }),

@@ -56,7 +56,7 @@ function writingHistory(store, conversationId, query) {
     return { items, nextBefore: null };
 }
 
-export function createRouter({ store, runtime, capabilities, maintenance, resources, attachments, providerJobs }) {
+export function createRouter({ store, runtime, capabilities, maintenance, resources, attachments, providerJobs, sseHeartbeatMs = 15000 }) {
     const router = express.Router();
     const normalBody = express.json({ limit: '20mb' });
     const backupBody = express.json({ limit: BACKUP_MAX_BYTES });
@@ -136,7 +136,8 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
         let ended = false;
         let draining = false;
         let backfilling = true;
-        const queue = [];
+        let queue = [];
+        let queueHead = 0;
         const emit = event => {
             if (ended || event.seq <= cursor) return true;
             cursor = event.seq;
@@ -149,25 +150,45 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
         };
         const flushQueue = () => {
             if (ended || draining || backfilling) return;
-            while (queue.length) {
-                const next = queue.shift();
+            while (queueHead < queue.length) {
+                const next = queue[queueHead];
+                queue[queueHead] = undefined;
+                queueHead++;
+                if (queueHead >= queue.length) {
+                    queue = [];
+                    queueHead = 0;
+                } else if (queueHead >= 1024 && queueHead * 2 >= queue.length) {
+                    queue = queue.slice(queueHead);
+                    queueHead = 0;
+                }
                 if (!emit(next)) return;
             }
         };
         const unsubscribe = store.subscribe(event => {
             if (ended || event.conversationId !== cid) return;
-            if (backfilling || draining || queue.length) {
+            if (backfilling || draining || queueHead < queue.length) {
                 queue.push(event);
                 return;
             }
             emit(event);
         });
-        const heartbeat = setInterval(() => { if (!ended && !draining) res.write(': heartbeat\n\n'); }, 15000);
+        const heartbeat = setInterval(() => {
+            if (ended) return;
+            try {
+                store.latestSeq(cid);
+            } catch {
+                cleanup();
+                res.end();
+                return;
+            }
+            if (!draining) res.write(': keepalive\n\n');
+        }, sseHeartbeatMs);
         heartbeat.unref?.();
         const cleanup = () => {
             if (ended) return;
             ended = true;
-            queue.length = 0;
+            queue = [];
+            queueHead = 0;
             unsubscribe();
             clearInterval(heartbeat);
         };
@@ -175,7 +196,10 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
         res.on('finish', cleanup);
         try {
             const backlog = store.events(cid, cursor);
-            if (backlog.length) queue.unshift(...backlog);
+            if (backlog.length) {
+                queue = backlog.concat(queueHead ? queue.slice(queueHead) : queue);
+                queueHead = 0;
+            }
             backfilling = false;
             flushQueue();
         } catch {

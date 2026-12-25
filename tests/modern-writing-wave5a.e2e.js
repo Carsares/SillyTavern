@@ -116,6 +116,17 @@ async function scrollBelowStickyHeader(page, locator, padding = 10) {
     }, padding);
 }
 
+async function waitForTransitionsToSettle(page) {
+    await page.evaluate(async () => {
+        const raf = () => new Promise(resolve => requestAnimationFrame(resolve));
+        await raf();
+        const animations = document.getAnimations().filter(a => a.effect?.getTiming?.().iterations !== Infinity);
+        await Promise.all(animations.map(a => a.finished.catch(() => {})));
+        await raf();
+        await raf();
+    });
+}
+
 async function saveShot(page, comboPrefix, name) {
     const dir = getScreenshotDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -255,6 +266,7 @@ for (const combo of MATRIX_COMBOS) {
                 await page.locator('#themeButton').click();
             }
             await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe(combo.theme);
+            await waitForTransitionsToSettle(page);
 
             await expect(page.locator('[data-writing-open]', { hasText: bigWorkTitle })).toBeVisible();
             await expect(page.locator('[data-writing-open]', { hasText: workTitle })).toBeVisible();

@@ -987,6 +987,12 @@ test('P1-2: memoryFreshness blocks subject-object swaps, entity/surname edits, p
             orig: '临走前他回头确认书架后的暗门已经彻底打开着。' + pad,
             edit: '临走前他回头确认书架后的暗门已经彻底关闭着。' + pad,
         },
+        {
+            name: 'emotion antonym 爱着 -> 恨着',
+            memText: '林晚倾诉衷情。',
+            orig: '雨水顺着窗棂滑落，林晚轻声说自己心里一直深深爱着那个人，声音在寂静的屋檐下久久回荡。' + pad,
+            edit: '雨水顺着窗棂滑落，林晚轻声说自己心里一直深深恨着那个人，声音在寂静的屋檐下久久回荡。' + pad,
+        },
     ];
 
     for (const tc of cases) {

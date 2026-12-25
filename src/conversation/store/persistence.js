@@ -74,28 +74,54 @@ const CONVERSATION_SUMMARIES_SQL = `SELECT
     json_extract(c.data, '$.contentRevision') AS contentRevision,
     json_extract(c.data, '$.memoryRevision') AS memoryRevision,
     json_extract(c.data, '$.activeTurnId') AS activeTurnId,
-    json_extract(c.data, '$.settings.writing.version') AS writingVersion,
-    json_extract(c.data, '$.settings.writing.kind') AS writingKind,
-    json_extract(c.data, '$.settings.writing.activeSceneId') AS activeSceneId,
-    CASE WHEN json_type(c.data, '$.settings.writing.scenes') = 'array'
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
+        THEN json_extract(c.data, '$.settings.writing.version')
+        ELSE NULL
+    END AS writingVersion,
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
+        THEN json_extract(c.data, '$.settings.writing.kind')
+        ELSE NULL
+    END AS writingKind,
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
+        THEN json_extract(c.data, '$.settings.writing.activeSceneId')
+        ELSE NULL
+    END AS activeSceneId,
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
+          AND json_type(c.data, '$.settings.writing.scenes') = 'array'
         THEN json_array_length(c.data, '$.settings.writing.scenes')
         ELSE 0
     END AS sceneCount,
-    CASE WHEN json_type(c.data, '$.settings.writing.scenes') = 'array'
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
+          AND json_type(c.data, '$.settings.writing.scenes') = 'array'
         THEN (
-            SELECT json_extract(s.value, '$.title')
+            SELECT CASE WHEN s.type = 'object' THEN json_extract(s.value, '$.title') END
             FROM json_each(c.data, '$.settings.writing.scenes') AS s
-            WHERE json_extract(s.value, '$.id') = json_extract(c.data, '$.settings.writing.activeSceneId')
+            WHERE s.type = 'object'
+              AND CASE WHEN s.type = 'object' THEN json_extract(s.value, '$.id') END = json_extract(c.data, '$.settings.writing.activeSceneId')
             LIMIT 1
         )
         ELSE NULL
     END AS activeSceneTitle,
-    CASE WHEN json_type(c.data, '$.settings.writing') IS NOT NULL
+    CASE WHEN json_type(c.data, '$.settings.writing') = 'object'
         THEN octet_length(json_extract(c.data, '$.settings.writing'))
         ELSE 0
     END AS writingBytes
 FROM conversations AS c
 ORDER BY c.rowid`;
+
+const TERMINAL_TURNS_SQL = `SELECT
+    t.id AS turnId,
+    t.conversation_id AS conversationId,
+    json_extract(t.data, '$.snapshotId') AS snapshotId,
+    CASE WHEN json_extract(t.data, '$.type') = 'auxiliary'
+          AND json_type(t.data, '$.request.writingTask') IS NOT NULL
+        THEN 1
+        ELSE 0
+    END AS isWritingTurn
+FROM turns AS t
+WHERE t.conversation_id = ?
+  AND json_extract(t.data, '$.status') IN ('completed', 'failed', 'stopped', 'interrupted')
+ORDER BY t.rowid ASC`;
 
 /** A transaction-local identity map: load records on demand and write only changed records. */
 export function unitOfWork(db) {
@@ -209,6 +235,7 @@ export function unitOfWork(db) {
     const conversationMetaStmt = prepare(db, CONVERSATION_META_SQL);
     const conversationIdsStmt = prepare(db, 'SELECT id FROM conversations ORDER BY rowid');
     const conversationSummariesStmt = prepare(db, CONVERSATION_SUMMARIES_SQL);
+    const terminalTurnsStmt = prepare(db, TERMINAL_TURNS_SQL);
     const dataVersionStmt = prepare(db, 'PRAGMA data_version');
     let versionChecked = false;
     const syncMetaCache = () => {
@@ -245,6 +272,16 @@ export function unitOfWork(db) {
             return { ...meta };
         },
         conversationIds: () => [...new Set([...conversationIdsStmt.all().map(row => row.id), ...Object.keys(conversationsCache)])].filter(id => !conversationsRemoved.has(id)),
+        prunableSnapshotCandidates: (cid, retainRecent = 50) => {
+            const rows = terminalTurnsStmt.all(cid);
+            if (rows.length <= retainRecent) return [];
+            return rows.slice(0, rows.length - retainRecent).map(row => ({
+                turnId: row.turnId,
+                conversationId: row.conversationId,
+                snapshotId: row.snapshotId,
+                isWritingTurn: Boolean(row.isWritingTurn),
+            }));
+        },
         latestSeq: cid => Number(latestSeqStmt.get(cid).seq),
         listConversationSummaries: () => conversationSummariesStmt.all().map(row => ({
             id: row.id,
