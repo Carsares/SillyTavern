@@ -1,13 +1,13 @@
 import { portableWorkflow, normalizeWorkflow } from '../../../public/shared/conversation/writing-workflow.js';
 import { portableVoice } from '../../../public/shared/conversation/writing-voice.js';
 import { portableTaste, tasteError } from '../../../public/shared/conversation/writing-taste.js';
-import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
+import { ProtocolError, WRITING_MAX_BYTES } from '../../../public/shared/conversation/schemas/index.js';
 import { validateResource } from '../resources/index.js';
 import { CARD_MATCH_FIELDS } from '../../../public/shared/conversation/world-info/index.js';
 import { checkTavernBooks, sourceIds, text as projectedText, writingFilenames } from './projection.js';
 import { check, checkWriting, checkWritingTitle, object, writingCharacters } from './validation.js';
 
-const MAX_BYTES = 16 * 1024 * 1024;
+const MAX_BYTES = WRITING_MAX_BYTES;
 const safeId = id => typeof id === 'string' && id.trim() && !['__proto__', 'prototype', 'constructor'].includes(id);
 const factFields = ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at', 'fromSceneId', 'visibleTo', 'overrides', 'thread'];
 const sceneFields = ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions', 'publicProjections', 'chapterTitle'];

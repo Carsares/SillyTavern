@@ -35,6 +35,37 @@ import { createConnectionFetch, validateConnectionProxy } from '../providers/cor
 const needsMediaBridge = c => [...(c.capabilities?.media ?? []), ...Object.keys(c.mediaTokenCost ?? {})].some(type => ['audio', 'video', 'document'].includes(type));
 // Same clock and field meaning as createTraceService: createdAt when first saved, finishedAt at a terminal status.
 const timestamp = () => new Date().toISOString();
+export const MAX_TRANSPORTS = 32;
+
+export function createTransportCache(createTransport, maxSize = MAX_TRANSPORTS) {
+    const transports = new Map();
+    return {
+        get size() { return transports.size; },
+        get(key, connection) {
+            if (transports.has(key)) {
+                const existing = transports.get(key);
+                transports.delete(key);
+                transports.set(key, existing);
+                return existing;
+            }
+            if (transports.size >= maxSize) {
+                const oldestKey = transports.keys().next().value;
+                const evicted = transports.get(oldestKey);
+                transports.delete(oldestKey);
+                try { evicted?.close?.(); } catch { /* Ignore close failure during eviction. */ }
+            }
+            const created = createTransport(connection);
+            transports.set(key, created);
+            return created;
+        },
+        clear() {
+            for (const transport of transports.values()) {
+                try { transport?.close?.(); } catch { /* Ignore close failure during shutdown. */ }
+            }
+            transports.clear();
+        },
+    };
+}
 
 const defaults = { createStore, createRuntime, createMemoryService, createRetrieval, createToolRegistry, createGroupScheduler, createTraceService, createMaintenance, createResourceService, createAttachmentService, createPiExecutor, createClaudeExecutor, createCodexExecutor, getPiCapabilities, getChatCapabilities, getTextCapabilities, getAuxiliaryCapabilities, createProviderAdapter, compileContext, createProviderStream, createProviderModel };
 
@@ -46,11 +77,9 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
     let runtime, closing;
     const retrievalInstances = new Map();
     const activeSnapshots = new Map();
-    const transports = new Map();
+    const transports = createTransportCache(connection => createConnectionFetch(connection, { fetch: fetchImpl }), MAX_TRANSPORTS);
     function connectionFetch(connection) {
-        const key = JSON.stringify(connection);
-        if (!transports.has(key)) transports.set(key, createConnectionFetch(connection, { fetch: fetchImpl }));
-        return transports.get(key).fetch;
+        return transports.get(JSON.stringify(connection), connection).fetch;
     }
     try {
         const rawTrace = createTraceService({ store });
@@ -319,7 +348,6 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
                 closing ??= (async () => {
                     try { await runtime.close(); } finally {
                         try { await providerJobs.close(); } finally {
-                            for (const transport of transports.values()) transport.close();
                             transports.clear(); retrievalInstances.clear(); activeSnapshots.clear(); scrubbers.clear(); store.close();
                         }
                     }
@@ -329,7 +357,7 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
         };
     } catch (error) {
         // Factories before runtime are synchronous; construction must never orphan the writer lock.
-        for (const transport of transports.values()) transport.close();
+        transports.clear();
         store.close();
         throw error;
     }

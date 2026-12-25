@@ -276,7 +276,25 @@ const conversationHost = createConversationHost({ csrfEnabled: !cliArgs.disableC
 app.locals.conversationHost = conversationHost;
 app.use('/api/conversation/v1', conversationHost.middleware);
 app.use('/api/search/wiki', createWikiRouter({ csrfEnabled: !cliArgs.disableCsrf }));
-app.get('/health', (_request, response) => response.json({ status: 'ok', schemaVersion: 1 }));
+app.get('/health', (_request, response) => {
+    const toMb = bytes => Math.round((Number(bytes) || 0) / (1024 * 1024) * 10) / 10;
+    const mem = process.memoryUsage();
+    let walBytes = typeof conversationHost.walSizeBytes === 'function' ? conversationHost.walSizeBytes() : 0;
+    if (walBytes === 0 && cliArgs.dataRoot) {
+        try {
+            walBytes = fs.statSync(path.join(cliArgs.dataRoot, 'default-user', 'conversation-v1', 'store.sqlite-wal')).size;
+        } catch {
+            walBytes = 0;
+        }
+    }
+    response.json({
+        status: 'ok',
+        schemaVersion: 1,
+        rssMb: toMb(mem.rss),
+        heapUsedMb: toMb(mem.heapUsed),
+        sqliteWalMb: toMb(walBytes),
+    });
+});
 
 // Authenticated endpoints retain the existing payload budget used by imports and other large requests.
 app.use(bodyParser.json({ limit: '500mb' }));

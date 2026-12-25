@@ -1,0 +1,36 @@
+# Wave 5A Hardened User-Level Systemd Service Template for SillyTavern-Carsares
+#
+# Placeholders to render before installing into ~/.config/systemd/user/novel-modern.service:
+#   {{APP_DIR}}      Absolute path to the release/application directory containing server.js
+#   {{STATE_HOME}}   Isolated HOME directory for service state/caches
+#   {{NODE_BIN_DIR}} Directory containing the node executable
+#   {{NODE_BIN}}     Absolute path to the node binary
+#   {{CONFIG_PATH}}  Absolute path to config.yaml
+#   {{DATA_ROOT}}    Absolute path to SillyTavern data root
+#   {{PORT}}         Loopback TCP port (e.g. 18001)
+#
+# After installing, run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now novel-modern.service
+
+[Unit]
+Description=SillyTavern-Carsares local web application (hardened Wave 5A)
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory={{APP_DIR}}
+ExecStart=/usr/bin/env -i HOME={{STATE_HOME}} LANG=C.UTF-8 PATH={{NODE_BIN_DIR}}:/usr/bin:/bin {{NODE_BIN}} --max-old-space-size=1024 {{APP_DIR}}/server.js --configPath {{CONFIG_PATH}} --dataRoot {{DATA_ROOT}} --port {{PORT}} --listen=false --enableIPv4=true --enableIPv6=false --browserLaunchEnabled=false
+Restart=on-failure
+RestartSec=3s
+MemoryHigh=1280M
+MemoryMax=1600M
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=80
+
+[Install]
+WantedBy=default.target

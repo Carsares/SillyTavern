@@ -7,6 +7,31 @@ import { prepareWritingTask, writingCandidate } from './writing.js';
 import { writingContext } from './writing-context.js';
 import { verifyStarter } from './writing-starter.js';
 
+export const DELTA_COALESCE_MS = 150;
+export const DELTA_COALESCE_CHARS = 4096;
+
+const activeRuntimeFlushers = new Set();
+function onProcessSignal() {
+    for (const flush of [...activeRuntimeFlushers]) {
+        try { flush(); } catch { /* Ignore flush errors during process signal handling. */ }
+    }
+}
+function registerSignalFlusher(flusher) {
+    if (activeRuntimeFlushers.has(flusher)) return;
+    if (activeRuntimeFlushers.size === 0) {
+        process.prependListener('SIGTERM', onProcessSignal);
+        process.prependListener('SIGINT', onProcessSignal);
+    }
+    activeRuntimeFlushers.add(flusher);
+}
+function unregisterSignalFlusher(flusher) {
+    if (!activeRuntimeFlushers.delete(flusher)) return;
+    if (activeRuntimeFlushers.size === 0) {
+        process.removeListener('SIGTERM', onProcessSignal);
+        process.removeListener('SIGINT', onProcessSignal);
+    }
+}
+
 function validConnectionTimeout(connection) {
     const value = connection?.timeoutMs;
     return Number.isSafeInteger(value) && value >= 1 && value <= CONNECTION_TIMEOUT_MS_MAX ? value : undefined;
@@ -27,7 +52,21 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
     const automatic = new Map();
     const background = new Set();
     const backgroundController = new AbortController();
+    const runtimeFlushers = new Set();
     let closing = false;
+    const flushRuntimeDeltas = () => {
+        for (const flush of [...runtimeFlushers]) {
+            try { flush({ ignoreErrors: true }); } catch { /* Ignore late/closed flush errors. */ }
+        }
+    };
+    const addTurnFlusher = flusher => {
+        runtimeFlushers.add(flusher);
+        registerSignalFlusher(flushRuntimeDeltas);
+    };
+    const removeTurnFlusher = flusher => {
+        runtimeFlushers.delete(flusher);
+        if (runtimeFlushers.size === 0) unregisterSignalFlusher(flushRuntimeDeltas);
+    };
     const indexing = new Map();
     function scheduleRetrieval(conversationId) {
         if (!retrieval || closing) return;
@@ -157,8 +196,57 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         let traceId;
         let callNumber = 0;
         const memoryProposals = [];
+        let pendingText = '';
+        let pendingReasoning = '';
+        let coalesceTimer = null;
+        const clearCoalesceTimer = () => {
+            if (coalesceTimer !== null) {
+                clearTimeout(coalesceTimer);
+                coalesceTimer = null;
+            }
+        };
+        const flushPendingDeltas = ({ ignoreErrors = false } = {}) => {
+            clearCoalesceTimer();
+            if (!pendingText && !pendingReasoning) return;
+            const text = pendingText;
+            const reasoning = pendingReasoning;
+            pendingText = '';
+            pendingReasoning = '';
+            const delta = {};
+            if (text) delta.text = text;
+            if (reasoning) delta.reasoning = reasoning;
+            try {
+                store.appendDelta(turn.id, delta, turn.attemptEpoch);
+            } catch (error) {
+                if (ignoreErrors || error?.code === 'late-callback' || error?.code === 'store-closed') return;
+                throw error;
+            }
+        };
+        const queueDelta = (field, chunk) => {
+            if (typeof chunk !== 'string') chunk = '';
+            if (field === 'text' && pendingReasoning) flushPendingDeltas();
+            else if (field === 'reasoning' && pendingText) flushPendingDeltas();
+            if (field === 'text') pendingText += chunk;
+            else pendingReasoning += chunk;
+            if (!pendingText && !pendingReasoning) return;
+            if (pendingText.length + pendingReasoning.length >= DELTA_COALESCE_CHARS) {
+                flushPendingDeltas();
+                return;
+            }
+            if (coalesceTimer === null) {
+                coalesceTimer = setTimeout(() => {
+                    coalesceTimer = null;
+                    flushPendingDeltas({ ignoreErrors: true });
+                }, DELTA_COALESCE_MS);
+                coalesceTimer.unref?.();
+            }
+        };
+        const activeTask = active.get(turn.id);
+        if (activeTask) activeTask.flush = flushPendingDeltas;
+        addTurnFlusher(flushPendingDeltas);
         const toolDefinitions = enabledTools.map(definition => ({ ...definition,
             execute: async (toolCallId, args, toolSignal) => {
+                flushPendingDeltas();
                 check();
                 const task = active.get(turn.id);
                 if (task && task.toolStep !== task.modelStep) {
@@ -174,82 +262,94 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             },
         }));
         let result;
-        for (;;) {
-            phase(turn, 'generating');
-            if (!request.writingTask) tools?.bindTurn?.({ turnId: turn.id, snapshot: preparedSnapshot, requestPlan, onFatal(error) { fatalError ??= error; fatalController.abort(fatalError); } });
-            traceId = trace?.begin?.({ conversationId: turn.conversationId, turnId: turn.id, memberRunId: member?.id, requestPlan, connection });
-            callNumber = 0;
-            let dispatched = false;
-            const connectionTimeoutMs = validConnectionTimeout(connection);
-            const effectiveTurnTimeoutMs = connectionTimeoutMs
-                ?? snapshot.settings.toolLimits?.turnTimeoutMs
-                ?? snapshot.settings.turnTimeoutMs
-                ?? TOOL_LIMITS.turnTimeoutMs;
-            const isStarter = request.writingTask?.kind === 'starter';
-            try {
-                result = await chosen.runTurn({
-                    ...(calibratedModel ? { measureWritingText } : {}),
-                    snapshot: preparedSnapshot, requestPlan, connection, tools: toolDefinitions, traceId,
-                    limits: { ...TOOL_LIMITS, ...snapshot.settings.toolLimits, turnTimeoutMs: effectiveTurnTimeoutMs, maxOutputTokens: connection.maxOutputTokens }, signal,
-                    beforeRequest: async context => {
+        try {
+            for (;;) {
+                phase(turn, 'generating');
+                if (!request.writingTask) tools?.bindTurn?.({ turnId: turn.id, snapshot: preparedSnapshot, requestPlan, onFatal(error) { fatalError ??= error; fatalController.abort(fatalError); } });
+                traceId = trace?.begin?.({ conversationId: turn.conversationId, turnId: turn.id, memberRunId: member?.id, requestPlan, connection });
+                callNumber = 0;
+                let dispatched = false;
+                const connectionTimeoutMs = validConnectionTimeout(connection);
+                const effectiveTurnTimeoutMs = connectionTimeoutMs
+                    ?? snapshot.settings.toolLimits?.turnTimeoutMs
+                    ?? snapshot.settings.turnTimeoutMs
+                    ?? TOOL_LIMITS.turnTimeoutMs;
+                const isStarter = request.writingTask?.kind === 'starter';
+                try {
+                    result = await chosen.runTurn({
+                        ...(calibratedModel ? { measureWritingText } : {}),
+                        snapshot: preparedSnapshot, requestPlan, connection, tools: toolDefinitions, traceId,
+                        limits: { ...TOOL_LIMITS, ...snapshot.settings.toolLimits, turnTimeoutMs: effectiveTurnTimeoutMs, maxOutputTokens: connection.maxOutputTokens }, signal,
+                        beforeRequest: async context => {
+                            flushPendingDeltas();
+                            check();
+                            const current = store.getTurn(turn.id);
+                            invariant(!TERMINAL_STATES.includes(current.status) && !current.cancelRequested && current.attemptEpoch === turn.attemptEpoch, 'late-callback', 'Turn no longer accepts model requests', 409);
+                            callNumber++;
+                            const task = active.get(turn.id);
+                            if (task) task.modelStep = Symbol('model-step');
+                            // The SDK calls this for every step, including tool continuations.
+                            const messages = context?.messages ?? context?.context?.messages;
+                            if (messages) {
+                                const safety = Math.max(256, Math.ceil(Math.min(connection.contextWindow, connection.inputLimit ?? connection.contextWindow) * 0.02));
+                                const limit = Math.min(connection.workingBudget ?? 65536, Math.min(connection.inputLimit ?? connection.contextWindow, connection.contextWindow - connection.maxOutputTokens) - safety);
+                                const measured = Number.isSafeInteger(context.estimatedTokens) && context.estimatedTokens >= 0;
+                                // Wire-request estimates (SDK gateway) already count tool declarations; message-only estimates do not.
+                                const estimated = (measured ? context.estimatedTokens : calibratedModel ? measureWritingText(JSON.stringify(messages)) : Buffer.byteLength(JSON.stringify(messages), 'utf8'))
+                                    + (measured && context.request ? 0 : Buffer.byteLength(JSON.stringify(enabledTools), 'utf8'));
+                                invariant(estimated <= limit, 'budget-blocked', 'Actual model context exceeds the conservative input budget', 422, { estimatedTokens: estimated, workingBudget: limit });
+                            }
+                            trace?.record?.(traceId, { type: 'model.prepare', callNumber });
+                        },
+                        onEvent: async event => {
+                            if (['text.delta', 'reasoning.delta', 'tool.call', 'tool.result', 'usage.updated'].includes(event.type)) dispatched = true;
+                            check();
+                            // Writing clients consume stage metadata only. Never persist private reasoning in the writing event stream.
+                            if (request.writingTask && event.type === 'reasoning.delta') return;
+                            // Option B: never persist or broadcast unverified starter deltas before server-side verification.
+                            if (isStarter && event.type === 'text.delta') return;
+                            if (event.type === 'text.delta') queueDelta('text', event.text ?? '');
+                            else if (event.type === 'reasoning.delta') queueDelta('reasoning', event.text ?? '');
+                            else {
+                                flushPendingDeltas();
+                                if (event.type === 'turn.stage') store.updateProgress(turn.id, event, turn.attemptEpoch);
+                                else if (['tool.call', 'tool.result', 'usage.updated'].includes(event.type)) store.appendEvent(turn.conversationId, event.type, { ...event, memberRunId: member?.id }, turn.id);
+                            }
+                            trace?.record?.(traceId, event);
+                        },
+                    });
+                    flushPendingDeltas();
+                    if (isStarter) {
                         check();
-                        const current = store.getTurn(turn.id);
-                        invariant(!TERMINAL_STATES.includes(current.status) && !current.cancelRequested && current.attemptEpoch === turn.attemptEpoch, 'late-callback', 'Turn no longer accepts model requests', 409);
-                        callNumber++;
-                        const task = active.get(turn.id);
-                        if (task) task.modelStep = Symbol('model-step');
-                        // The SDK calls this for every step, including tool continuations.
-                        const messages = context?.messages ?? context?.context?.messages;
-                        if (messages) {
-                            const safety = Math.max(256, Math.ceil(Math.min(connection.contextWindow, connection.inputLimit ?? connection.contextWindow) * 0.02));
-                            const limit = Math.min(connection.workingBudget ?? 65536, Math.min(connection.inputLimit ?? connection.contextWindow, connection.contextWindow - connection.maxOutputTokens) - safety);
-                            const measured = Number.isSafeInteger(context.estimatedTokens) && context.estimatedTokens >= 0;
-                            // Wire-request estimates (SDK gateway) already count tool declarations; message-only estimates do not.
-                            const estimated = (measured ? context.estimatedTokens : calibratedModel ? measureWritingText(JSON.stringify(messages)) : Buffer.byteLength(JSON.stringify(messages), 'utf8'))
-                                + (measured && context.request ? 0 : Buffer.byteLength(JSON.stringify(enabledTools), 'utf8'));
-                            invariant(estimated <= limit, 'budget-blocked', 'Actual model context exceeds the conservative input budget', 422, { estimatedTokens: estimated, workingBudget: limit });
+                        invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
+                        invariant(result.finishReason !== 'length', 'starter-invalid', '起稿卡输出达到长度上限，未通过校验。', 502);
+                        const starterResult = verifyStarter(result.content, snapshot.starterCards ?? []);
+                        result = { ...result, content: JSON.stringify(starterResult), starterResult };
+                    } else {
+                        if (request.writingTask) result = { ...result, content: visibleWritingText(result.content) };
+                        if (request.writingTask && result.finishReason === 'length') {
+                            invariant(result.content?.trim(), 'writing-truncated', '达到输出上限，正文被截断且没有可恢复的文字。', 502);
                         }
-                        trace?.record?.(traceId, { type: 'model.prepare', callNumber });
-                    },
-                    onEvent: async event => {
-                        if (['text.delta', 'reasoning.delta', 'tool.call', 'tool.result', 'usage.updated'].includes(event.type)) dispatched = true;
-                        check();
-                        // Writing clients consume stage metadata only. Never persist private reasoning in the writing event stream.
-                        if (request.writingTask && event.type === 'reasoning.delta') return;
-                        // Option B: never persist or broadcast unverified starter deltas before server-side verification.
-                        if (isStarter && event.type === 'text.delta') return;
-                        if (event.type === 'turn.stage') store.updateProgress(turn.id, event, turn.attemptEpoch);
-                        else if (event.type === 'text.delta') store.appendDelta(turn.id, { text: event.text ?? '' }, turn.attemptEpoch);
-                        else if (event.type === 'reasoning.delta') store.appendDelta(turn.id, { reasoning: event.text ?? '' }, turn.attemptEpoch);
-                        else if (['tool.call', 'tool.result', 'usage.updated'].includes(event.type)) store.appendEvent(turn.conversationId, event.type, { ...event, memberRunId: member?.id }, turn.id);
-                        trace?.record?.(traceId, event);
-                    },
-                });
-                if (isStarter) {
-                    check();
-                    invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
-                    invariant(result.finishReason !== 'length', 'starter-invalid', '起稿卡输出达到长度上限，未通过校验。', 502);
-                    const starterResult = verifyStarter(result.content, snapshot.starterCards ?? []);
-                    result = { ...result, content: JSON.stringify(starterResult), starterResult };
-                } else {
-                    if (request.writingTask) result = { ...result, content: visibleWritingText(result.content) };
-                    if (request.writingTask && result.finishReason === 'length') {
-                        invariant(result.content?.trim(), 'writing-truncated', '达到输出上限，正文被截断且没有可恢复的文字。', 502);
+                        if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
                     }
-                    if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
+                    break;
+                } catch (error) {
+                    flushPendingDeltas({ ignoreErrors: true });
+                    const failure = fatalError ?? tools?.fatalError?.(turn.id) ?? error;
+                    trace?.fail?.(traceId, failure);
+                    // Executors measure their own wire format only at the request boundary, so a plan that fits the compiled
+                    // budget can still be blocked there. A first request blocked before any output was never dispatched:
+                    // compress and recompile once, exactly like a compile-time block. Runs that already compressed do not retry.
+                    if (failure !== error || error?.code !== 'budget-blocked' || request.writingTask || dispatched || callNumber > 1 || proposals.length || !memory?.prepareCompact) throw failure;
+                    check();
+                    await compress(requestPlan.budget ?? connection.workingBudget);
+                    await prepare();
                 }
-                break;
-            } catch (error) {
-                const failure = fatalError ?? tools?.fatalError?.(turn.id) ?? error;
-                trace?.fail?.(traceId, failure);
-                // Executors measure their own wire format only at the request boundary, so a plan that fits the compiled
-                // budget can still be blocked there. A first request blocked before any output was never dispatched:
-                // compress and recompile once, exactly like a compile-time block. Runs that already compressed do not retry.
-                if (failure !== error || error?.code !== 'budget-blocked' || request.writingTask || dispatched || callNumber > 1 || proposals.length || !memory?.prepareCompact) throw failure;
-                check();
-                await compress(requestPlan.budget ?? connection.workingBudget);
-                await prepare();
             }
+        } finally {
+            flushPendingDeltas({ ignoreErrors: true });
+            removeTurnFlusher(flushPendingDeltas);
+            if (activeTask && activeTask.flush === flushPendingDeltas) activeTask.flush = undefined;
         }
         check();
         invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
@@ -382,10 +482,12 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 active.set(turn.id, task);
                 task.promise = Promise.resolve().then(() => execute(turn, writing ?? snapshot, writing ? turn.request : request, controller));
             }
-            const events = store.events(conversationId, 0);
-            return { turnId: turn.id, status: turn.status, contentRevision: store.getConversation(conversationId).conversation.contentRevision, eventCursor: events.at(-1)?.seq ?? 0, replayed };
+            const eventCursor = typeof store.latestSeq === 'function' ? store.latestSeq(conversationId) : (store.events(conversationId, 0).at(-1)?.seq ?? 0);
+            const contentRevision = replayed ? store.getConversation(conversationId).conversation.contentRevision : snapshot.conversation.contentRevision;
+            return { turnId: turn.id, status: turn.status, contentRevision, eventCursor, replayed };
         },
         stop(turnId) {
+            active.get(turnId)?.flush?.({ ignoreErrors: true });
             const turn = store.getTurn(turnId);
             const timer = automatic.get(turn.conversationId);
             if (timer) clearTimeout(timer);
@@ -446,6 +548,8 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
         },
         async close() {
             closing = true;
+            flushRuntimeDeltas();
+            unregisterSignalFlusher(flushRuntimeDeltas);
             unsubscribe?.();
             for (const timer of automatic.values()) clearTimeout(timer);
             automatic.clear();
@@ -453,6 +557,8 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
             backgroundController.abort();
             await Promise.allSettled([...active.values()].map(task => task.promise));
             await Promise.allSettled([...background]);
+            runtimeFlushers.clear();
+            unregisterSignalFlusher(flushRuntimeDeltas);
         },
     };
     return runtime;

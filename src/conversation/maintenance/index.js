@@ -131,8 +131,9 @@ export function createMaintenance({ store, directory, retrieval, now = Date.now 
             for (const id of ids) await retrieval.rebuild(id);
             return { rebuilt: ids };
         },
-        previewCleanup({ traceRetentionMs = 30 * 24 * 60 * 60 * 1000 } = {}) {
+        previewCleanup({ traceRetentionMs = 30 * 24 * 60 * 60 * 1000, snapshotRetainRecent = 50 } = {}) {
             invariant(Number.isSafeInteger(traceRetentionMs) && traceRetentionMs >= 0, 'invalid-retention', 'Trace retention must be nonnegative milliseconds');
+            invariant(Number.isSafeInteger(snapshotRetainRecent) && snapshotRetainRecent >= 0, 'invalid-retention', 'Snapshot retention must be a nonnegative integer');
             const all = store.listTraces?.() ?? [];
             const byId = new Map(all.map(trace => [trace.id, trace]));
             const conversations = new Map(store.listConversations().map(conversation => [conversation.id, conversation]));
@@ -148,7 +149,7 @@ export function createMaintenance({ store, directory, retrieval, now = Date.now 
             }).map(trace => ({ id: trace.id, fingerprint: canonicalJson(trace) }));
             const entries = candidates();
             const token = randomUUID();
-            previews.set(token, { entries, traces, fingerprint: hash(canonicalJson(entries)), expiresAt: now() + 300000 });
+            previews.set(token, { entries, traces, snapshotRetainRecent, fingerprint: hash(canonicalJson(entries)), expiresAt: now() + 300000 });
             return { token, entries, traces: traces.map(({ id }) => ({ id })), bytes: entries.reduce((sum, entry) => sum + entry.size, 0), expiresInMs: 300000 };
         },
         cleanup({ token }) {
@@ -157,12 +158,15 @@ export function createMaintenance({ store, directory, retrieval, now = Date.now 
             invariant(!store.listConversations().some(conversation => conversation.activeTurnId), 'conversation-busy', 'Do not clean while a generation is active', 409);
             invariant(preview.fingerprint === hash(canonicalJson(candidates())), 'cleanup-conflict', 'Files changed after preview; preview again', 409);
             if (preview.traces.length) store.pruneTraces(preview.traces);
+            const snapshotsPruned = typeof store.pruneSnapshots === 'function'
+                ? store.pruneSnapshots({ retainRecent: preview.snapshotRetainRecent ?? 50 }).pruned
+                : 0;
             for (const entry of preview.entries) {
                 if (entry.attachmentId) store.deleteAttachment(entry.attachmentId);
                 unlinkSync(resolve(root, entry.name));
             }
             previews.delete(token);
-            return { deleted: preview.entries.length, tracesPruned: preview.traces.length, bytes: preview.entries.reduce((sum, entry) => sum + entry.size, 0) };
+            return { deleted: preview.entries.length, tracesPruned: preview.traces.length, snapshotsPruned, bytes: preview.entries.reduce((sum, entry) => sum + entry.size, 0) };
         },
     };
 }

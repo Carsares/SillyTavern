@@ -1,11 +1,11 @@
 import { validateMediaReferences } from './media.js';
 import { CONNECTION_SETTING_KEYS, auxiliaryConnectionIds } from './references.js';
-import { initializeDatabase, unitOfWork, materialize, UNIT, ENTITY_TABLES } from './persistence.js';
+import { initializeDatabase, unitOfWork, materialize, invalidateDbCache, UNIT, ENTITY_TABLES } from './persistence.js';
 import { validateBackup as validateBackupData, validateAttachment } from './backup.js';
 import { checkStoredWriting, checkWritingUpdate } from '../workspace/validation.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve, basename, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -80,11 +80,61 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         invariant(!closed && !busy, 'store-busy', 'Nested writes are not allowed', 409);
         busy = true; let began = false; let result;
         const events = []; transactionEvents = events;
-        try { db.exec('BEGIN IMMEDIATE'); began = true; const state = read(); result = copy(fn(state)); state[UNIT].flush(); db.exec('COMMIT'); began = false; } catch (error) { if (began) db.exec('ROLLBACK'); throw error; } finally { busy = false; transactionEvents = undefined; }
+        try { db.exec('BEGIN IMMEDIATE'); began = true; const state = read(); result = copy(fn(state)); state[UNIT].flush(); db.exec('COMMIT'); began = false; } catch (error) { if (began) { db.exec('ROLLBACK'); invalidateDbCache(db); } throw error; } finally { busy = false; transactionEvents = undefined; }
         notify(events); return result;
     };
     const get = (map, key) => { invariant(Object.hasOwn(map, key), 'not-found', 'Entity not found', 404); return map[key]; };
     const conv = (s, key) => get(s.conversations, key);
+    const requireConvMeta = (s, key) => { const meta = s[UNIT].conversationMeta(key); invariant(meta, 'not-found', 'Entity not found', 404); return meta; };
+    const persistableSnapshot = snap => {
+        if (!snap?.conversation || !Object.hasOwn(snap.conversation, 'settings')) return snap;
+        const { settings: _duplicate, ...conversation } = snap.conversation;
+        return { ...snap, conversation };
+    };
+    const hydrateSnapshot = snap => {
+        if (!snap) return snap;
+        const hydrated = copy(snap);
+        if (hydrated.conversation && hydrated.settings && !Object.hasOwn(hydrated.conversation, 'settings')) {
+            hydrated.conversation.settings = copy(hydrated.settings);
+        }
+        return hydrated;
+    };
+    const compactSnapshot = (snap, { stripMessages = false } = {}) => {
+        if (!snap) return false;
+        let changed = false;
+        if (snap.conversation && Object.hasOwn(snap.conversation, 'settings')) {
+            delete snap.conversation.settings;
+            changed = true;
+        }
+        if (snap.settings && Object.hasOwn(snap.settings, 'writing')) {
+            delete snap.settings.writing;
+            changed = true;
+        }
+        if (stripMessages) {
+            if (Array.isArray(snap.messages) && snap.messages.length > 0) {
+                snap.messages = [];
+                changed = true;
+            }
+            if (snap.attachments && Object.keys(snap.attachments).length > 0) {
+                snap.attachments = {};
+                changed = true;
+            }
+        }
+        if (changed) snap.writingPrunedAt = now();
+        return changed;
+    };
+    const pruneConversationSnapshots = (s, cid, retainRecent = 50) => {
+        const terminalTurns = s[UNIT].values('turns', cid).filter(terminal);
+        if (terminalTurns.length <= retainRecent) return 0;
+        let pruned = 0;
+        for (const t of terminalTurns.slice(0, terminalTurns.length - retainRecent)) {
+            const snap = s.snapshots[t.snapshotId];
+            if (!snap) continue;
+            const isWritingTurn = t.type === 'auxiliary' && Boolean(t.request?.writingTask);
+            if (compactSnapshot(snap, { stripMessages: isWritingTurn })) pruned++;
+        }
+        return pruned;
+    };
     const check = (actualRevision, expected) => invariant(Number.isSafeInteger(expected) && actualRevision === expected, 'revision-conflict', 'Revision changed', 409, { currentRevision: actualRevision });
     const idle = c => invariant(!c.activeTurnId, 'conversation-busy', 'Conversation has an active turn', 409);
     const current = record => record.versions.find(v => v.revision === record.revision && v.candidateId === record.candidateId && v.candidateRevision === record.candidateRevision);
@@ -152,8 +202,8 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         return redact({ id: id(), conversationId: cid, conversation: { ...copy(c), resourceRefs: copy(resolvedRefs) }, messages: currentMessages, attachments, resources: resolvedResources, settings: c.settings, ...Object.fromEntries(['summaries', 'memories', 'folds'].map(kind => [kind, s[UNIT].values(kind, cid)])) });
     };
     const event = (s, cid, type, payload, tid) => {
-        const c = conv(s, cid);
-        const e = redact({ schemaVersion: SCHEMA_VERSION, eventId: id(), seq: s[UNIT].nextSeq(cid), conversationId: cid, turnId: tid, type, payload, entityRevisions: { contentRevision: c.contentRevision, memoryRevision: c.memoryRevision } });
+        const meta = requireConvMeta(s, cid);
+        const e = redact({ schemaVersion: SCHEMA_VERSION, eventId: id(), seq: s[UNIT].nextSeq(cid), conversationId: cid, turnId: tid, type, payload, entityRevisions: { contentRevision: meta.contentRevision, memoryRevision: meta.memoryRevision } });
         s[UNIT].appendEvent(e); transactionEvents?.push(copy(e)); return e;
     };
     const validSource = (s, cid, ref) => { const m = s.messages[ref.messageId]; return m && m.conversationId === cid && !m.deletedAt && !m.userHidden && canonicalJson(sourceRef(current(m))) === canonicalJson({ messageId: ref.messageId, revision: ref.revision, candidateId: ref.candidateId ?? null, candidateRevision: ref.candidateRevision ?? null }); };
@@ -189,7 +239,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         s.messages[m.id] = { ...m, versions: [copy(m)] }; return m;
     };
     const select = (m, v) => { m.revision = v.revision; m.candidateId = v.candidateId; m.candidateRevision = v.candidateRevision; };
-    const live = (s, tid, epoch) => { const t = get(s.turns, tid); invariant(!terminal(t) && !t.cancelRequested && t.attemptEpoch === epoch && conv(s, t.conversationId).activeTurnId === tid, 'late-callback', 'Turn no longer accepts callbacks', 409); return t; };
+    const live = (s, tid, epoch) => { const t = get(s.turns, tid); invariant(!terminal(t) && !t.cancelRequested && t.attemptEpoch === epoch && s[UNIT].conversationMeta(t.conversationId)?.activeTurnId === tid, 'late-callback', 'Turn no longer accepts callbacks', 409); return t; };
     const derived = (s, cid, proposal) => {
         const c = conv(s, cid);
         let foreground;
@@ -290,6 +340,14 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         invalidate(s, c.id);
         if (c.memoryRevision !== memoryBeforeRelease) event(s, c.id, 'memory.updated', { reason: 'turn-resource-scope-ended' }, tid);
         for (const tool of Object.values(s.tools)) if (tool.turnId === tid && ['intent', 'running'].includes(tool.status)) tool.status = 'unknown';
+        if (t.type === 'auxiliary' && t.request?.writingTask) {
+            const snap = s.snapshots[t.snapshotId];
+            if (snap) {
+                compactSnapshot(snap, { stripMessages: true });
+                snap.writingPrunedAt ??= now();
+            }
+        }
+        pruneConversationSnapshots(s, c.id, 50);
         event(s, c.id, `turn.${t.status}`, { turnId: tid, status: t.status, recovery, ...(t.finishReason !== undefined ? { finishReason: t.finishReason } : {}) }, tid); return t;
     };
     const attachmentReferenced = (s, aid) => {
@@ -358,6 +416,19 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return redact(c);
         }),
         listConversations: () => redact(Object.values(read().conversations)),
+        listConversationSummaries: () => read()[UNIT].listConversationSummaries(),
+        latestSeq: cid => { const s = read(); requireConvMeta(s, cid); return s[UNIT].latestSeq(cid); },
+        walSizeBytes: () => {
+            if (closed) return 0;
+            try { return statSync(resolve(actual, 'store.sqlite-wal')).size; } catch { return 0; }
+        },
+        pruneSnapshots: ({ retainRecent = 50, conversationId } = {}) => tx(s => {
+            invariant(Number.isSafeInteger(retainRecent) && retainRecent >= 0, 'invalid-retention', 'Snapshot retention must be a nonnegative integer');
+            const ids = conversationId ? (requireConvMeta(s, conversationId), [conversationId]) : s[UNIT].conversationIds();
+            let pruned = 0;
+            for (const cid of ids) pruned += pruneConversationSnapshots(s, cid, retainRecent);
+            return { pruned };
+        }),
         getConversation: cid => snapshot(read(), cid),
         getTurnSnapshot: tid => { const s = read(); return turnSnapshot(s, get(s.turns, tid)); },
         deleteConversation: (cid, revision) => tx(s => { const c = conv(s, cid); idle(c); check(c.contentRevision, revision); for (const kind of ['messages', 'turns', 'snapshots', 'summaries', 'memories', 'folds', 'jobs', 'tools', 'traces']) for (const [key, value] of Object.entries(s[kind])) if (value.conversationId === cid) delete s[kind][key]; delete s.events[cid]; delete s.conversations[cid]; return { deleted: true }; }),
@@ -370,7 +441,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         beginTurn: (cid, request, preflight) => tx(s => {
             validateTurnRequest(request); const c = conv(s, cid); const hash = canonicalJson(request);
             const prior = s[UNIT].values('turns', cid).find(t => t.clientRequestId === request.clientRequestId);
-            if (prior) { invariant(prior.payloadHash === hash, 'idempotency-conflict', 'Request ID reused with different payload', 409); return { turn: prior, snapshot: s.snapshots[prior.snapshotId], replayed: true }; }
+            if (prior) { invariant(prior.payloadHash === hash, 'idempotency-conflict', 'Request ID reused with different payload', 409); return { turn: prior, snapshot: hydrateSnapshot(s.snapshots[prior.snapshotId]), replayed: true }; }
             check(c.contentRevision, request.expectedContentRevision); idle(c);
             if (request.media !== undefined) validateMedia(s, request.media);
             if (request.targetMessageId) { const target = get(s.messages, request.targetMessageId); invariant(target.conversationId === cid && !target.deletedAt && current(target).role === 'assistant', 'invalid-target', 'Expected current assistant message'); }
@@ -440,7 +511,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                 invariant(!['send', 'group'].includes(request.type) || userMessageId && !get(s.messages, userMessageId).deletedAt, 'invalid-retry', 'Original user message no longer available', 409);
             } else if (['send', 'group'].includes(request.type)) { userMessageId = newMessage(s, cid, tid, 'user', request.content, 'completed', request.media ?? []).id; c.contentRevision++; }
             c.activeTurnId = tid; c.resourceRefs = refs(s, c, true, refOpts);
-            const snap = snapshot(s, cid, false, refOpts); s.snapshots[snap.id] = snap;
+            const snap = snapshot(s, cid, false, refOpts); s.snapshots[snap.id] = persistableSnapshot(snap);
             const t = { id: tid, conversationId: cid, clientRequestId: request.clientRequestId, payloadHash: hash, type: request.type, targetMessageId: request.targetMessageId, status: 'queued', attemptEpoch: 1, snapshotId: snap.id, userMessageId, turnIndex, pendingEffects, ...(plannedMembers !== undefined ? { plannedMembers } : {}), content: '', reasoning: '', usage: null, request: copy(request), cancelRequested: false, messageId: request.targetMessageId ?? id(), candidateId: id() };
             s.turns[tid] = t; event(s, cid, 'turn.accepted', { turnId: tid }, tid); return { turn: t, snapshot: snap, replayed: false };
         }),
@@ -499,20 +570,20 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return t;
         }),
         getCandidates: (cid, mid) => {
-            const s = read(); conv(s, cid); const m = get(s.messages, mid);
+            const s = read(); requireConvMeta(s, cid); const m = get(s.messages, mid);
             invariant(m.conversationId === cid, 'not-found', 'Message not found', 404);
             return m.versions.filter(v => v.candidateId).map(v => ({ ...copy(v), selected: v.revision === m.revision && v.candidateId === m.candidateId && v.candidateRevision === m.candidateRevision }));
         },
         getTurn: tid => redact(get(read().turns, tid)),
         findTurnByRequest: (cid, requestId) => {
             const s = read();
-            conv(s, cid);
+            requireConvMeta(s, cid);
             const turn = s[UNIT].values('turns', cid).find(item => item.clientRequestId === requestId);
             return turn ? redact(turn) : null;
         },
         appendDelta: (tid, delta, epoch) => tx(s => { const t = live(s, tid, epoch); for (const [key, type] of [['text', 'text.delta'], ['reasoning', 'reasoning.delta']]) if (delta[key] !== undefined) { invariant(typeof delta[key] === 'string', 'invalid-delta', 'Delta must be text'); const field = key === 'text' ? 'content' : 'reasoning'; const offset = t[field].length; t[field] += delta[key]; event(s, t.conversationId, type, { text: delta[key], offset, messageId: t.messageId, candidateId: t.candidateId }, tid); } t.status = 'generating'; return t; }),
         appendEvent: (cid, type, payload, tid) => tx(s => { if (tid) { const t = get(s.turns, tid); invariant(t.conversationId === cid && !terminal(t) && !t.cancelRequested, 'late-callback', 'Turn no longer active', 409); } return event(s, cid, type, payload, tid); }),
-        events: (cid, after = 0) => { const s = read(); conv(s, cid); return s[UNIT].events(cid, after); },
+        events: (cid, after = 0) => { const s = read(); requireConvMeta(s, cid); return s[UNIT].events(cid, after); },
         finishTurn: (tid, result, epoch) => tx(s => finish(s, tid, result, epoch)),
         requestStop: tid => tx(s => { const t = get(s.turns, tid); if (!terminal(t) && !t.cancelRequested) { t.cancelRequested = true; event(s, t.conversationId, 'turn.phase', { status: 'stopping' }, tid); } return t; }),
         recoverInterrupted: () => tx(s => { const recovered = []; for (const t of Object.values(s.turns)) if (!terminal(t)) recovered.push(finish(s, t.id, { status: 'interrupted' }, t.attemptEpoch, true)); return recovered; }),
@@ -574,7 +645,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             event(s, job.conversationId, 'job.updated', { id: jid, status: 'completed' });
             return { ...job.commitResult, replayed: false };
         }),
-        createJob: input => tx(s => { conv(s, input.conversationId); const fingerprint = canonicalJson([input.conversationId, input.kind, input.dependencies]); const old = Object.values(s.jobs).find(j => j.fingerprint === fingerprint); if (old) return old; const j = { ...copy(input), id: id(), fingerprint, status: 'pending', attempts: 0 }; s.jobs[j.id] = j; event(s, j.conversationId, 'job.updated', { id: j.id, status: j.status }); return j; }),
+        createJob: input => tx(s => { requireConvMeta(s, input.conversationId); const fingerprint = canonicalJson([input.conversationId, input.kind, input.dependencies]); const old = Object.values(s.jobs).find(j => j.fingerprint === fingerprint); if (old) return old; const j = { ...copy(input), id: id(), fingerprint, status: 'pending', attempts: 0 }; s.jobs[j.id] = j; event(s, j.conversationId, 'job.updated', { id: j.id, status: j.status }); return j; }),
         listJobs: cid => Object.values(read().jobs).filter(j => !cid || j.conversationId === cid),
         updateJob: (jid, patch) => tx(s => {
             const j = get(s.jobs, jid);
@@ -603,9 +674,9 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return { ...r, replayed: false };
         }),
         getTool: rid => redact(get(read().tools, rid)),
-        listTools: cid => { const s = read(); conv(s, cid); return redact(s[UNIT].values('tools', cid)); },
+        listTools: cid => { const s = read(); requireConvMeta(s, cid); return redact(s[UNIT].values('tools', cid)); },
         saveTrace: input => tx(s => {
-            conv(s, input.conversationId);
+            requireConvMeta(s, input.conversationId);
             invariant(input.events === undefined || Array.isArray(input.events) && input.events.every(e => e && typeof e === 'object' && !Array.isArray(e)), 'invalid-trace', 'Trace events must be an array of objects');
             const traceId = input.id ?? id();
             invariant(typeof traceId === 'string' && traceId && !['__proto__', 'constructor', 'prototype'].includes(traceId), 'invalid-trace', 'Invalid trace ID');
@@ -635,7 +706,7 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
             return { pruned: records.length };
         }),
         getMessageHistory: (cid, mid) => {
-            const s = read(); conv(s, cid); const m = get(s.messages, mid);
+            const s = read(); requireConvMeta(s, cid); const m = get(s.messages, mid);
             invariant(m.conversationId === cid, 'not-found', 'Message not found', 404);
             return { messageId: m.id, conversationId: m.conversationId, deletedAt: m.deletedAt ?? null, versions: copy(m.versions) };
         },

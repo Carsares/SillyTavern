@@ -99,7 +99,12 @@ test('optional standalone entrypoint: init, routes, request security, old API re
         assert.equal((await request(port, '/modern/conversation/')).status, 200);
         const health = await request(port, '/health');
         assert.equal(health.status, 200);
-        assert.deepEqual(health.json(), { status: 'ok', schemaVersion: 1 });
+        const healthBody = health.json();
+        assert.equal(healthBody.status, 'ok');
+        assert.equal(healthBody.schemaVersion, 1);
+        assert.equal(typeof healthBody.rssMb, 'number');
+        assert.equal(typeof healthBody.heapUsedMb, 'number');
+        assert.equal(typeof healthBody.sqliteWalMb, 'number');
         assert.equal(health.headers['x-content-type-options'], 'nosniff');
         assert.match(health.headers['content-security-policy'], /frame-ancestors 'none'/);
         assert.deepEqual((await request(port, '/api/conversation/v1/resources')).json(), []);

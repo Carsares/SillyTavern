@@ -1,6 +1,8 @@
 /** New conversation protocol. This module is shared with the browser. */
 export const SCHEMA_VERSION = 1;
 export const BACKUP_MAX_BYTES = 256 * 1024 * 1024;
+export const WRITING_MAX_BYTES = 16 * 1024 * 1024;
+export const WRITING_WARN_BYTES = 12 * 1024 * 1024;
 export const API_BASE = '/api/conversation/v1';
 export const TURN_TYPES = Object.freeze(['send', 'regenerate', 'continue', 'impersonate', 'auxiliary', 'group']);
 export const WRITING_TASK_KINDS = Object.freeze(['direct', 'compose', 'review', 'revise', 'polish', 'summarize', 'extract', 'rewrite', 'plan', 'research', 'starter']);

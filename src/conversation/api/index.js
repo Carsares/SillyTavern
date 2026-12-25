@@ -85,7 +85,7 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
         res.json((resources ?? store).updateResource(req.params.id, req.body));
     }));
     router.delete('/resources/:id', wrap((req, res) => res.json(store.deleteResource(req.params.id, requireRevision(req.body.expectedRevision, 'expectedRevision')))));
-    router.get('/conversations', wrap((req, res) => res.json(store.listConversations())));
+    router.get('/conversations', wrap((req, res) => res.json(req.query.view === 'summary' ? store.listConversationSummaries() : store.listConversations())));
     router.post('/conversations', wrap((req, res) => res.status(201).json(store.createConversation({ title: req.body.title ?? '新对话', settings: req.body.settings ?? {}, resourceRefs: req.body.resourceRefs ?? [] }))));
     router.get('/conversations/:id', wrap((req, res) => res.json(store.getConversation(req.params.id))));
     router.delete('/conversations/:id', wrap((req, res) => res.json(store.deleteConversation(req.params.id, requireRevision(req.body.expectedContentRevision)))));
@@ -129,32 +129,59 @@ export function createRouter({ store, runtime, capabilities, maintenance, resour
         const cid = req.params.id;
         let cursor = Number(req.query.after ?? req.get('Last-Event-ID') ?? 0);
         invariant(Number.isSafeInteger(cursor) && cursor >= 0, 'invalid-cursor', 'Event cursor must be nonnegative');
-        store.getConversation(cid);
-        const initial = store.events(cid, 0);
-        invariant(cursor <= (initial.at(-1)?.seq ?? 0), 'cursor-expired', 'Reload the conversation snapshot', 409);
+        const headSeq = store.latestSeq(cid);
+        invariant(cursor <= headSeq, 'cursor-expired', 'Reload the conversation snapshot', 409);
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
         res.flushHeaders();
         let ended = false;
         let draining = false;
-        const pump = () => {
-            if (ended || draining) return;
-            try {
-                for (const event of store.events(cid, cursor)) {
-                    cursor = event.seq;
-                    if (!res.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`)) {
-                        draining = true;
-                        res.once('drain', () => { draining = false; pump(); });
-                        break;
-                    }
-                }
-            } catch { res.end(); }
+        let backfilling = true;
+        const queue = [];
+        const emit = event => {
+            if (ended || event.seq <= cursor) return true;
+            cursor = event.seq;
+            if (!res.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`)) {
+                draining = true;
+                res.once('drain', () => { draining = false; flushQueue(); });
+                return false;
+            }
+            return true;
         };
-        const interval = setInterval(pump, 200);
+        const flushQueue = () => {
+            if (ended || draining || backfilling) return;
+            while (queue.length) {
+                const next = queue.shift();
+                if (!emit(next)) return;
+            }
+        };
+        const unsubscribe = store.subscribe(event => {
+            if (ended || event.conversationId !== cid) return;
+            if (backfilling || draining || queue.length) {
+                queue.push(event);
+                return;
+            }
+            emit(event);
+        });
         const heartbeat = setInterval(() => { if (!ended && !draining) res.write(': heartbeat\n\n'); }, 15000);
-        const cleanup = () => { ended = true; clearInterval(interval); clearInterval(heartbeat); };
+        heartbeat.unref?.();
+        const cleanup = () => {
+            if (ended) return;
+            ended = true;
+            queue.length = 0;
+            unsubscribe();
+            clearInterval(heartbeat);
+        };
         res.on('close', cleanup);
         res.on('finish', cleanup);
-        pump();
+        try {
+            const backlog = store.events(cid, cursor);
+            if (backlog.length) queue.unshift(...backlog);
+            backfilling = false;
+            flushQueue();
+        } catch {
+            cleanup();
+            res.end();
+        }
     }));
     if (attachments) {
         router.post('/attachments', wrap(async (req, res) => res.status(201).json(await attachments.save(req.body))));

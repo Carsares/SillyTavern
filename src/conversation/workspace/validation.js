@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
+import { ProtocolError, WRITING_MAX_BYTES } from '../../../public/shared/conversation/schemas/index.js';
 import { WRITING_TASK_TIERS } from '../../../public/shared/conversation/writing-tiers.js';
 import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
 import { isLegacyChapterTitle, isLegacyThread, isLegacyVoice, validChapterTitle, validThread, validVoice } from '../../../public/shared/conversation/writing-voice.js';
@@ -283,7 +283,22 @@ export function checkWriting(writing, { creating = false, characters = [], books
     }
 }
 
+function checkWritingSizeLimit(writing, previous) {
+    if (!object(writing)) return;
+    const nextBytes = Buffer.byteLength(JSON.stringify(writing), 'utf8');
+    if (nextBytes <= WRITING_MAX_BYTES) return;
+    const prevBytes = object(previous) ? Buffer.byteLength(JSON.stringify(previous), 'utf8') : 0;
+    if (prevBytes > WRITING_MAX_BYTES && nextBytes <= prevBytes) return;
+    throw new ProtocolError(
+        'writing-size-limit',
+        '作品体积超过 16 MiB 上限，请先清理冗余版本、分支或检查点后再保存。',
+        413,
+        { bytes: nextBytes, maxBytes: WRITING_MAX_BYTES },
+    );
+}
+
 export function checkStoredWriting(settings, lookup, previous) {
+    checkWritingSizeLimit(settings.writing, previous);
     const characters = writingCharacters(settings, lookup);
     check(settings.worldbookIds === undefined || Array.isArray(settings.worldbookIds), 'writing.sources');
     const books = (settings.worldbookIds ?? []).map(lookup);

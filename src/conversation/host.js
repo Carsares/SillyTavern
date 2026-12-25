@@ -50,6 +50,13 @@ export function createConversationHost({ createServices = createConversationServ
     };
     return {
         middleware,
+        walSizeBytes() {
+            let total = 0;
+            for (const { services } of users.values()) {
+                if (typeof services?.store?.walSizeBytes === 'function') total += services.store.walSizeBytes();
+            }
+            return total;
+        },
         async withUserDataChange(root, change) {
             const resolvedRoot = path.resolve(root);
             const directory = path.join(resolvedRoot, 'conversation-v1');

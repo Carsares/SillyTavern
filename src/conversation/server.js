@@ -7,6 +7,8 @@ import { createConversationServices } from './composition/index.js';
 import { createRouter } from './api/index.js';
 import { requireNewDirectory } from './composition/helpers.js';
 
+const bytesToMb = bytes => Math.round((Number(bytes) || 0) / (1024 * 1024) * 10) / 10;
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const digest = value => createHash('sha256').update(String(value)).digest();
 const equal = (left, right) => timingSafeEqual(digest(left), digest(right));
@@ -81,7 +83,17 @@ export async function createApplication({ directory = path.join(root, 'data/defa
         app.disable('x-powered-by');
         app.use(createSecurityMiddleware({ allowedHosts, password, csrf }));
         app.get('/csrf-token', (_req, res) => res.set('Cache-Control', 'no-store').json({ token: csrf }));
-        app.get('/health', (_req, res) => res.json({ status: 'ok', schemaVersion: 1 }));
+        app.get('/health', (_req, res) => {
+            const mem = process.memoryUsage();
+            const walBytes = typeof services?.store?.walSizeBytes === 'function' ? services.store.walSizeBytes() : 0;
+            res.json({
+                status: 'ok',
+                schemaVersion: 1,
+                rssMb: bytesToMb(mem.rss),
+                heapUsedMb: bytesToMb(mem.heapUsed),
+                sqliteWalMb: bytesToMb(walBytes),
+            });
+        });
         app.use('/api/conversation/v1', (dependencies.createRouter ?? createRouter)(services));
         app.get('/', (_req, res) => res.redirect('/modern/conversation/'));
         app.use('/modern/conversation', expressFactory.static(path.join(root, 'public/modern/conversation'), { index: 'index.html', etag: true }));
