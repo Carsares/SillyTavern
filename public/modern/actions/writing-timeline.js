@@ -33,7 +33,7 @@ const reservedFields = new Set([
     'version', 'sources', 'timeline', 'id', 'workId', 'conversationId', 'title', 'identity',
     'characterId', 'characterIds', 'groupId', 'worldbookIds', 'persona', 'personaId',
     'model', 'models', 'modelId', 'connection', 'connectionId', 'useWorkspaceConnection',
-    'workflow', 'workflows', 'tiers', 'voice', '__proto__', 'prototype', 'constructor',
+    'workflow', 'workflows', 'tiers', 'voice', 'taste', '__proto__', 'prototype', 'constructor',
 ]);
 
 // 旧作品可补齐缺失的普通扩展。身份、模型和自动化配置必须由本地稿决定。

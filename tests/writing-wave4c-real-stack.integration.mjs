@@ -1,0 +1,936 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { write as writeCard } from '../src/character-card-parser.js';
+import { buildPlaceholderAvatarPng } from '../src/conversation/workspace/bridge.js';
+import { DEFAULT_TASTE_PROFILE } from '../public/shared/conversation/writing-taste.js';
+import { startIsolatedServer } from './helpers/isolated-server.mjs';
+import { startOpenAiStubServer } from './helpers/openai-stub-server.mjs';
+
+const AGENT_API = '/api/conversation/v1';
+const SCHEMA_VERSION = 1;
+
+const SECRET_API_KEY = 'sk-wave4c-secret-sentinel-777888999';
+const TASTE_SENTINEL = 'TASTE_SENTINEL_WAVE4C_4444';
+const WB_SENTINEL = 'WB_SENTINEL_WAVE4C_9001';
+const SIDE_BRANCH_SENTINEL = 'SIDE_BRANCH_SENTINEL_WAVE4C_9002';
+const FACT_PUB_SENTINEL = 'FACT_PUB_SENTINEL_WAVE4C_1001';
+const FACT_PRIV_SENTINEL = 'FACT_PRIV_SENTINEL_WAVE4C_1002';
+const MEM_SENTINEL = 'MEM_SENTINEL_WAVE4C_2001';
+const PROGRESS_SENTINEL = 'PROGRESS_SENTINEL_WAVE4C_2002';
+const VOICE_ANCHOR_SENTINEL = 'VOICE_ANCHOR_SENTINEL_WAVE4C_3001';
+const VOICE_QUIRK_SENTINEL = 'VOICE_QUIRK_SENTINEL_WAVE4C_3002';
+const SCENE2_SENTINEL = 'SCENE2_SENTINEL_WAVE4C_5001';
+const MES_EXAMPLE_SENTINEL = 'MES_EXAMPLE_SENTINEL_WAVE4C_6001';
+const FIRST_MES_SENTINEL = 'FIRST_MES_SENTINEL_WAVE4C_6002';
+const FAKE_QUOTE_SENTINEL = 'FAKE_QUOTE_SENTINEL_WAVE4C_9999';
+const TRUNCATED_SENTINEL = 'TRUNCATED_UNVERIFIED_SENTINEL_8888';
+
+function makeCharacterPng(name, { description, personality, scenario = '', first_mes = '', mes_example = '' }) {
+    const basePng = buildPlaceholderAvatarPng();
+    const cardJson = JSON.stringify({
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name,
+            description,
+            personality,
+            scenario,
+            first_mes,
+            mes_example,
+            creator_notes: '',
+            system_prompt: '',
+            post_history_instructions: '',
+            alternate_greetings: [],
+            tags: [],
+            creator: 'wave4c-l1',
+            character_version: '1.0',
+            extensions: {},
+        },
+    });
+    return writeCard(basePng, cardJson);
+}
+
+async function importCharacterPng(client, filename, buffer) {
+    const form = new FormData();
+    form.set('avatar', new File([buffer], filename, { type: 'image/png' }));
+    form.set('file_type', 'png');
+    const res = await client.postMultipart('/api/characters/import', form);
+    assert.equal(res.status, 200, `importCharacterPng(${filename}) HTTP ${res.status}: ${res.text}`);
+    return `${res.data.file_name}.png`;
+}
+
+async function importWorldbookJson(client, name, worldbookObj) {
+    const form = new FormData();
+    form.set('avatar', new File([JSON.stringify(worldbookObj)], `${name}.json`, { type: 'application/json' }));
+    form.set('overwrite', 'true');
+    const res = await client.postMultipart('/api/worldinfo/import', form);
+    assert.equal(res.status, 200, `importWorldbookJson(${name}) HTTP ${res.status}: ${res.text}`);
+    return res.data.name;
+}
+
+async function pollTurn(client, turnId, timeoutMs = 20_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const res = await client.get(`${AGENT_API}/turns/${encodeURIComponent(turnId)}`);
+        assert.equal(res.status, 200, `GET /turns/${turnId} failed: ${res.text}`);
+        if (['completed', 'failed', 'stopped', 'interrupted'].includes(res.data?.status)) {
+            return res.data;
+        }
+        await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    throw new Error(`Turn ${turnId} did not reach terminal state within ${timeoutMs}ms`);
+}
+
+function wireTextOf(reqRecord) {
+    return JSON.stringify(reqRecord?.body?.messages ?? reqRecord?.body ?? '');
+}
+
+async function scanDirForSecret(dirPath, secret) {
+    const hits = [];
+    async function walk(current) {
+        let entries;
+        try {
+            entries = await fs.readdir(current, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const full = path.join(current, entry.name);
+            if (entry.isDirectory()) {
+                await walk(full);
+            } else if (entry.isFile()) {
+                if (full.endsWith('.sqlite') || full.endsWith('.sqlite-wal') || full.endsWith('.sqlite-shm') || full.endsWith('.db')) {
+                    continue;
+                }
+                try {
+                    const buf = await fs.readFile(full);
+                    if (buf.includes(Buffer.from(secret, 'utf8'))) hits.push(full);
+                } catch {
+                    // Ignore transient files.
+                }
+            }
+        }
+    }
+    await walk(dirPath);
+    return hits;
+}
+
+describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () => {
+    let server;
+    let stub;
+    let stub2;
+    let aliceAvatar;
+    let bobAvatar;
+    let bookName;
+    let stubConnectionId;
+    let stubConnectionRev;
+    let workId;
+    let actorAId;
+    let actorBId;
+    let scene1Id;
+    let scene2Id;
+    let currentRevision;
+    let collectedAuditPayloads = [];
+    let collectedExportJson = '';
+
+    const scene1Text = '雨夜码头雾气沉重，旧照相馆的门半掩着。';
+    const scene2Text = `${SCENE2_SENTINEL} 暗房红灯亮起，木匣里躺着一卷未冲洗的胶片。`;
+
+    async function saveWriting(nextWriting, expectedRevision = currentRevision, title = 'Wave4C 隔离测试作品') {
+        const res = await server.client.post(`${AGENT_API}/conversations/${workId}/commands`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'conversation.configure',
+            expectedContentRevision: expectedRevision,
+            title,
+            settings: { writing: nextWriting },
+        });
+        if (res.status === 200) {
+            currentRevision = res.data.conversation.contentRevision;
+        }
+        return res;
+    }
+
+    async function getWritingSnapshot() {
+        const res = await server.client.get(`${AGENT_API}/conversations/${workId}`);
+        assert.equal(res.status, 200, `GET conversation failed: ${res.text}`);
+        currentRevision = res.data.conversation.contentRevision;
+        return res.data;
+    }
+
+    async function setActiveScene(targetSceneId, patchFn = undefined) {
+        const snap = await getWritingSnapshot();
+        const next = structuredClone(snap.conversation.settings.writing);
+        next.activeSceneId = targetSceneId;
+        patchFn?.(next);
+        const res = await saveWriting(next);
+        assert.equal(res.status, 200, `setActiveScene failed: ${res.text}`);
+        return res.data.conversation.settings.writing;
+    }
+
+    async function runTurn({
+        kind,
+        sceneId,
+        actorId = undefined,
+        taste = undefined,
+        connectionId = undefined,
+        connectionRevision = undefined,
+        content = `执行 ${kind} 任务。`,
+        scenario = { mode: 'normal-sse', content: '确定性输出。' },
+    }) {
+        stub.clearQueue();
+        stub.clearRequests();
+        stub.enqueue(scenario);
+        const writingTask = {
+            kind,
+            sceneId,
+            ...(actorId !== undefined ? { actorId } : {}),
+            ...(taste !== undefined ? { taste } : {}),
+            ...(connectionId !== undefined ? { connectionId } : {}),
+            ...(connectionRevision !== undefined ? { connectionRevision } : {}),
+        };
+        const startRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content,
+            writingTask,
+        });
+        assert.equal(startRes.status, 202, `Start turn(${kind}) failed: HTTP ${startRes.status} ${startRes.text}`);
+        const finished = await pollTurn(server.client, startRes.data.turnId);
+        if (finished.writingContext) collectedAuditPayloads.push(JSON.stringify(finished.writingContext));
+        return {
+            turn: finished,
+            wireReq: stub.requests[0],
+            wireText: stub.requests[0] ? wireTextOf(stub.requests[0]) : '',
+            requestCount: stub.requests.length,
+        };
+    }
+
+    before(async () => {
+        stub = await startOpenAiStubServer({ models: ['stub-gpt'] });
+        stub2 = await startOpenAiStubServer({ models: ['stub-gpt'] });
+        server = await startIsolatedServer();
+
+        aliceAvatar = await importCharacterPng(server.client, 'linzhou-w4c.png', makeCharacterPng('林舟', {
+            description: '{{char}}常年守着旧照相馆暗房，\n   袖口总沾着淡淡显影液味。描述尾',
+            personality: '性格头：话少警惕，遇到可疑来客总先问「存根日期可还记得？」。',
+            scenario: '雨夜十点的霞飞路照相馆柜台。',
+            first_mes: `${FIRST_MES_SENTINEL} 你来取底片？`,
+            mes_example: `{{char}}: ${MES_EXAMPLE_SENTINEL} 绝不该外泄的台词示例`,
+        }));
+        bobAvatar = await importCharacterPng(server.client, 'shenyao-w4c.png', makeCharacterPng('沈遥', {
+            description: '{{char}}撑着黑油纸伞，衣领扣得一丝不苟。',
+            personality: '温言试探，善于观察细节与停顿。',
+            scenario: '袖中夹着一张编号模糊的旧收据。',
+            first_mes: `${FIRST_MES_SENTINEL} 掌柜还没打烊。`,
+            mes_example: `{{char}}: ${MES_EXAMPLE_SENTINEL} 另一段示例台词`,
+        }));
+        bookName = await importWorldbookJson(server.client, '波次四C世界书', {
+            entries: {
+                0: {
+                    uid: 0,
+                    key: ['照相馆', '暗房'],
+                    keysecondary: [],
+                    comment: 'W4CWorldbook',
+                    content: `${WB_SENTINEL} 霞飞路底片档案库秘录。`,
+                    constant: true,
+                    selective: false,
+                    order: 100,
+                    position: 0,
+                    disable: false,
+                },
+            },
+        });
+
+        const connRes = await server.client.post(`${AGENT_API}/resources`, {
+            schemaVersion: SCHEMA_VERSION,
+            kind: 'connection',
+            name: 'Wave4C L1 Stub Connection',
+            data: {
+                provider: 'openai-compatible',
+                executor: 'pi',
+                type: 'chat',
+                model: 'stub-gpt',
+                baseUrl: stub.baseUrl,
+                apiKey: SECRET_API_KEY,
+                contextWindow: 32768,
+                inputLimit: 32768,
+                outputLimit: 4096,
+                maxOutputTokens: 1024,
+                workingBudget: 24000,
+            },
+        });
+        assert.equal(connRes.status, 201, `Create connection failed: ${connRes.text}`);
+        assert.equal(connRes.text.includes(SECRET_API_KEY), false);
+        stubConnectionId = connRes.data.id;
+        stubConnectionRev = connRes.data.revision;
+
+        stub.clearRequests();
+        stub2.clearRequests();
+        scene1Id = `scene-${randomUUID().slice(0, 8)}`;
+        scene2Id = `scene-${randomUUID().slice(0, 8)}`;
+        const createRes = await server.client.post(`${AGENT_API}/workspace/writing/create`, {
+            schemaVersion: SCHEMA_VERSION,
+            title: 'Wave4C 隔离测试作品',
+            characterIds: [aliceAvatar, bobAvatar],
+            worldbookIds: [bookName],
+            connectionId: stubConnectionId,
+            writing: {
+                kind: 'original',
+                brief: '作者总纲：雨夜照相馆的交锋。',
+                scenes: [
+                    { id: scene1Id, title: '第一场·雨夜来客', text: scene1Text },
+                    { id: scene2Id, title: '第二场·暗房查档', text: scene2Text },
+                ],
+                activeSceneId: scene1Id,
+            },
+        });
+        assert.equal(createRes.status, 201, `Create work failed: ${createRes.text}`);
+        workId = createRes.data.conversationId;
+
+        const snap = await getWritingSnapshot();
+        const group = snap.resources.find(r => r.kind === 'group');
+        [actorAId, actorBId] = group.data.members;
+
+        const baseWriting = structuredClone(snap.conversation.settings.writing);
+        const nowIso = new Date().toISOString();
+        baseWriting.scenes[0].memory = { text: MEM_SENTINEL, sourceText: scene1Text, visibleTo: null };
+        baseWriting.scenes[0].progress = { rotation: 1, location: PROGRESS_SENTINEL, relationships: '试探', notes: '密档' };
+        baseWriting.research = {
+            strict: false,
+            publicBrief: '公开背景：雨夜霞飞路。',
+            aliases: [
+                { actorId: actorAId, label: '掌柜别名' },
+                { actorId: actorBId, label: '来客别名' },
+            ],
+            facts: [
+                {
+                    id: 'fact-pub', kind: 'canon', category: 'location',
+                    text: `${FACT_PUB_SENTINEL} 照相馆十点后锁门。`,
+                    source: '公开', quote: '', url: '', at: nowIso, fromSceneId: scene1Id, visibleTo: null, overrides: '',
+                },
+                {
+                    id: 'fact-priv', kind: 'canon', category: 'secret',
+                    text: `${FACT_PRIV_SENTINEL} 沈遥实为暗访记者。`,
+                    source: '密档', quote: '', url: '', at: nowIso, fromSceneId: scene1Id, visibleTo: [actorBId], overrides: '',
+                },
+            ],
+        };
+        baseWriting.voice = {
+            anchor: { text: `${VOICE_ANCHOR_SENTINEL} 句式短促克制。`, public: true },
+            quirks: [{ actorId: actorAId, text: `${VOICE_QUIRK_SENTINEL} 习惯先沉默半拍。` }],
+            allow: ['罢了'],
+        };
+        baseWriting.taste = {
+            enabled: true,
+            text: `${TASTE_SENTINEL}\n${DEFAULT_TASTE_PROFILE.slice(0, 600)}`,
+        };
+        baseWriting.timeline = {
+            id: 'main',
+            name: '主线',
+            branches: [{
+                id: 'side-1',
+                name: '旁支线',
+                at: nowIso,
+                data: {
+                    kind: baseWriting.kind,
+                    brief: `${SIDE_BRANCH_SENTINEL} 旁支总纲`,
+                    scenes: [{ id: scene1Id, title: '旁支场', text: `${SIDE_BRANCH_SENTINEL} 旁支正文` }],
+                    activeSceneId: scene1Id,
+                },
+            }],
+            checkpoints: [],
+        };
+
+        // Save, edit, toggle taste, read snapshot, export & preview import -> MUST trigger 0 model calls!
+        assert.equal((await saveWriting(baseWriting)).status, 200);
+        baseWriting.taste.enabled = false;
+        assert.equal((await saveWriting(baseWriting)).status, 200);
+        baseWriting.taste.enabled = true;
+        assert.equal((await saveWriting(baseWriting)).status, 200);
+        await getWritingSnapshot();
+        const expRes = await server.client.post(`${AGENT_API}/workspace/writing/export`, {
+            schemaVersion: SCHEMA_VERSION,
+            conversationId: workId,
+            expectedContentRevision: currentRevision,
+        });
+        assert.equal(expRes.status, 200);
+        collectedExportJson = expRes.text;
+        const impPreview = await server.client.post(`${AGENT_API}/workspace/writing/import`, {
+            schemaVersion: SCHEMA_VERSION,
+            bundle: expRes.data,
+            preview: true,
+        });
+        assert.equal(impPreview.status, 200);
+        assert.ok(impPreview.data.notices.some(n => n.includes('已导入个人口味标尺') && n.includes('默认停用')));
+
+        assert.equal(stub.requests.length, 0, 'Loading/editing/toggling taste and reading starter preview MUST make 0 model requests');
+        assert.equal(stub2.requests.length, 0);
+    });
+
+    after(async () => {
+        try {
+            if (server) {
+                const logs = server.getLogs();
+                const allText = [logs.stdout, logs.stderr, collectedExportJson, ...collectedAuditPayloads].join('\n');
+                assert.equal(allText.includes(SECRET_API_KEY), false, 'API key sentinel leaked!');
+                const leaked = await scanDirForSecret(server.tmpDir, SECRET_API_KEY);
+                assert.deepEqual(leaked, [], `Secret leaked into temp files: ${leaked.join(', ')}`);
+            }
+        } finally {
+            await server?.close();
+            await stub?.close();
+            await stub2?.close();
+        }
+    });
+
+    test('1. 全 11 类写作任务 × 非严格/严格模式哨兵隔离矩阵（taste 仅 review+taste:true；starter 零串味）', async () => {
+        const validStarterJson = JSON.stringify({
+            hooks: [{ angle: '悬疑', opening: '雨夜橱窗映出人影。', question: '来客为何深夜造访？' }],
+            beats: ['核对底片存根'],
+            quirks: [{ actorId: 'A1', rule: '暗房习惯', quote: '袖口总沾着淡淡显影液味。' }],
+        });
+
+        for (const strict of [false, true]) {
+            await setActiveScene(scene2Id, w => {
+                w.research.strict = strict;
+                w.taste.enabled = true;
+            });
+
+            // 10 non-starter kinds without taste:true -> ZERO TASTE_SENTINEL
+            for (const kind of ['direct', 'compose', 'review', 'revise', 'polish', 'rewrite', 'plan', 'extract', 'research', 'summarize']) {
+                const reply = kind === 'plan'
+                    ? '{"next":"人物1","action":"observe"}'
+                    : kind === 'review'
+                        ? '{"status":"pass","issues":[]}'
+                        : '测试正文。';
+                const res = await runTurn({
+                    kind,
+                    sceneId: scene2Id,
+                    content: `执行 ${kind} (strict=${strict})`,
+                    scenario: { mode: 'normal-sse', content: reply },
+                });
+                assert.equal(res.turn.status, 'completed', `${kind} strict=${strict} failed: ${JSON.stringify(res.turn.error)}`);
+                assert.equal(res.wireText.includes(TASTE_SENTINEL), false, `${kind} (strict=${strict}) leaked taste without opt-in`);
+                assert.equal(res.wireText.includes(SECRET_API_KEY), false);
+            }
+
+            // review with taste: true (narrator) -> MUST include TASTE_SENTINEL & writingContext source: 'taste'
+            const reviewWithTaste = await runTurn({
+                kind: 'review',
+                sceneId: scene2Id,
+                taste: true,
+                content: `执行带口味标尺的审稿 (strict=${strict})`,
+                scenario: { mode: 'normal-sse', content: '{"status":"pass","issues":[],"taste":[]}' },
+            });
+            assert.equal(reviewWithTaste.turn.status, 'completed');
+            assert.equal(reviewWithTaste.wireText.includes(TASTE_SENTINEL), true, `review+taste:true (strict=${strict}) missing taste sentinel`);
+            assert.ok(reviewWithTaste.turn.writingContext.messages.some(m => m.source === 'taste' && m.content.includes(TASTE_SENTINEL)));
+
+            // Switch to scene1 for starter in both strict & non-strict modes
+            await setActiveScene(scene1Id, w => {
+                w.research.strict = strict;
+                w.taste.enabled = true;
+            });
+            const starterRun = await runTurn({
+                kind: 'starter',
+                sceneId: scene1Id,
+                content: '请为作品首场生成起稿卡。',
+                scenario: { mode: 'normal-sse', content: validStarterJson },
+            });
+            assert.equal(starterRun.turn.status, 'completed', `starter (strict=${strict}) failed: ${JSON.stringify(starterRun.turn.error)}`);
+            assert.equal(starterRun.wireText.includes('A1'), true);
+            assert.equal(starterRun.wireText.includes('A2'), true);
+            assert.equal(starterRun.wireText.includes('林舟常年守着旧照相馆暗房'), true);
+
+            for (const forbidden of [
+                TASTE_SENTINEL,
+                WB_SENTINEL,
+                SIDE_BRANCH_SENTINEL,
+                FACT_PUB_SENTINEL,
+                FACT_PRIV_SENTINEL,
+                '掌柜别名',
+                '来客别名',
+                '公开背景：雨夜霞飞路',
+                MEM_SENTINEL,
+                PROGRESS_SENTINEL,
+                VOICE_ANCHOR_SENTINEL,
+                VOICE_QUIRK_SENTINEL,
+                SCENE2_SENTINEL,
+                MES_EXAMPLE_SENTINEL,
+                FIRST_MES_SENTINEL,
+                actorAId,
+                actorBId,
+                SECRET_API_KEY,
+            ]) {
+                assert.equal(starterRun.wireText.includes(forbidden), false, `starter (strict=${strict}) leaked: ${forbidden}`);
+            }
+        }
+    });
+
+    test('2. 门禁错误码：taste 参数非法 400、标尺未启用/缺失 409、starter 指定第二场 422（零上游调用）', async () => {
+        await setActiveScene(scene2Id, w => { w.taste.enabled = true; });
+        stub.clearRequests();
+
+        const postTurn = writingTask => server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '测试门禁。',
+            writingTask,
+        });
+
+        // 400 cases
+        for (const badTask of [
+            { kind: 'review', sceneId: scene2Id, actorId: actorAId, taste: true },
+            { kind: 'direct', sceneId: scene2Id, taste: true },
+            { kind: 'rewrite', sceneId: scene2Id, taste: true },
+            { kind: 'review', sceneId: scene2Id, taste: false },
+            { kind: 'starter', sceneId: scene1Id, taste: true },
+            { kind: 'starter', sceneId: scene1Id, actorId: actorAId },
+        ]) {
+            const res = await postTurn(badTask);
+            assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(badTask)}, got ${res.status}: ${res.text}`);
+        }
+
+        // starter targeting Scene 2 -> 422
+        const scene2Starter = await postTurn({ kind: 'starter', sceneId: scene2Id });
+        assert.equal(scene2Starter.status, 422, `Expected 422 for starter on Scene 2, got ${scene2Starter.status}: ${scene2Starter.text}`);
+
+        // taste: true when taste.enabled === false -> 409
+        await setActiveScene(scene2Id, w => { w.taste.enabled = false; });
+        const disabledRes = await postTurn({ kind: 'review', sceneId: scene2Id, taste: true });
+        assert.equal(disabledRes.status, 409, `Expected 409 for disabled taste, got ${disabledRes.status}: ${disabledRes.text}`);
+
+        // taste: true when taste missing -> 409
+        const snap = await getWritingSnapshot();
+        const savedTaste = structuredClone(snap.conversation.settings.writing.taste);
+        await setActiveScene(scene2Id, w => { delete w.taste; });
+        const missingRes = await postTurn({ kind: 'review', sceneId: scene2Id, taste: true });
+        assert.equal(missingRes.status, 409, `Expected 409 for missing taste, got ${missingRes.status}: ${missingRes.text}`);
+
+        // Restore taste
+        await setActiveScene(scene2Id, w => { w.taste = savedTaste; w.taste.enabled = true; });
+        assert.equal(stub.requests.length, 0, 'All rejected requests must trigger 0 stub requests');
+    });
+
+    test('3. 低预算优先裁剪 writing:taste，出站不含标尺且 writingContext.omitted 记录 { source: "taste", reason: "budget" }', async () => {
+        const snap = await getWritingSnapshot();
+        const origTaste = structuredClone(snap.conversation.settings.writing.taste);
+        await setActiveScene(scene2Id, w => {
+            w.research.strict = true;
+            w.taste = {
+                enabled: true,
+                text: `${TASTE_SENTINEL} ${'注重活人感与真实专业肌理，拒绝空洞套路与后期注水。'.repeat(60)}`,
+            };
+        });
+
+        try {
+            const tightConn = await server.client.post(`${AGENT_API}/resources`, {
+                schemaVersion: SCHEMA_VERSION,
+                kind: 'connection',
+                name: 'Wave4C Tight Budget Conn',
+                data: {
+                    provider: 'openai-compatible',
+                    executor: 'pi',
+                    type: 'chat',
+                    model: 'stub-gpt',
+                    baseUrl: stub.baseUrl,
+                    apiKey: SECRET_API_KEY,
+                    contextWindow: 8192,
+                    inputLimit: 8192,
+                    outputLimit: 512,
+                    maxOutputTokens: 256,
+                    workingBudget: 2400,
+                },
+            });
+            assert.equal(tightConn.status, 201);
+
+            const res = await runTurn({
+                kind: 'review',
+                sceneId: scene2Id,
+                taste: true,
+                connectionId: tightConn.data.id,
+                content: '请对当前场景进行简短审稿。',
+                scenario: { mode: 'normal-sse', content: '{"status":"pass","issues":[],"taste":[]}' },
+            });
+            assert.equal(res.turn.status, 'completed', `Tight budget review failed: ${JSON.stringify(res.turn.error)}`);
+            assert.equal(res.wireText.includes(TASTE_SENTINEL), false, 'Tight budget must omit writing:taste from wire payload');
+            assert.ok(
+                res.turn.writingContext.omitted.some(item => item.source === 'taste' && item.reason === 'budget'),
+                `Expected { source: "taste", reason: "budget" } in omitted, got: ${JSON.stringify(res.turn.writingContext.omitted)}`,
+            );
+            assert.ok(res.turn.writingContext.omittedSummary.budget.other >= 1);
+            assert.ok(res.turn.writingContext.omittedSummary.budget.total >= 1);
+        } finally {
+            await setActiveScene(scene2Id, w => {
+                w.research.strict = false;
+                w.taste = origTaste;
+            });
+        }
+    });
+
+    test('4. starter Option B 混合真假引文校验：保留真引文原卡切片，伪造引文与 mes_example 零泄露到 turn/GET/SSE', async () => {
+        await setActiveScene(scene1Id);
+
+        // Capture event cursor before starting turn
+        const beforeEvents = await server.client.eventsUntil(`${AGENT_API}/conversations/${workId}/events`, () => true).catch(() => []);
+        const afterSeq = beforeEvents.at(-1)?.seq ?? 0;
+
+        const mixedStarterOutput = JSON.stringify({
+            hooks: [
+                {
+                    angle: '物件切入',
+                    opening: '旧柜台上的煤油灯微微一跳，\n\t门外雨声把一张泛黄收据推到眼前。',
+                    question: '这张收据背后的底片究竟拍下了什么？',
+                },
+                {
+                    angle: '对话切入',
+                    opening: '「存根日期可还记得？」林舟头也不抬地问。',
+                    question: '来客能否答出正确的拍摄日期？',
+                },
+            ],
+            beats: [
+                '雨夜来客递出编号模糊的收据',
+                '林舟借核对日期试探对方虚实',
+                '暗房红灯下发现底片边角刻痕',
+            ],
+            quirks: [
+                // Real quote with collapsed whitespace (card has \n   ) -> exact original slice from description
+                { actorId: 'A1', rule: '暗房显影液习惯', quote: '林舟常年守着旧照相馆暗房， 袖口总沾着淡淡显影液味。' },
+                // Real quote from personality
+                { actorId: 'A1', rule: '核对日期口头禅', quote: '「存根日期可还记得？」' },
+                // Real quote from A2 scenario
+                { actorId: 'A2', rule: '关键随身物证', quote: '袖中夹着一张编号模糊的旧收据。' },
+                // Fabricated fake quote -> MUST be rejected & NEVER appear anywhere
+                { actorId: 'A1', rule: '编造武器', quote: `${FAKE_QUOTE_SENTINEL} 抽屉里藏着左轮手枪` },
+                // Wrong actor (A1 quote attributed to A2) -> rejected
+                { actorId: 'A2', rule: '错配引文', quote: '雨夜十点的霞飞路照相馆柜台。' },
+                // Cross-field concatenation (description tail + personality head) -> rejected
+                { actorId: 'A1', rule: '跨字段拼接', quote: '描述尾 性格头：话少警惕' },
+                // Quoting mes_example -> rejected (never sent and not in fields)
+                { actorId: 'A1', rule: '偷引示例台词', quote: `${MES_EXAMPLE_SENTINEL} 绝不该外泄的台词示例` },
+            ],
+        });
+
+        const res = await runTurn({
+            kind: 'starter',
+            sceneId: scene1Id,
+            content: '请结合首场与角色卡生成起稿卡。',
+            scenario: {
+                mode: 'think-tag-in-content',
+                reasoning: `思考中也包含 ${FAKE_QUOTE_SENTINEL}`,
+                content: mixedStarterOutput,
+            },
+        });
+
+        assert.equal(res.requestCount, 1);
+        assert.equal(res.turn.status, 'completed', `starter failed: ${JSON.stringify(res.turn.error)}`);
+        assert.equal(res.wireText.includes(MES_EXAMPLE_SENTINEL), false);
+
+        const sr = res.turn.starterResult;
+        assert.ok(sr, 'Expected turn.starterResult');
+        assert.equal(sr.version, 1);
+        assert.equal(sr.hooks.length, 2);
+        assert.equal(sr.beats.length, 3);
+        assert.equal(sr.quirks.length, 3);
+        assert.deepEqual(sr.rejected, { hooks: 0, beats: 0, quirks: 4 });
+
+        assert.deepEqual(sr.quirks[0], {
+            actorId: actorAId,
+            rule: '暗房显影液习惯',
+            quote: '林舟常年守着旧照相馆暗房，\n   袖口总沾着淡淡显影液味。',
+            field: 'description',
+        });
+        assert.equal(sr.quirks[1].field, 'personality');
+        assert.equal(sr.quirks[2].actorId, actorBId);
+        assert.equal(sr.quirks[2].field, 'scenario');
+
+        // Verify GET /turns/:id raw text & turn.content have ZERO fake/mes_example sentinels
+        const rawTurnRes = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(res.turn.id)}`);
+        assert.equal(rawTurnRes.status, 200);
+        assert.equal(rawTurnRes.text.includes(FAKE_QUOTE_SENTINEL), false, 'GET /turns/:id leaked FAKE_QUOTE_SENTINEL');
+        assert.equal(rawTurnRes.text.includes(MES_EXAMPLE_SENTINEL), false, 'GET /turns/:id leaked MES_EXAMPLE_SENTINEL');
+        assert.deepEqual(JSON.parse(rawTurnRes.data.content), sr);
+
+        // Verify SSE event stream had ZERO text.delta and ZERO fake/mes_example sentinels
+        const turnEvents = await server.client.eventsUntil(
+            `${AGENT_API}/conversations/${workId}/events?after=${afterSeq}`,
+            event => event.turnId === res.turn.id && event.type === 'turn.completed',
+        );
+        const forThisTurn = turnEvents.filter(e => e.turnId === res.turn.id);
+        assert.equal(forThisTurn.some(e => e.type === 'text.delta'), false, 'Option B: starter must NOT broadcast text.delta over SSE');
+        const sseJson = JSON.stringify(forThisTurn);
+        assert.equal(sseJson.includes(FAKE_QUOTE_SENTINEL), false, 'SSE stream leaked FAKE_QUOTE_SENTINEL');
+        assert.equal(sseJson.includes(MES_EXAMPLE_SENTINEL), false, 'SSE stream leaked MES_EXAMPLE_SENTINEL');
+    });
+
+    test('5. starter 失败路径（length 截断 / 非 JSON / 中止 / 超时）：仅 1 次请求、场景正文不变、零未校验文本落盘', async () => {
+        await setActiveScene(scene1Id);
+        const beforeText = (await getWritingSnapshot()).conversation.settings.writing.scenes[0].text;
+
+        // 5a. finishReason: 'length' -> failed without parsing partial JSON
+        const truncRun = await runTurn({
+            kind: 'starter',
+            sceneId: scene1Id,
+            content: '生成起稿卡（截断测试）',
+            scenario: {
+                mode: 'length-truncated',
+                content: `{"hooks":[{"angle":"角","opening":"${TRUNCATED_SENTINEL}","question":"q"}],"beats":[]`,
+            },
+        });
+        assert.equal(truncRun.requestCount, 1);
+        assert.equal(truncRun.turn.status, 'failed');
+        assert.equal(truncRun.turn.error?.code, 'starter-invalid');
+        assert.equal(truncRun.turn.content, '');
+        assert.equal(truncRun.turn.starterResult, undefined);
+        const truncGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(truncRun.turn.id)}`);
+        assert.equal(truncGet.text.includes(TRUNCATED_SENTINEL), false);
+
+        // 5b. Non-JSON output -> failed
+        const badJsonRun = await runTurn({
+            kind: 'starter',
+            sceneId: scene1Id,
+            content: '生成起稿卡（非 JSON 测试）',
+            scenario: {
+                mode: 'normal-sse',
+                content: `这不是 JSON，含未校验内容 ${TRUNCATED_SENTINEL}`,
+            },
+        });
+        assert.equal(badJsonRun.requestCount, 1);
+        assert.equal(badJsonRun.turn.status, 'failed');
+        assert.equal(badJsonRun.turn.error?.code, 'starter-invalid');
+        assert.equal(badJsonRun.turn.content, '');
+        assert.equal(badJsonRun.turn.starterResult, undefined);
+        const badJsonGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(badJsonRun.turn.id)}`);
+        assert.equal(badJsonGet.text.includes(TRUNCATED_SENTINEL), false);
+
+        // 5c. Aborted via POST /turns/:id/stop while delayed
+        stub.clearQueue();
+        stub.clearRequests();
+        stub.enqueue({ mode: 'delay', delayMs: 5000, nextMode: 'normal-sse', content: TRUNCATED_SENTINEL });
+        const abortStart = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '生成起稿卡（中止测试）',
+            writingTask: { kind: 'starter', sceneId: scene1Id },
+        });
+        assert.equal(abortStart.status, 202);
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const stopRes = await server.client.post(`${AGENT_API}/turns/${encodeURIComponent(abortStart.data.turnId)}/stop`, {
+            schemaVersion: SCHEMA_VERSION,
+        });
+        assert.equal(stopRes.status, 200);
+        const abortedTurn = await pollTurn(server.client, abortStart.data.turnId);
+        assert.equal(abortedTurn.status, 'stopped');
+        assert.equal(abortedTurn.content, '');
+        assert.equal(abortedTurn.starterResult, undefined);
+        assert.ok(stub.requests.length <= 1);
+
+        // 5d. Timeout via short connection timeoutMs
+        const shortTimeoutConn = await server.client.post(`${AGENT_API}/resources`, {
+            schemaVersion: SCHEMA_VERSION,
+            kind: 'connection',
+            name: 'Wave4C Short Timeout Conn',
+            data: {
+                provider: 'openai-compatible',
+                executor: 'pi',
+                type: 'chat',
+                model: 'stub-gpt',
+                baseUrl: stub.baseUrl,
+                apiKey: SECRET_API_KEY,
+                contextWindow: 16384,
+                inputLimit: 16384,
+                outputLimit: 2048,
+                maxOutputTokens: 512,
+                workingBudget: 12000,
+                timeoutMs: 400,
+                maxRetries: 0,
+            },
+        });
+        assert.equal(shortTimeoutConn.status, 201);
+        const timeoutRun = await runTurn({
+            kind: 'starter',
+            sceneId: scene1Id,
+            connectionId: shortTimeoutConn.data.id,
+            content: '生成起稿卡（超时测试）',
+            scenario: { mode: 'delay', delayMs: 3000, nextMode: 'normal-sse', content: TRUNCATED_SENTINEL },
+        });
+        assert.equal(timeoutRun.requestCount, 1);
+        assert.equal(timeoutRun.turn.status, 'failed');
+        assert.equal(timeoutRun.turn.content, '');
+        assert.equal(timeoutRun.turn.starterResult, undefined);
+
+        // Scene text untouched across all 4 failures
+        const afterText = (await getWritingSnapshot()).conversation.settings.writing.scenes[0].text;
+        assert.equal(afterText, beforeText);
+    });
+
+    test('6. 连接缺失/已删除或 connectionRevision 变化 -> 对两个 Stub 均发送 0 请求', async () => {
+        await setActiveScene(scene1Id);
+        const tempConn = await server.client.post(`${AGENT_API}/resources`, {
+            schemaVersion: SCHEMA_VERSION,
+            kind: 'connection',
+            name: 'Wave4C Temp Conn on Stub2',
+            data: {
+                provider: 'openai-compatible',
+                executor: 'pi',
+                type: 'chat',
+                model: 'stub-gpt',
+                baseUrl: stub2.baseUrl,
+                apiKey: SECRET_API_KEY,
+                contextWindow: 16384,
+                inputLimit: 16384,
+                outputLimit: 2048,
+                maxOutputTokens: 512,
+                workingBudget: 12000,
+            },
+        });
+        assert.equal(tempConn.status, 201);
+        const tempConnId = tempConn.data.id;
+        const tempConnRev1 = tempConn.data.revision;
+
+        // Update tempConn to bump revision to 2
+        const updated = await server.client.patch(`${AGENT_API}/resources/${tempConnId}`, {
+            schemaVersion: SCHEMA_VERSION,
+            expectedRevision: tempConnRev1,
+            name: 'Wave4C Temp Conn v2',
+            data: {
+                provider: 'openai-compatible',
+                executor: 'pi',
+                type: 'chat',
+                model: 'stub-gpt',
+                baseUrl: stub2.baseUrl,
+                contextWindow: 16384,
+                inputLimit: 16384,
+                outputLimit: 2048,
+                maxOutputTokens: 512,
+                workingBudget: 12000,
+            },
+        });
+        assert.equal(updated.status, 200);
+        const tempConnRev2 = updated.data.revision;
+        assert.notEqual(tempConnRev2, tempConnRev1);
+
+        stub.clearRequests();
+        stub2.clearRequests();
+
+        // Stale connectionRevision -> 409, 0 requests to either stub
+        const staleRevRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '测试过时连接版本',
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId, connectionRevision: tempConnRev1 },
+        });
+        assert.equal(staleRevRes.status, 409, `Expected 409 for stale connectionRevision, got ${staleRevRes.status}: ${staleRevRes.text}`);
+
+        // Delete tempConn -> 422, 0 requests to either stub
+        const delRes = await server.client.request('DELETE', `${AGENT_API}/resources/${tempConnId}`, {
+            body: {
+                schemaVersion: SCHEMA_VERSION,
+                expectedRevision: tempConnRev2,
+            },
+        });
+        assert.equal(delRes.status, 200);
+
+        const deletedConnRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '测试已删除连接',
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId },
+        });
+        assert.equal(deletedConnRes.status, 422, `Expected 422 for deleted connection, got ${deletedConnRes.status}: ${deletedConnRes.text}`);
+
+        // Missing nonexistent connection -> 422, 0 requests
+        const missingConnRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '测试不存在连接',
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: 'nonexistent-conn-id' },
+        });
+        assert.equal(missingConnRes.status, 422);
+
+        // Stale revision on primary connection -> 409, 0 requests
+        const stalePrimaryRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '测试主连接版本不符',
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: stubConnectionId, connectionRevision: stubConnectionRev + 99 },
+        });
+        assert.equal(stalePrimaryRes.status, 409);
+
+        assert.equal(stub.requests.length, 0, 'Stub 1 must receive 0 requests');
+        assert.equal(stub2.requests.length, 0, 'Stub 2 must receive 0 requests');
+    });
+
+    test('7. taste 并发保存 409 冲突保护 + 角色换绑保持 taste 完好无损', async () => {
+        const snap = await getWritingSnapshot();
+        const revA = snap.conversation.contentRevision;
+        const base = structuredClone(snap.conversation.settings.writing);
+
+        // Concurrent save A succeeds
+        const saveA = await saveWriting({
+            ...base,
+            taste: { enabled: true, text: `${TASTE_SENTINEL} 修订版本A` },
+        }, revA);
+        assert.equal(saveA.status, 200);
+
+        // Concurrent save B with stale revA fails with 409 and does NOT overwrite A
+        const saveB = await saveWriting({
+            ...base,
+            taste: { enabled: true, text: `${TASTE_SENTINEL} 修订版本B` },
+        }, revA);
+        assert.equal(saveB.status, 409, `Expected 409 for stale taste save, got ${saveB.status}: ${saveB.text}`);
+
+        const afterConflict = await getWritingSnapshot();
+        assert.deepEqual(afterConflict.conversation.settings.writing.taste, {
+            enabled: true,
+            text: `${TASTE_SENTINEL} 修订版本A`,
+        });
+
+        // Rebind characters (drop Actor B) -> taste must stay completely intact
+        const revBeforeRebind = afterConflict.conversation.contentRevision;
+        const previewRes = await server.client.post(`${AGENT_API}/workspace/writing/rebind`, {
+            schemaVersion: SCHEMA_VERSION,
+            conversationId: workId,
+            contentRevision: revBeforeRebind,
+            characterIds: [aliceAvatar],
+            worldbookIds: [bookName],
+            preview: true,
+        });
+        assert.equal(previewRes.status, 200, `Rebind preview failed: ${previewRes.text}`);
+
+        const commitRes = await server.client.post(`${AGENT_API}/workspace/writing/rebind`, {
+            schemaVersion: SCHEMA_VERSION,
+            conversationId: workId,
+            contentRevision: revBeforeRebind,
+            characterIds: [aliceAvatar],
+            worldbookIds: [bookName],
+            preview: false,
+            token: previewRes.data.token,
+        });
+        assert.equal(commitRes.status, 200, `Rebind commit failed: ${commitRes.text}`);
+        currentRevision = commitRes.data.conversation.contentRevision;
+
+        const afterRebind = await getWritingSnapshot();
+        assert.deepEqual(afterRebind.conversation.settings.writing.taste, {
+            enabled: true,
+            text: `${TASTE_SENTINEL} 修订版本A`,
+        });
+    });
+});

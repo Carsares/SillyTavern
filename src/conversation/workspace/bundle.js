@@ -1,5 +1,6 @@
 import { portableWorkflow, normalizeWorkflow } from '../../../public/shared/conversation/writing-workflow.js';
 import { portableVoice } from '../../../public/shared/conversation/writing-voice.js';
+import { portableTaste, tasteError } from '../../../public/shared/conversation/writing-taste.js';
 import { ProtocolError } from '../../../public/shared/conversation/schemas/index.js';
 import { validateResource } from '../resources/index.js';
 import { CARD_MATCH_FIELDS } from '../../../public/shared/conversation/world-info/index.js';
@@ -88,13 +89,16 @@ function lines(writing) {
 // including historical lines, even when a particular field is currently inactive.
 function checkPortable(writing, exporting, books) {
     fields(writing, ['version', 'kind', 'brief', 'sources', 'scenes', 'activeSceneId', 'worldInfo',
-        'research', 'review', 'timeline', 'workflow', 'voice'], 'writing');
+        'research', 'review', 'timeline', 'workflow', 'voice', 'taste'], 'writing');
     if (writing.voice !== undefined) {
         const { voice } = writing;
         fields(voice, ['anchor', 'quirks', 'allow'], 'writing.voice');
         fields(voice.anchor, ['text', 'public'], 'writing.voice.anchor');
         for (const quirk of voice.quirks) fields(quirk, ['actorId', 'text'], 'writing.voice.quirks');
         check(voice.allow.every(item => typeof item === 'string'), 'writing.voice.allow');
+    }
+    if (writing.taste !== undefined) {
+        check(!tasteError(writing.taste), 'writing.taste');
     }
     fields(writing.sources, ['characterIds', 'worldbookIds'], 'writing.sources');
     for (const key of ['characterIds', 'worldbookIds']) {
@@ -237,10 +241,11 @@ function portableLine(line) {
 }
 
 function portableWriting(writing) {
-    const { version, sources, timeline, workflow, voice } = writing;
+    const { version, sources, timeline, workflow, voice, taste } = writing;
     const result = { version, sources, ...portableLine(writing) };
     if (workflow) result.workflow = portableWorkflow(workflow);
     if (voice) result.voice = portableVoice(voice);
+    if (taste) result.taste = portableTaste(taste);
     if (timeline) {
         const project = ({ data, ...metadata }) => ({ ...metadata, data: portableLine(data) });
         result.timeline = { id: timeline.id, name: timeline.name, branches: timeline.branches.map(project), checkpoints: timeline.checkpoints.map(project) };
@@ -309,6 +314,10 @@ export function importWriting(store, body) {
     const { title, writing, characters, worldbooks } = bundle;
     if (writing.workflow?.skills.length || writing.workflow?.steps.length) notices.push('含自定义技能或流程文本指令，请阅读并确认可信后再导入。');
     if (writing.voice?.anchor.text || writing.voice?.quirks.length) notices.push('含作品文风样段或角色语癖指令，请阅读并确认可信后再导入。');
+    if (writing.taste) {
+        writing.taste = { ...portableTaste(writing.taste), enabled: false };
+        notices.push('已导入个人口味标尺，默认停用，请检查后再开启。');
+    }
     if (body.preview) return { title, scenes: writing.scenes.length, characters: characters.length, worldbooks: worldbooks.length, notices };
     const conversation = store.createConversationWithResources(add => {
         const actors = new Map(characters.map(({ id, name, data }) => [id, add({ kind: 'character', name, data }).id]));

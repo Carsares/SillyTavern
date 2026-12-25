@@ -3,6 +3,7 @@ import { ProtocolError } from '../../../public/shared/conversation/schemas/index
 import { WRITING_TASK_TIERS } from '../../../public/shared/conversation/writing-tiers.js';
 import { WRITING_KINDS, isLegacyWorkflow, workflowError } from '../../../public/shared/conversation/writing-workflow.js';
 import { isLegacyChapterTitle, isLegacyThread, isLegacyVoice, validChapterTitle, validThread, validVoice } from '../../../public/shared/conversation/writing-voice.js';
+import { isLegacyTaste, validTaste } from '../../../public/shared/conversation/writing-taste.js';
 import { FACT_CATEGORIES, reviewersError, validReviewChecks } from '../../../public/shared/conversation/writing-panel.js';
 
 export function unsupported(...fields) { throw new ProtocolError('workspace-unsupported', 'Selected workspace settings cannot be represented by this Agent adapter', 422, { fields }); }
@@ -231,6 +232,10 @@ export function checkWriting(writing, { creating = false, characters = [], books
     if (writing.voice !== undefined) {
         const unchanged = !portable && isLegacyVoice(writing.voice) && isDeepStrictEqual(writing.voice, previous?.voice);
         check(unchanged || validVoice(writing.voice, new Set(characters.map(card => card.id))), 'writing.voice');
+    }
+    if (writing.taste !== undefined) {
+        const unchanged = !portable && isLegacyTaste(writing.taste) && isDeepStrictEqual(writing.taste, previous?.taste);
+        check(unchanged || validTaste(writing.taste), 'writing.taste');
     }
     const entries = new Map();
     for (const book of books) {

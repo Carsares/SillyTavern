@@ -2,12 +2,12 @@ import { ProtocolError } from './schemas/index.js';
 
 export const WRITING_TASK_TIERS = Object.freeze({
     direct: 'primary', compose: 'primary', revise: 'primary', polish: 'primary', rewrite: 'primary',
-    plan: 'assistant', review: 'assistant', extract: 'assistant', research: 'assistant', summarize: 'assistant',
+    plan: 'assistant', review: 'assistant', extract: 'assistant', research: 'assistant', summarize: 'assistant', starter: 'assistant',
 });
 
 export const WRITING_TIER_LABELS = {
     direct: '推进', compose: '成篇', revise: '返修', polish: '润色', rewrite: '重写',
-    plan: '调度', review: '审稿', extract: '提取', research: '考据', summarize: '摘要',
+    plan: '调度', review: '审稿', extract: '提取', research: '考据', summarize: '摘要', starter: '起稿卡',
 };
 
 export function resolveWritingConnection({ settings, writing = settings.writing, kind, explicitConnectionId, stageOverride }) {

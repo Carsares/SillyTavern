@@ -5,6 +5,7 @@ import { visibleWritingText } from '../../../public/shared/conversation/writing-
 import { applyRegex } from '../../../public/shared/conversation/regex/index.js';
 import { prepareWritingTask, writingCandidate } from './writing.js';
 import { writingContext } from './writing-context.js';
+import { verifyStarter } from './writing-starter.js';
 
 function validConnectionTimeout(connection) {
     const value = connection?.timeoutMs;
@@ -184,6 +185,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 ?? snapshot.settings.toolLimits?.turnTimeoutMs
                 ?? snapshot.settings.turnTimeoutMs
                 ?? TOOL_LIMITS.turnTimeoutMs;
+            const isStarter = request.writingTask?.kind === 'starter';
             try {
                 result = await chosen.runTurn({
                     ...(calibratedModel ? { measureWritingText } : {}),
@@ -214,6 +216,8 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                         check();
                         // Writing clients consume stage metadata only. Never persist private reasoning in the writing event stream.
                         if (request.writingTask && event.type === 'reasoning.delta') return;
+                        // Option B: never persist or broadcast unverified starter deltas before server-side verification.
+                        if (isStarter && event.type === 'text.delta') return;
                         if (event.type === 'turn.stage') store.updateProgress(turn.id, event, turn.attemptEpoch);
                         else if (event.type === 'text.delta') store.appendDelta(turn.id, { text: event.text ?? '' }, turn.attemptEpoch);
                         else if (event.type === 'reasoning.delta') store.appendDelta(turn.id, { reasoning: event.text ?? '' }, turn.attemptEpoch);
@@ -221,11 +225,19 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                         trace?.record?.(traceId, event);
                     },
                 });
-                if (request.writingTask) result = { ...result, content: visibleWritingText(result.content) };
-                if (request.writingTask && result.finishReason === 'length') {
-                    invariant(result.content?.trim(), 'writing-truncated', '达到输出上限，正文被截断且没有可恢复的文字。', 502);
+                if (isStarter) {
+                    check();
+                    invariant(!['error', 'aborted'].includes(result.finishReason), 'model-failed', 'Model did not finish successfully', 502);
+                    invariant(result.finishReason !== 'length', 'starter-invalid', '起稿卡输出达到长度上限，未通过校验。', 502);
+                    const starterResult = verifyStarter(result.content, snapshot.starterCards ?? []);
+                    result = { ...result, content: JSON.stringify(starterResult), starterResult };
+                } else {
+                    if (request.writingTask) result = { ...result, content: visibleWritingText(result.content) };
+                    if (request.writingTask && result.finishReason === 'length') {
+                        invariant(result.content?.trim(), 'writing-truncated', '达到输出上限，正文被截断且没有可恢复的文字。', 502);
+                    }
+                    if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
                 }
-                if (request.writingTask) invariant(typeof result.content === 'string' && result.content.trim(), 'model-failed', '模型未返回有效文本', 502);
                 break;
             } catch (error) {
                 const failure = fatalError ?? tools?.fatalError?.(turn.id) ?? error;
@@ -249,6 +261,7 @@ export function createRuntime({ store, executor, compile, memory, retrieval, too
                 usage: result.usage,
                 writingContext: contextView,
                 ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
+                ...(result.starterResult !== undefined ? { starterResult: result.starterResult } : {}),
             };
             if (result.finishReason !== 'length' && ['direct', 'compose'].includes(request.writingTask.kind)) output.writingWorldInfo = writingCandidate(snapshot.settings, requestPlan.effects);
             return output;

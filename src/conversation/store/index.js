@@ -269,6 +269,9 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
         if (success && t.type === 'auxiliary' && t.request.writingTask && result.writingContext) {
             t.writingContext = redact(result.writingContext);
         }
+        if (success && t.type === 'auxiliary' && t.request.writingTask?.kind === 'starter' && result.starterResult) {
+            t.starterResult = copy(result.starterResult);
+        }
         Object.assign(t, redact({
             status: result.status,
             content,
