@@ -917,3 +917,137 @@ test('P1-02: writing-json 跨候选零 inString 污染、末尾截断失败闭�
         err => err.code === 'duplicate-key',
     );
 });
+
+test('R4 P1 / P2-1 / P2-2: 围栏早退、字符串裸换行嵌套抑制、match 选中项尾随残缺校验与性能回归', async () => {
+    const failObj = {
+        status: 'fail',
+        issues: [{ quote: '雨夜', evidence: '上文晴天', suggestion: '改晴天' }],
+    };
+
+    // P1 (a): Two fenced JSON blocks under preferLast: true -> MUST pick later `fail`, never early-return `pass`
+    const twoFences = [
+        '```json {"status":"pass","issues":[]} ```',
+        `\`\`\`json ${JSON.stringify(failObj)} \`\`\``,
+    ].join('\n');
+    assert.deepEqual(extractSingleJsonObject(twoFences, { preferLast: true }), failObj);
+    assert.deepEqual(readJson(twoFences), failObj);
+    const twoFencesReview = await runReview({
+        mode: 'review',
+        text: '雨夜街角，行人匆匆。',
+        context: '约束：前文交代今天是晴天。',
+        settings: newReviewSettings(),
+        generate: async () => twoFences,
+    });
+    assert.equal(twoFencesReview.report.status, 'fail');
+    assert.equal(twoFencesReview.report.issues.length, 1);
+    assert.equal(twoFencesReview.report.issues[0].quote, '雨夜');
+
+    // Preserve preferLast: false behavior on two fenced blocks
+    assert.deepEqual(extractSingleJsonObject(twoFences, { preferLast: false }), { status: 'pass', issues: [] });
+
+    // P1 (b) & (c): Fenced `pass` followed by unclosed fence OR lone `{` / `{   ` -> MUST fail closed (`invalid-json`)
+    for (const trailingAfterFence of [
+        '```json {"status":"pass","issues":[]} ```\n```json {"status":"fail","issues":[',
+        '```json {"status":"pass","issues":[]} ```\n{',
+        '```json {"status":"pass","issues":[]} ```\n{   ',
+        '```json {"status":"pass","issues":[]} ```\n```json\n{"status":"fail","issues":[\n```',
+    ]) {
+        assert.throws(
+            () => extractSingleJsonObject(trailingAfterFence, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            `Expected invalid-json for: ${JSON.stringify(trailingAfterFence)}`,
+        );
+        await assert.rejects(
+            () => runReview({
+                mode: 'review',
+                text: '雨夜街角，行人匆匆。',
+                context: '',
+                settings: newReviewSettings(),
+                generate: async () => trailingAfterFence,
+            }),
+            /JSON 格式错误/,
+        );
+    }
+
+    // P1 (d): Fenced `pass` followed by plain prose / non-JSON `{note}` / `{{char}}` / plain non-JSON fence -> STILL returns `pass`
+    for (const cleanAfterFence of [
+        '```json {"status":"pass","issues":[]} ```\n备注：无问题',
+        '```json {"status":"pass","issues":[]} ```\n备注：无硬伤，参考 {note} 与 {{char}}。',
+        '```json {"status":"pass","issues":[]} ```\n```text\n备注：无问题\n```',
+    ]) {
+        assert.deepEqual(
+            extractSingleJsonObject(cleanAfterFence, { preferLast: true }),
+            { status: 'pass', issues: [] },
+            cleanAfterFence,
+        );
+    }
+
+    // P2-1: Raw newline/CR inside string MUST NOT abort nested suppression (inner `pass` never promoted!)
+    for (const rawNewlineNested of [
+        '{"status":"fail","note":"a\nb","issues":[{"status":"pass","issues":[]}]}',
+        '{"status":"fail","note":"a\rb","issues":[{"status":"pass","issues":[]}]}',
+        '{"status":"fail","note":"a\nb","issues":[{"status":"pass","issues":[]}',
+    ]) {
+        assert.throws(
+            () => extractSingleJsonObject(rawNewlineNested, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            `Must suppress nested pass after raw newline in: ${JSON.stringify(rawNewlineNested)}`,
+        );
+        await assert.rejects(
+            () => runReview({
+                mode: 'review',
+                text: '雨夜街角，行人匆匆。',
+                context: '',
+                settings: newReviewSettings(),
+                generate: async () => rawNewlineNested,
+            }),
+            /JSON 格式错误/,
+        );
+    }
+
+    // P2-1 preservation: R2 broken-string recovery WITH and WITHOUT newline STILL recovers later `fail`
+    for (const brokenStringRecovery of [
+        `{"status":"pass","issues":[]} {"broken":"oops ... ${JSON.stringify(failObj)}`,
+        `{"status":"pass","issues":[]} {"broken":"oops\n${JSON.stringify(failObj)}`,
+    ]) {
+        assert.deepEqual(
+            extractSingleJsonObject(brokenStringRecovery, { preferLast: true }),
+            failObj,
+            brokenStringRecovery,
+        );
+    }
+
+    // P2-2: Trailing malformed position MUST compare against the `match`-selected object, not just `found.at(-1)`
+    const matchNext = obj => typeof obj.next === 'string';
+    assert.throws(
+        () => extractSingleJsonObject('{"next":"人物1"} {"next":"停笔","reason":"坏"引号"} {"x":1}', {
+            preferLast: true,
+            match: matchNext,
+        }),
+        err => err.code === 'invalid-json',
+    );
+    assert.throws(
+        () => extractSingleJsonObject('```json\n{"next":"人物1"}\n```\n{"next":"停笔","reason":"坏"引号"} {"x":1}', {
+            preferLast: true,
+            match: matchNext,
+        }),
+        err => err.code === 'invalid-json',
+    );
+    assert.deepEqual(
+        extractSingleJsonObject('{"next":"人物1"} {"x":1}', { preferLast: true, match: matchNext }),
+        { next: '人物1' },
+    );
+    assert.deepEqual(
+        extractSingleJsonObject('```json\n{"next":"人物1"}\n```\n{"x":1}', { preferLast: true, match: matchNext }),
+        { next: '人物1' },
+    );
+
+    // Performance check on fenced tail with 64k `{` (no `}` in tail)
+    const startTailDos = performance.now();
+    assert.throws(
+        () => extractSingleJsonObject('```json {"status":"pass","issues":[]} ```\n' + '{'.repeat(64000), { preferLast: true }),
+        err => err.code === 'invalid-json',
+    );
+    const tailDosMs = performance.now() - startTailDos;
+    assert.ok(tailDosMs < 50, `Expected <50ms for fenced tail 64k '{', got ${tailDosMs.toFixed(1)}ms`);
+});

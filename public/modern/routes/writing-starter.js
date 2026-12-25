@@ -13,6 +13,8 @@ import { freezeWritingRun, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writ
 import { readVoiceState, writeVoiceToWriting } from '../actions/writing-voice.js';
 import { renderStarterCardBody } from '../components/writing-starter.js';
 
+const STARTER_MISSING_RESOURCE_MESSAGE = '已绑定的角色或群组已被删除，请先在「资料」中重新绑定角色后再生成起稿卡。';
+
 /**
  * Controller for Module 2 One-Click Starter Card (`starter`) at the top of the Director tab.
  * Phases: 'idle' | 'loading-preview' | 'preview' | 'running' | 'unknown' | 'ready'.
@@ -78,6 +80,9 @@ export function createStarterCard({
 
     function sendBlockReason() {
         if (!work || !preview || !previewDraft || !previewFrozen) return '请重新打开预览。';
+        if (preview.hasMissingResources) {
+            return STARTER_MISSING_RESOURCE_MESSAGE;
+        }
         const lockMsg = locked();
         if (lockMsg) return lockMsg;
         if (view.conflict) return '请先处理版本冲突。';
@@ -288,10 +293,12 @@ export function createStarterCard({
         try {
             let characters = Array.isArray(target.characters) ? target.characters : [];
             let resourceRevisions = {};
+            let hasMissingResources = false;
             if (typeof api.starterSnapshot === 'function') {
                 const snap = await api.starterSnapshot(target.id);
                 if (gen !== previewGen || work !== target) return;
                 characters = snap.characters || [];
+                hasMissingResources = Boolean(snap.hasMissingResources);
                 target.characters = characters.map(({ id, name }) => ({ id, name }));
                 if (snap.resourceRevisions && typeof snap.resourceRevisions === 'object' && !Array.isArray(snap.resourceRevisions)) {
                     resourceRevisions = { ...snap.resourceRevisions };
@@ -311,10 +318,13 @@ export function createStarterCard({
                 ...baseFrozen,
                 resourceRevisions: Object.freeze({ ...resourceRevisions }),
             });
-            preview = buildStarterPreview(previewDraft, {
-                characters: previewCharacters,
-                connections: view.connections,
-            });
+            preview = {
+                ...buildStarterPreview(previewDraft, {
+                    characters: previewCharacters,
+                    connections: view.connections,
+                }),
+                hasMissingResources,
+            };
             phase = 'preview';
             render();
             stateChanged();

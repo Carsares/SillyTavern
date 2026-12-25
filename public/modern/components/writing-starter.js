@@ -25,14 +25,23 @@ export function renderStarterCardSlot() {
 }
 
 function renderPreviewBody({ preview, blockReason = '', notice = '', error = '' }) {
+    const missingWarning = preview.hasMissingResources
+        ? `<p class="writing-director-hint is-warning" data-starter-card="missing-resources" role="status">${
+            preview.characters.length
+                ? '部分已绑定的角色或群组已被删除，请先在「资料」中重新绑定角色。'
+                : '已绑定的角色或群组已被删除，无法读取角色卡摘要，请先在「资料」中重新绑定角色。'
+        }</p>`
+        : '';
     const charsHtml = preview.characters.length
-        ? `<ul class="writing-starter-card-list">${preview.characters.map(char => `
+        ? `${missingWarning}<ul class="writing-starter-card-list">${preview.characters.map(char => `
             <li>
                 <strong>${escapeHtml(char.ref)} · ${escapeHtml(char.name)}</strong>
                 <span class="writing-muted">描述 ${formatNumber(char.descriptionChars)} 字 · 性格 ${formatNumber(char.personalityChars)} 字 · 背景 ${formatNumber(char.scenarioChars)} 字</span>
                 ${char.snippet ? `<p class="writing-muted">${escapeHtml(char.snippet)}</p>` : ''}
             </li>`).join('')}</ul>`
-        : '<p class="writing-muted">当前未绑定角色（仅生成开头与节拍，口癖将为空）。</p>';
+        : (preview.hasMissingResources
+            ? missingWarning
+            : '<p class="writing-muted">当前未绑定角色（仅生成开头与节拍，口癖将为空）。</p>');
 
     return `
         <div class="writing-starter-card-box" data-starter-card="preview">
@@ -56,10 +65,11 @@ function renderPreviewBody({ preview, blockReason = '', notice = '', error = '' 
                 <strong>不发送的内容</strong>
                 <p class="writing-muted">${escapeHtml((preview.excluded || STARTER_EXCLUDED_ITEMS).join('、'))}</p>
             </div>
+            ${preview.hasMissingResources ? '' : `
             <details data-starter-card="frozen-details">
                 <summary>查看本次冻结发送文本</summary>
                 <pre class="writing-context-text" data-starter-card="frozen-content">${escapeHtml(preview.content)}</pre>
-            </details>
+            </details>`}
             ${notice ? `<p class="writing-muted" data-starter-card="status" role="status">${escapeHtml(notice)}</p>` : ''}
             ${blockReason ? `<p class="writing-director-hint is-warning" data-starter-card="block-reason" role="status">${escapeHtml(blockReason)}</p>` : ''}
             ${error ? `<div class="writing-error" data-starter-card="error" role="alert">${escapeHtml(error)}</div>` : ''}

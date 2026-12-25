@@ -1301,3 +1301,238 @@ test('P1-01 (R3): 删除绑定角色/群组返回 409 conflict 时设置 preview
     assert.equal(controller.phase, 'ready');
     assert.equal(work.writing.scenes[0].text, initialText);
 });
+
+test('P2-3 (R4): 绑定角色或群组被删除后点击重新预览直接阻断发送并提示去「资料」重绑（零 409 循环），纯 0 角色作品不受影响', async () => {
+    // 1. Deleted bound character -> re-preview flags hasMissingResources, disables confirm, zero /turns calls
+    {
+        const work = makeWork({
+            id: 'work-p23-deleted-char',
+            scene1Text: '',
+            contentRevision: 0,
+            connectionId: 'conn-primary',
+            characterIds: ['linzhou.png'],
+            characters: [{ id: 'char-a', name: '林舟' }],
+        });
+        let turnPosts = 0;
+        const realActions = createWritingActions({
+            apiFetch: async (url) => {
+                if (url.endsWith('/turns')) {
+                    turnPosts++;
+                    assert.fail('Missing bound resource must be blocked before calling /turns');
+                }
+                return {
+                    conversation: {
+                        id: work.id,
+                        title: work.title,
+                        contentRevision: work.contentRevision,
+                        activeTurnId: null,
+                        settings: {
+                            writing: work.writing,
+                            connectionId: work.connectionId,
+                            characterId: 'char-a',
+                            worldbookIds: [],
+                            worldInfo: { turnIndex: 0, state: {} },
+                        },
+                    },
+                    resources: [
+                        { id: 'char-a', kind: 'character', name: '林舟', revision: 1, missing: true, data: {} },
+                    ],
+                };
+            },
+        });
+
+        const snap = await realActions.starterSnapshot(work.id);
+        assert.equal(snap.hasMissingResources, true);
+        assert.deepEqual(snap.characters, []);
+
+        const panel = { hidden: true };
+        const body = { innerHTML: '' };
+        const view = {
+            draft: work,
+            connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+            dirty: false,
+            busy: '',
+            conflict: false,
+        };
+        const controller = createStarterCard({
+            find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+            api: realActions,
+            view,
+            replaceText: () => {},
+            changed: () => {},
+        });
+        controller.setWork(work);
+
+        await controller.handleAction('open');
+        assert.equal(controller.phase, 'preview');
+        assert.equal(body.innerHTML.includes('当前未绑定角色'), false);
+        assert.ok(body.innerHTML.includes('已绑定的角色或群组已被删除'));
+        assert.ok(body.innerHTML.includes('「资料」'));
+        assert.match(body.innerHTML, /data-starter-card-action="confirm"[^>]*disabled/);
+
+        await controller.handleAction('confirm');
+        assert.equal(turnPosts, 0);
+        assert.equal(controller.phase, 'preview');
+    }
+
+    // 2. Deleted bound group member -> also flags hasMissingResources & blocks confirm cleanly
+    {
+        const work = makeWork({
+            id: 'work-p23-deleted-member',
+            scene1Text: '',
+            contentRevision: 0,
+            connectionId: 'conn-primary',
+            characterIds: ['linzhou.png', 'shenyao.png'],
+            characters: [{ id: 'char-a', name: '林舟' }, { id: 'char-b', name: '沈遥' }],
+        });
+        let turnPosts = 0;
+        const realActions = createWritingActions({
+            apiFetch: async (url) => {
+                if (url.endsWith('/turns')) {
+                    turnPosts++;
+                    assert.fail('Missing group member must be blocked before calling /turns');
+                }
+                return {
+                    conversation: {
+                        id: work.id,
+                        title: work.title,
+                        contentRevision: work.contentRevision,
+                        activeTurnId: null,
+                        settings: {
+                            writing: work.writing,
+                            connectionId: work.connectionId,
+                            characterId: 'char-a',
+                            groupId: 'group-1',
+                            worldbookIds: [],
+                            worldInfo: { turnIndex: 0, state: {} },
+                        },
+                    },
+                    resources: [
+                        { id: 'group-1', kind: 'group', name: '群组', revision: 2, data: { members: ['char-a', 'char-b'] } },
+                        { id: 'char-a', kind: 'character', name: '林舟', revision: 1, data: { description: '描述', personality: '', scenario: '' } },
+                        { id: 'char-b', kind: 'character', name: '沈遥', revision: 1, missing: true, data: {} },
+                    ],
+                };
+            },
+        });
+
+        const snap = await realActions.starterSnapshot(work.id);
+        assert.equal(snap.hasMissingResources, true);
+        assert.equal(snap.characters.length, 1);
+
+        const panel = { hidden: true };
+        const body = { innerHTML: '' };
+        const view = {
+            draft: work,
+            connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+            dirty: false,
+            busy: '',
+            conflict: false,
+        };
+        const controller = createStarterCard({
+            find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+            api: realActions,
+            view,
+            replaceText: () => {},
+            changed: () => {},
+        });
+        controller.setWork(work);
+
+        await controller.handleAction('open');
+        assert.equal(controller.phase, 'preview');
+        assert.ok(body.innerHTML.includes('部分已绑定的角色或群组已被删除'));
+        assert.ok(body.innerHTML.includes('「资料」'));
+        assert.match(body.innerHTML, /data-starter-card-action="confirm"[^>]*disabled/);
+
+        await controller.handleAction('confirm');
+        assert.equal(turnPosts, 0);
+    }
+
+    // 3. Genuine 0-character work -> hasMissingResources is false, preview & send work cleanly!
+    {
+        const work = makeWork({
+            id: 'work-p23-zero-char',
+            scene1Text: '',
+            contentRevision: 0,
+            connectionId: 'conn-primary',
+            characterIds: [],
+            characters: [],
+        });
+        const sentTurns = [];
+        const realActions = createWritingActions({
+            apiFetch: async (url, opts) => {
+                if (url.endsWith('/turns')) {
+                    sentTurns.push(opts.body);
+                    return { turnId: 'turn-zero-ok', status: 'queued' };
+                }
+                if (url.includes('/turns/turn-zero-ok')) {
+                    return {
+                        id: 'turn-zero-ok',
+                        status: 'completed',
+                        content: '{}',
+                        starterResult: {
+                            version: 1,
+                            hooks: [{ angle: '无角色开场', opening: '空旷的站台亮起最后一盏灯。', question: '末班车为何停运？' }],
+                            beats: ['检票口传来广播'],
+                            quirks: [],
+                            rejected: { hooks: 0, beats: 0, quirks: 0 },
+                        },
+                    };
+                }
+                return {
+                    conversation: {
+                        id: work.id,
+                        title: work.title,
+                        contentRevision: work.contentRevision,
+                        activeTurnId: null,
+                        settings: {
+                            writing: work.writing,
+                            connectionId: work.connectionId,
+                            worldbookIds: [],
+                            worldInfo: { turnIndex: 0, state: {} },
+                        },
+                    },
+                    resources: [],
+                };
+            },
+        });
+
+        const snap = await realActions.starterSnapshot(work.id);
+        assert.equal(snap.hasMissingResources, false);
+        assert.deepEqual(snap.characters, []);
+        assert.deepEqual(snap.resourceRevisions, {});
+
+        const opened = await realActions.open(work.id);
+        work.baseline = opened.baseline;
+
+        const panel = { hidden: true };
+        const body = { innerHTML: '' };
+        const view = {
+            draft: work,
+            connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+            dirty: false,
+            busy: '',
+            conflict: false,
+        };
+        const controller = createStarterCard({
+            find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+            api: realActions,
+            view,
+            replaceText: () => {},
+            changed: () => {},
+        });
+        controller.setWork(work);
+
+        await controller.handleAction('open');
+        assert.equal(controller.phase, 'preview');
+        assert.ok(body.innerHTML.includes('当前未绑定角色'));
+        assert.equal(/data-starter-card-action="confirm"[^>]*disabled/.test(body.innerHTML), false);
+
+        await controller.handleAction('confirm');
+        assert.equal(sentTurns.length, 1);
+        assert.deepEqual(sentTurns[0].writingTask.resourceRevisions, {});
+        assert.equal(controller.phase, 'ready');
+        assert.ok(body.innerHTML.includes('空旷的站台亮起最后一盏灯。'));
+        assert.ok(body.innerHTML.includes('检票口传来广播'));
+    }
+});

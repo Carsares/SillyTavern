@@ -127,6 +127,7 @@ function findBalancedEnd(text, start, budget = null, nestedStarts = null) {
     let depth = 0;
     let inString = false;
     let escaped = false;
+    let hasRawNewline = false;
     for (let i = start; i < text.length; i++) {
         if (budget) {
             if (budget.steps <= 0) {
@@ -145,7 +146,9 @@ function findBalancedEnd(text, start, budget = null, nestedStarts = null) {
                 inString = false;
             } else if (ch === '\n' || ch === '\r') {
                 // RFC 8259 forbids unescaped line breaks inside JSON strings.
-                return -1;
+                // Mark invalid but continue scanning so nested `{` after the
+                // string closes are still recorded in `nestedStarts`.
+                hasRawNewline = true;
             }
             continue;
         }
@@ -156,7 +159,7 @@ function findBalancedEnd(text, start, budget = null, nestedStarts = null) {
             depth++;
         } else if (ch === '}') {
             depth--;
-            if (depth === 0) return i;
+            if (depth === 0) return hasRawNewline ? -1 : i;
         }
     }
     return -1;
@@ -212,13 +215,29 @@ function inspectJsonObjectStart(text, pos) {
  * nested `{` inside failed/unclosed outer JSON objects so an inner object is
  * never promoted to a standalone top-level result.
  * @param {string} text
- * @returns {{ found: Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>, budgetExceeded: boolean, hasTrailingMalformed: boolean }}
+ * @returns {{ found: Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>, budgetExceeded: boolean, hasTrailingMalformed: boolean, lastMalformedStart: number }}
  */
 function scanJsonObjects(text) {
     const len = text.length;
     const lastClose = text.lastIndexOf('}');
     if (lastClose < 0) {
-        return { found: [], budgetExceeded: false, hasTrailingMalformed: false };
+        let lastMalformedStart = -1;
+        for (let i = 0; i < len; i++) {
+            if (text.charCodeAt(i) !== 123) continue; // '{'
+            const startCheck = inspectJsonObjectStart(text, i);
+            if (!startCheck.ok) {
+                i = startCheck.next;
+                continue;
+            }
+            lastMalformedStart = i;
+            break;
+        }
+        return {
+            found: [],
+            budgetExceeded: false,
+            hasTrailingMalformed: lastMalformedStart >= 0,
+            lastMalformedStart,
+        };
     }
 
     const found = [];
@@ -287,8 +306,23 @@ function scanJsonObjects(text) {
     }
 
     const lastFound = found.length ? found[found.length - 1] : null;
-    const hasTrailingMalformed = lastFound !== null && lastFailedCandidateStart >= lastFound.end;
-    return { found, budgetExceeded: budget.exceeded, hasTrailingMalformed };
+    const hasTrailingMalformed = lastFound !== null
+        ? lastFailedCandidateStart >= lastFound.end
+        : lastFailedCandidateStart >= 0;
+    return {
+        found,
+        budgetExceeded: budget.exceeded,
+        hasTrailingMalformed,
+        lastMalformedStart: lastFailedCandidateStart,
+    };
+}
+
+function selectJsonCandidate(found, { preferLast, match }) {
+    const matched = match ? found.filter(item => match(item.value)) : found;
+    const hasMatch = matched.length > 0;
+    const chosen = hasMatch ? matched : found;
+    const selected = preferLast ? chosen[chosen.length - 1] : chosen[0];
+    return { selected, hasMatch };
 }
 
 /**
@@ -331,28 +365,77 @@ export function extractSingleJsonObject(raw, {
     const fenceRe = /```(json)?[ \t]*(?:\r?\n)?([\s\S]*?)[ \t]*```/gi;
     let fenceMatch;
     while ((fenceMatch = fenceRe.exec(cleaned)) !== null) {
-        fencedBlocks.push({ isJson: Boolean(fenceMatch[1]), body: fenceMatch[2].trim() });
+        fencedBlocks.push({
+            start: fenceMatch.index,
+            end: fenceMatch.index + fenceMatch[0].length,
+            isJson: Boolean(fenceMatch[1]),
+            body: fenceMatch[2].trim(),
+        });
     }
-    const orderedFences = [
-        ...fencedBlocks.filter(block => block.isJson),
-        ...fencedBlocks.filter(block => !block.isJson),
-    ];
-    for (const block of orderedFences) {
-        const { found, budgetExceeded, hasTrailingMalformed } = scanJsonObjects(block.body);
-        if (budgetExceeded) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
-        if (!found.length) continue;
-        if (preferLast && hasTrailingMalformed) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
-        const matched = match ? found.filter(item => match(item.value)) : found;
-        const chosen = matched.length ? matched : found;
-        return (preferLast ? chosen[chosen.length - 1] : chosen[0]).value;
+
+    if (!preferLast) {
+        const orderedFences = [
+            ...fencedBlocks.filter(block => block.isJson),
+            ...fencedBlocks.filter(block => !block.isJson),
+        ];
+        for (const block of orderedFences) {
+            const scan = scanJsonObjects(block.body);
+            if (scan.budgetExceeded) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+            if (!scan.found.length) continue;
+            const { selected } = selectJsonCandidate(scan.found, { preferLast: false, match });
+            return selected.value;
+        }
+    } else if (fencedBlocks.length) {
+        let chosenFence = null;
+        let chosenFenceHasMatch = false;
+        for (const block of fencedBlocks) {
+            const scan = scanJsonObjects(block.body);
+            if (scan.budgetExceeded) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+            if (!scan.found.length) continue;
+            const { selected, hasMatch } = selectJsonCandidate(scan.found, { preferLast: true, match });
+            if (!chosenFence || hasMatch || !chosenFenceHasMatch) {
+                chosenFence = { block, scan, selected };
+                chosenFenceHasMatch = hasMatch;
+            }
+        }
+        if (chosenFence) {
+            const { block, scan, selected } = chosenFence;
+            if (scan.lastMalformedStart >= selected.end) {
+                throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+            }
+            const tail = cleaned.slice(block.end);
+            if (tail) {
+                const tailScan = scanJsonObjects(tail);
+                if (tailScan.budgetExceeded) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+                if (tailScan.found.length) {
+                    const { selected: tailSelected, hasMatch: tailHasMatch } = selectJsonCandidate(tailScan.found, { preferLast: true, match });
+                    if (match && chosenFenceHasMatch && !tailHasMatch) {
+                        if (tailScan.lastMalformedStart >= 0) {
+                            throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+                        }
+                        return selected.value;
+                    }
+                    if (tailScan.lastMalformedStart >= tailSelected.end) {
+                        throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+                    }
+                    return tailSelected.value;
+                }
+                if (tailScan.lastMalformedStart >= 0) {
+                    throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+                }
+            }
+            return selected.value;
+        }
     }
 
     // 2. Fall back to balanced-brace scanning on the cleaned text.
-    const { found, budgetExceeded, hasTrailingMalformed } = scanJsonObjects(cleaned);
-    if (budgetExceeded || !found.length || (preferLast && hasTrailingMalformed)) {
+    const scan = scanJsonObjects(cleaned);
+    if (scan.budgetExceeded || !scan.found.length) {
         throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
     }
-    const matched = match ? found.filter(item => match(item.value)) : found;
-    const chosen = matched.length ? matched : found;
-    return (preferLast ? chosen[chosen.length - 1] : chosen[0]).value;
+    const { selected } = selectJsonCandidate(scan.found, { preferLast, match });
+    if (preferLast && scan.lastMalformedStart >= selected.end) {
+        throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+    }
+    return selected.value;
 }

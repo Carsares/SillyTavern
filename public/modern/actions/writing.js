@@ -1,5 +1,5 @@
 import { isLegacyWorkflow } from '../../shared/conversation/writing-workflow.js';
-import { SCHEMA_VERSION, canonicalJson, starterResourceRevisions } from '../../shared/conversation/schemas/index.js';
+import { SCHEMA_VERSION, canonicalJson, hasMissingStarterResource, starterResourceRevisions } from '../../shared/conversation/schemas/index.js';
 import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
 import { applyWritingSkills, validateWorkflow } from './writing-workflow.js';
@@ -207,7 +207,8 @@ export function createWritingActions({ apiFetch }) {
             }];
         });
         const resourceRevisions = starterResourceRevisions(snapshot.conversation.settings, resources);
-        return { work, characters: chars, resourceRevisions };
+        const hasMissingResources = hasMissingStarterResource(snapshot.conversation.settings, resources);
+        return { work, characters: chars, resourceRevisions, hasMissingResources };
     }
 
     // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
