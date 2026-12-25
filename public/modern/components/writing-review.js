@@ -218,20 +218,28 @@ export function renderCandidate(original, text) {
         </details>`;
 }
 
-export function renderReviewSummaryStrip(items) {
+export function renderReviewSummaryStrip(items, { sceneTitle = '', stale = false, sameScene = true } = {}) {
     if (!Array.isArray(items) || !items.length) return '';
+    const note = !sameScene
+        ? `所属场景：${sceneTitle || '未命名场景'}（已切换场景，定位不可用）`
+        : stale
+            ? `所属场景：${sceneTitle || '未命名场景'}（正文或资料已变动，定位不可用）`
+            : '仅定位当前正文，不自动改动';
     return `
         <div class="writing-review-summary-head">
             <strong>未处理审稿项（${formatNumber(items.length)}）</strong>
-            <span class="writing-muted">仅定位当前正文，不自动改动</span>
+            <span class="writing-muted">${escapeHtml(note)}</span>
         </div>
         <ul class="writing-review-summary-list">
-            ${items.map((item, idx) => `
+            ${items.map((item, idx) => {
+                const canLocate = item.locatable !== undefined ? item.locatable : Boolean(item.quote && sameScene && !stale);
+                return `
                 <li>
                     <span class="writing-review-summary-tag">${escapeHtml(item.tag)}</span>
                     <span class="writing-review-summary-quote">${escapeHtml(item.preview)}</span>
-                    ${item.quote ? `<button type="button" class="secondary-button compact-button" data-review-action="locate-quote" data-quote-index="${idx}">定位</button>` : ''}
-                </li>`).join('')}
+                    ${canLocate ? `<button type="button" class="secondary-button compact-button" data-review-action="locate-quote" data-quote-index="${idx}">定位</button>` : ''}
+                </li>`;
+            }).join('')}
         </ul>`;
 }
 

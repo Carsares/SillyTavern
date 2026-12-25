@@ -10,7 +10,7 @@ const sources = new Map([
     ['memory', '场景记忆'], ['draft', '正文与本次指令'], ['instruction', '生成指令'],
 ]);
 const roles = new Map([['system', '系统'], ['user', '用户'], ['assistant', '助手']]);
-const reasons = new Map([['budget', '超出上下文预算'], ['duplicate-source', '内容重复'], ['stale-source', '来源已过期']]);
+const reasons = new Map([['budget', '超出上下文预算'], ['duplicate-source', '内容重复'], ['stale-source', '来源已过期'], ['muted', '本次已静音']]);
 // 未知的新类型按原值显示，不丢信息。
 const label = (map, value) => map.get(value) || value || '未知';
 

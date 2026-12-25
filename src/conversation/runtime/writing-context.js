@@ -22,6 +22,7 @@ const source = blockCategory;
 export function summarizeOmissions(omitted) {
     const budget = { world: 0, memory: 0, other: 0, total: 0 };
     const nonBudget = { duplicateSource: 0, staleSource: 0, other: 0 };
+    let muted = 0;
     const reasons = new Map();
     for (const { id, reason } of omitted) {
         if (!reasons.has(id) || reasons.get(id) === 'budget') reasons.set(id, reason);
@@ -33,9 +34,12 @@ export function summarizeOmissions(omitted) {
             budget.total++;
         } else if (reason === 'duplicate-source') nonBudget.duplicateSource++;
         else if (reason === 'stale-source') nonBudget.staleSource++;
-        else nonBudget.other++;
+        else if (reason === 'muted') {
+            muted++;
+            nonBudget.other++;
+        } else nonBudget.other++;
     }
-    return { budget, nonBudget, totalUnique: reasons.size };
+    return { budget, nonBudget, totalUnique: reasons.size, ...(muted > 0 ? { muted } : {}) };
 }
 
 /** Freeze a display-only projection of the plan handed to the executor, never the snapshot or wire request. */

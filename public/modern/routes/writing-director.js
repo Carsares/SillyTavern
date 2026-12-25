@@ -1,6 +1,6 @@
 import { sceneProgress } from '../actions/writing-timeline.js';
 import { writingProblem } from '../actions/writing.js';
-import { appendDraft, directorContent, parseActorStepOutput } from '../actions/writing-director.js';
+import { appendDraft, directorContent, parseActorStepOutput, sanitizePublicText } from '../actions/writing-director.js';
 import { planActions, planContent, readPlan } from '../actions/writing-plan.js';
 import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } from '../actions/writing-rewrite.js';
 import { verifyRewriteTarget } from '../actions/writing-deslop.js';
@@ -14,13 +14,14 @@ import { escapeHtml, formatNumber } from '../core/utils.js';
 // phase：running 生成中，paused 等作者继续，unknown 结果未确认，ready 可采纳。
 // 人物自主的每一步先选人再演绎，选人结果记在 run.plan，不算步数，也不进入正文和计时。
 // replaceText 可选，提供时重写和撤销使用各自的版本名称。
-export function createDirector({ find, api, view, adopt, replaceText, locked, pendingChanged, budget = null }) {
+export function createDirector({ find, api, view, adopt, replaceText, showClock, locked, pendingChanged, budget = null }) {
     const part = name => find(`[data-director="${name}"]`);
     const field = name => find(`[data-director-field="${name}"]`);
     const button = action => find(`[data-director-action="${action}"]`);
     let work = null;
     let run = null;
     let undo = null;
+    let hunkUndoMeta = null;
     let pendingTarget = null;
     let characters = null;
     let cast = [];
@@ -40,19 +41,153 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const scene = currentScene();
         return scene.id === undo.sceneId && scene.text === undo.after;
     };
+    function buildAdoptedProjections(composedText) {
+        if (!run?.steps.length) return [];
+        const fullProposed = appendDraft(run.scene.text, run.steps);
+        const newProjections = [];
+        if (composedText === fullProposed) {
+            for (const step of run.steps) {
+                if (step.actorId && step.publicText && step.publicText !== step.text) {
+                    newProjections.push({ actorId: step.actorId, text: step.text, publicText: step.publicText });
+                }
+            }
+        } else {
+            const searchScope = composedText.startsWith(run.scene.text)
+                ? composedText.slice(run.scene.text.length)
+                : composedText;
+            const knownCharacters = characters || work?.characters || [];
+            const privateFacts = (work?.writing?.research?.facts || []).filter(item => item?.visibleTo !== null);
+            const aliases = work?.writing?.research?.aliases;
+            const strictWork = Boolean(work?.writing?.research?.strict);
+            for (const step of run.steps) {
+                if (!step.actorId || !step.text) continue;
+                const hasCustomPublic = Boolean(step.publicText && step.publicText !== step.text);
+                if (!hasCustomPublic && !strictWork) continue;
+                if (hasCustomPublic && searchScope.includes(step.text)) {
+                    newProjections.push({ actorId: step.actorId, text: step.text, publicText: step.publicText });
+                    continue;
+                }
+                const actorName = knownCharacters.find(item => item.id === step.actorId)?.name || '';
+                const lines = step.text.split('\n');
+                let idx = 0;
+                while (idx < lines.length) {
+                    if (!lines[idx].trim() || !searchScope.includes(lines[idx])) {
+                        idx++;
+                        continue;
+                    }
+                    let end = idx;
+                    while (end + 1 < lines.length) {
+                        const candidate = lines.slice(idx, end + 2).join('\n');
+                        if (searchScope.includes(candidate)) end++;
+                        else break;
+                    }
+                    const fragment = lines.slice(idx, end + 1).join('\n').trim();
+                    idx = end + 1;
+                    if (!fragment) continue;
+                    const sanitized = sanitizePublicText(fragment, {
+                        actorId: step.actorId,
+                        actorName,
+                        aliases,
+                        characters: knownCharacters,
+                        privateFacts,
+                    });
+                    if (sanitized !== fragment) {
+                        newProjections.push({ actorId: step.actorId, text: fragment, publicText: sanitized });
+                    }
+                }
+            }
+        }
+        if (!newProjections.length) return [];
+        const existing = Array.isArray(currentScene().publicProjections) ? currentScene().publicProjections : [];
+        const seen = new Set();
+        const merged = [];
+        for (const item of [...existing, ...newProjections]) {
+            if (!item?.actorId || !item?.text || !item?.publicText || !composedText.includes(item.text)) continue;
+            const key = `${item.actorId}\0${item.text}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(item);
+        }
+        return merged.slice(-64);
+    }
+
+    function buildAdoptUpdates(composedText) {
+        const updates = {};
+        if (!run || run.mode === 'rewrite') return updates;
+        if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
+        if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
+        const projections = buildAdoptedProjections(composedText);
+        if (projections.length) updates.publicProjections = projections;
+        return updates;
+    }
+
+    function capturePreApplyMeta() {
+        const scene = currentScene();
+        return {
+            sceneId: scene.id,
+            hasProgress: Object.hasOwn(scene, 'progress'),
+            progress: scene.progress !== undefined ? structuredClone(scene.progress) : undefined,
+            hasWorldInfo: Object.hasOwn(scene, 'worldInfo'),
+            worldInfo: scene.worldInfo !== undefined ? structuredClone(scene.worldInfo) : undefined,
+            hasPublicProjections: Object.hasOwn(scene, 'publicProjections'),
+            publicProjections: scene.publicProjections !== undefined ? structuredClone(scene.publicProjections) : undefined,
+            hasWritingWorldInfo: Object.hasOwn(work.writing, 'worldInfo'),
+            writingWorldInfo: work.writing.worldInfo !== undefined ? structuredClone(work.writing.worldInfo) : undefined,
+        };
+    }
+
     const hunk = createHunkController({
         scope: 'director',
         find,
         getCurrentScene: () => work ? currentScene() : null,
-        canApply: () => Boolean(work && run?.steps.length && !active() && !locked()),
+        canApply: () => Boolean(
+            work
+            && run?.steps.length
+            && !active()
+            && !locked()
+            && !view.conflict
+            && !staleReason()
+            && (!run.targeted || verifyPendingTarget(run.targeted).ok),
+        ),
         onApply(text) {
-            if (replaceText) replaceText(text, '逐块导演采纳前');
-            else adopt(text, {});
+            if (run.mode === 'rewrite' && run.targeted) {
+                const check = verifyPendingTarget(run.targeted);
+                if (!check.ok) {
+                    pendingTarget = null;
+                    throw new Error(check.reason);
+                }
+            }
+            const preApply = capturePreApplyMeta();
+            const updates = buildAdoptUpdates(text);
+            if (replaceText) replaceText(text, '逐块导演采纳前', updates);
+            else adopt(text, updates);
+            showClock?.();
+            hunkUndoMeta = preApply;
             clear('已应用逐块采纳，原文已留版，请检查后保存作品。');
+            return true;
         },
         onUndo(text) {
-            if (replaceText) replaceText(text, '撤销逐块采纳前');
-            else adopt(text, {});
+            const meta = hunkUndoMeta;
+            hunkUndoMeta = null;
+            const scene = currentScene();
+            const restoreUpdates = {};
+            const matched = Boolean(meta && scene && scene.id === meta.sceneId);
+            if (matched) {
+                if (meta.hasProgress) restoreUpdates.progress = structuredClone(meta.progress);
+                if (meta.hasWorldInfo) restoreUpdates.worldInfo = structuredClone(meta.worldInfo);
+                if (meta.hasPublicProjections) restoreUpdates.publicProjections = structuredClone(meta.publicProjections);
+            }
+            if (replaceText) replaceText(text, '撤销逐块采纳前', restoreUpdates);
+            else adopt(text, restoreUpdates);
+            if (matched) {
+                const activeSceneNow = currentScene();
+                if (!meta.hasProgress) delete activeSceneNow.progress;
+                if (!meta.hasWorldInfo) delete activeSceneNow.worldInfo;
+                if (!meta.hasPublicProjections) delete activeSceneNow.publicProjections;
+                if (meta.hasWritingWorldInfo) work.writing.worldInfo = structuredClone(meta.writingWorldInfo);
+                else delete work.writing.worldInfo;
+            }
+            showClock?.();
             notice = '已撤销本次逐块采纳，请检查后保存作品。';
             refresh();
         },
@@ -212,7 +347,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         if (part('stale').textContent !== stale) part('stale').textContent = stale;
         button('adopt').disabled = Boolean(busy || stale || locked() || !run?.steps.length);
         button('discard').disabled = !discardable();
-        hunk.syncUndoVisibility();
+        hunk.syncState();
     }
 
     // 整个字段放不下时从标签开始显示，按钮直接滚到控件本身。
@@ -306,7 +441,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     function dispose() {
         // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
         run?.task?.stop();
-        run = undo = pendingTarget = null;
+        run = undo = pendingTarget = hunkUndoMeta = null;
         hunk.resetAll();
         pendingChanged();
     }
@@ -679,20 +814,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             return;
         }
         const text = appendDraft(run.scene.text, run.steps);
-        const updates = {};
-        if (run.mode !== 'compose') updates.progress = { ...sceneProgress(currentScene()), rotation: run.firstTurn + run.steps.length };
-        if (run.worldInfo) updates.worldInfo = structuredClone(run.worldInfo);
-        const newProjections = run.steps
-            .filter(step => step.actorId && step.publicText && step.publicText !== step.text)
-            .map(({ actorId, text: stepText, publicText }) => ({ actorId, text: stepText, publicText }));
-        if (newProjections.length) {
-            const existing = Array.isArray(currentScene().publicProjections) ? currentScene().publicProjections : [];
-            const merged = [...existing, ...newProjections]
-                .filter(item => item?.actorId && item?.text && item?.publicText && text.includes(item.text))
-                .slice(-64);
-            if (merged.length) updates.publicProjections = merged;
-        }
-        adopt(text, updates);
+        adopt(text, buildAdoptUpdates(text));
         clear('已加入草稿，请检查后保存作品。');
     }
 
@@ -746,8 +868,12 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             else ids.delete(target.value);
             // 顺序固定为界面上的排列，叙述者在最后。
             cast = [...characters.map(item => item.id), ''].filter(id => ids.has(id));
+            budget?.invalidateFingerprint('director');
         } else if (target.dataset.directorField === 'actor') {
             showCast();
+            budget?.invalidateFingerprint('director');
+        } else if (target.dataset.directorField === 'connection') {
+            budget?.invalidateFingerprint('director');
         }
         refresh();
     }

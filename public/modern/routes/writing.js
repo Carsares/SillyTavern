@@ -116,7 +116,7 @@ function createWorkspace(ctx, ownerDocument) {
         },
     });
     director = createDirector({
-        find, api, view, adopt: adoptText, replaceText, locked: () => taskReason('director'), budget: wave5b.budget,
+        find, api, view, adopt: adoptText, replaceText, showClock: () => timeline.showClock(), locked: () => taskReason('director'), budget: wave5b.budget,
         pendingChanged() {
             guardUnload();
             review.refresh();

@@ -208,8 +208,9 @@ export function createPeekController({ find, view, jumpToScene }) {
         return false;
     }
 
-    function handleKeydown(event) {
+    function handleCmdKKeydown(event) {
         if (cmdkOpen) {
+            if (event.isComposing || event.keyCode === 229) return false;
             if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -245,21 +246,28 @@ export function createPeekController({ find, view, jumpToScene }) {
             return false;
         }
 
-        if (view.draft?.id && !event.isComposing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        if (view.draft?.id && !event.isComposing && event.keyCode !== 229 && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
             event.preventDefault();
             event.stopPropagation();
             openCmdK();
             return true;
         }
 
+        return false;
+    }
+
+    function handlePeekKeydown(event) {
         if (peekSceneId && event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
             closePeek({ restoreFocus: true });
             return true;
         }
-
         return false;
+    }
+
+    function handleKeydown(event) {
+        return handleCmdKKeydown(event) || handlePeekKeydown(event);
     }
 
     return {
@@ -273,6 +281,8 @@ export function createPeekController({ find, view, jumpToScene }) {
         handleClick,
         handleChange,
         handleInput,
+        handleCmdKKeydown,
+        handlePeekKeydown,
         handleKeydown,
         get peekSceneId() { return peekSceneId; },
         get cmdkOpen() { return cmdkOpen; },

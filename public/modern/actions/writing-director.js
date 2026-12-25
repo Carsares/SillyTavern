@@ -181,7 +181,7 @@ function filterClause(clause, matchers) {
     return true;
 }
 
-function sanitizePublicText(source, { actorId, actorName, aliases, characters, privateFacts }) {
+export function sanitizePublicText(source, { actorId, actorName, aliases, characters, privateFacts }) {
     const aliasMap = toAliasMap(aliases);
     const selfPublicLabel = actorId ? publicLabelFor(actorId, characters, aliasMap) : '人物1';
     const nameReplacements = buildNameReplacements({ actorId, actorName, characters, aliases: aliasMap });

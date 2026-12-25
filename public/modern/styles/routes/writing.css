@@ -9,9 +9,7 @@
     overflow-wrap: anywhere;
 }
 
-[data-theme="dark"] @import './writing-wave5b.css';
-
-.writing-workspace {
+[data-theme="dark"] .writing-workspace {
     --writing-warning-text: #f5c26b;
 }
 

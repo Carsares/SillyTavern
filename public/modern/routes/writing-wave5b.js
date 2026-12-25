@@ -2,6 +2,13 @@ import { createBudgetController } from './writing-budget.js';
 import { createPeekController } from './writing-peek.js';
 
 const MOBILE_DRAWER_MEDIA = '(max-width: 767px)';
+const OVERLAY_HOST_SELECTOR = [
+    '[data-wave5b-budget-host]',
+    '[data-wave5b-cmdk-host]',
+    '[data-writing-peek-host]',
+    '[data-hunk-drawer]',
+    '[data-wave5b-overlay]',
+].join(', ');
 
 export function createWave5b({ find, api, view, getDirector, getReview, chooseScene }) {
     let mobileToolsOpen = false;
@@ -79,6 +86,7 @@ export function createWave5b({ find, api, view, getDirector, getReview, chooseSc
         const panel = find('.writing-settings');
         const target = event.target;
         if (!panel || !(target instanceof Element) || panel.contains(target)) return;
+        if (target.closest(OVERLAY_HOST_SELECTOR)) return;
         if (!target.matches('textarea, input, select, button, a[href], [tabindex="0"]')) return;
         closeMobileTools({ restoreFocus: false });
         target.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
@@ -161,10 +169,11 @@ export function createWave5b({ find, api, view, getDirector, getReview, chooseSc
     }
 
     function handleKeydown(event) {
-        if (peek.handleKeydown(event)) return true;
-        if (budget.handleKeydown(event)) return true;
+        if (peek.handleCmdKKeydown(event)) return true;
         if (getReview()?.handleHunkKeydown?.(event)) return true;
         if (getDirector()?.handleHunkKeydown?.(event)) return true;
+        if (budget.handleKeydown(event)) return true;
+        if (peek.handlePeekKeydown(event)) return true;
         if (mobileToolsOpen && event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();

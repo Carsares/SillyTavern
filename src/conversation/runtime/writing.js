@@ -573,7 +573,7 @@ export function prepareWritingTask(store, snapshot, request, { allowEmptyContent
     const resourceRevisions = [...boundResources.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
     const contentRevision = snapshot.conversation?.contentRevision ?? 0;
-    const planFingerprint = sha256HexNode(canonicalJson({
+    const basePlanInput = {
         contentRevision,
         connectionId,
         connectionRevision: connection.revision ?? 0,
@@ -584,6 +584,10 @@ export function prepareWritingTask(store, snapshot, request, { allowEmptyContent
         taste: Boolean(task.taste),
         previousTurnId: task.previousTurnId ?? null,
         contentSha256: sha256HexNode(request.content ?? ''),
+    };
+    const worldSeed = sha256HexNode(canonicalJson(basePlanInput));
+    const planFingerprint = sha256HexNode(canonicalJson({
+        ...basePlanInput,
         contextOverrides: overrides,
     }));
 
@@ -592,11 +596,12 @@ export function prepareWritingTask(store, snapshot, request, { allowEmptyContent
     if (muted.has('world') && unmutedBooks.length > 0) {
         const draftHistory = request.content ? [request.content] : [];
         const previewWorld = selectWorldInfo(unmutedBooks, {
-            seed: planFingerprint,
+            seed: worldSeed,
             turnIndex: worldInfo.turnIndex,
             state: worldInfo.state,
             history: draftHistory,
         });
+        const keptRequiredByBook = new Map();
         for (const entry of previewWorld.entries) {
             if (entry.required !== true) {
                 mutedBlocks.push({
@@ -606,15 +611,33 @@ export function prepareWritingTask(store, snapshot, request, { allowEmptyContent
                     clipped: false,
                     content: entry.content,
                 });
+            } else {
+                let ids = keptRequiredByBook.get(entry.bookId);
+                if (!ids) {
+                    ids = new Set();
+                    keptRequiredByBook.set(entry.bookId, ids);
+                }
+                ids.add(entry.id);
             }
         }
-        books = selected.map(book => withWritingScan({
-            ...book,
-            data: {
-                ...book.data,
-                entries: (book.data.entries ?? []).filter(entry => entry.required === true),
-            },
-        }, scan));
+        books = selected.map(book => {
+            const keptIds = keptRequiredByBook.get(book.id);
+            const entries = keptIds
+                ? (book.data.entries ?? [])
+                    .filter(entry => entry.required === true && keptIds.has(entry.id))
+                    .map(entry => {
+                        const { delayUntilRecursion: _ignored, ...rest } = entry;
+                        return { ...rest, constant: true, probability: 100, group: '' };
+                    })
+                : [];
+            return withWritingScan({
+                ...book,
+                data: {
+                    ...book.data,
+                    entries,
+                },
+            }, scan);
+        });
     }
 
     const candidateBlocksById = new Map(blocks.map(item => [item.id, item]));
@@ -637,6 +660,7 @@ export function prepareWritingTask(store, snapshot, request, { allowEmptyContent
         writingSkills: starter ? [] : includedSkills(writing, task.kind, request.content ?? ''),
         writingPlanMeta: {
             planFingerprint,
+            worldSeed,
             expectedPlanFingerprint,
             overrides,
             effectiveMuted: [...muted],
@@ -674,7 +698,7 @@ export function compilePreparedWritingPlan(prepared, request, { compile, preflig
         workingBudget: connection.workingBudget,
         tools: [],
         variables: prepared.settings.variables ?? {},
-        seed: meta.planFingerprint,
+        seed: meta.worldSeed ?? meta.planFingerprint,
     };
     if (calibratedModel) {
         compileOptions.countTokens = input => countWritingTokens(input, capability.mediaTokenCost);

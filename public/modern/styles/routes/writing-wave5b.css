@@ -9,6 +9,26 @@
     backdrop-filter: blur(2px);
 }
 
+.writing-wave5b-backdrop[data-wave5b-backdrop="tools"] {
+    z-index: 48;
+}
+
+.writing-wave5b-backdrop[data-wave5b-backdrop="budget"] {
+    z-index: 51;
+}
+
+.writing-wave5b-backdrop[data-wave5b-backdrop="peek"] {
+    z-index: 52;
+}
+
+.writing-wave5b-backdrop[data-wave5b-backdrop^="hunk-"] {
+    z-index: 53;
+}
+
+.writing-wave5b-backdrop[data-wave5b-backdrop="cmdk"] {
+    z-index: 55;
+}
+
 [data-theme="dark"] .writing-wave5b-backdrop {
     background: rgb(0 0 0 / 62%);
 }
@@ -585,14 +605,47 @@
     display: none;
 }
 
-.writing-editor.has-peek-pane {
-    grid-template-columns: minmax(260px, 28%) minmax(0, 1fr) minmax(260px, 32%);
+.writing-editor.has-peek-pane .writing-scene-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
 }
 
-.writing-editor.has-peek-pane .writing-peek-host {
-    grid-column: 3;
-    grid-row: 1 / 3;
-    min-width: 0;
+.writing-editor.has-peek-pane .writing-scene-head .writing-chapter-input {
+    grid-column: 1 / -1;
+    order: 3;
+}
+
+@container writing (min-width: 920px) {
+    .writing-editor.has-peek-pane {
+        grid-template-columns: minmax(260px, 28%) minmax(0, 1fr) minmax(260px, 32%);
+    }
+
+    .writing-editor.has-peek-pane .writing-peek-host {
+        grid-column: 3;
+        grid-row: 1 / 3;
+        min-width: 0;
+    }
+}
+
+@container writing (max-width: 919.98px) {
+    .writing-wave5b-backdrop.is-peek-mobile {
+        display: block;
+    }
+
+    .writing-peek-pane {
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 53;
+        width: min(440px, 92vw);
+        max-width: 100vw;
+        max-height: 100dvh;
+        border-radius: 0;
+        border: 0;
+        border-left: 1px solid var(--border);
+        box-shadow: var(--shadow);
+    }
 }
 
 .writing-peek-pane {
@@ -858,6 +911,7 @@
 
     .writing-peek-pane {
         position: fixed;
+        top: auto;
         left: 0;
         right: 0;
         bottom: 0;
@@ -865,6 +919,8 @@
         width: 100%;
         max-width: 100vw;
         max-height: 82dvh;
+        border: 1px solid var(--border);
+        border-bottom: 0;
         border-radius: 16px 16px 0 0;
         box-shadow: var(--shadow);
     }

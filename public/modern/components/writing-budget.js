@@ -115,7 +115,7 @@ export function renderBudgetDrawer({
     const pins = Array.isArray(preview?.availableMemoryPins) ? preview.availableMemoryPins : [];
     const blocks = Array.isArray(preview?.blocks) ? preview.blocks : [];
     const omittedBudget = preview?.omittedSummary?.budget?.total || 0;
-    const omittedMuted = preview?.omittedSummary?.muted || 0;
+    const omittedMuted = preview?.omittedSummary?.muted ?? blocks.filter(b => b.reason === 'muted').length;
 
     return `
         <div class="writing-wave5b-backdrop" data-wave5b-backdrop="budget"></div>

@@ -1,3 +1,4 @@
+import { isMemoryStale } from '../../shared/conversation/writing-memory.js';
 import {
     MAX_PIN_MEMORY_SCENES,
     MUTEABLE_CATEGORIES,
@@ -10,6 +11,28 @@ import { formatFuelBarSummary, renderBudgetDrawer } from '../components/writing-
 const SCOPES = ['director', 'review'];
 const MUTEABLE_SET = new Set(MUTEABLE_CATEGORIES);
 const SLIM_SET = new Set(SLIM_MODES);
+const ZERO_MEMORY_KINDS = new Set(['extract', 'starter', 'summarize']);
+
+function filterEligiblePins(writing, spec, pinIds) {
+    if (!Array.isArray(pinIds) || !pinIds.length) return [];
+    if (!writing || !Array.isArray(writing.scenes) || !spec?.sceneId) return [];
+    if (ZERO_MEMORY_KINDS.has(spec.kind)) return [];
+    const currentIndex = writing.scenes.findIndex(scene => scene.id === spec.sceneId);
+    if (currentIndex <= 0) return [];
+    const actorId = spec.actorId || '';
+    const publicOnly = !actorId && Boolean(writing.research?.strict) && ['rewrite', 'plan'].includes(spec.kind);
+    const eligible = new Set();
+    for (let index = 0; index < currentIndex; index++) {
+        const scene = writing.scenes[index];
+        const memory = scene?.memory;
+        if (!memory || typeof memory.text !== 'string' || !memory.text.trim()) continue;
+        if (isMemoryStale(memory, scene.text)) continue;
+        const visible = memory.visibleTo === null
+            || (!publicOnly && (!actorId || (Array.isArray(memory.visibleTo) && memory.visibleTo.includes(actorId))));
+        if (visible) eligible.add(scene.id);
+    }
+    return pinIds.filter(id => eligible.has(id));
+}
 
 function emptyOverrides() {
     return { slimMode: 'none', muteCategories: [], pinMemorySceneIds: [] };
@@ -153,6 +176,11 @@ export function createBudgetController({ find, api, view, getSpec }) {
         syncAll();
         try {
             const withSkills = applyWritingSkills(work, spec);
+            const filteredPins = filterEligiblePins(work.writing, withSkills, st.overrides.pinMemorySceneIds);
+            if (filteredPins.length !== st.overrides.pinMemorySceneIds.length
+                || filteredPins.some((id, idx) => id !== st.overrides.pinMemorySceneIds[idx])) {
+                st.overrides.pinMemorySceneIds = filteredPins;
+            }
             const overridesPayload = buildOverridesPayload(st.overrides);
             const writingTask = {
                 kind: withSkills.kind,
@@ -173,6 +201,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
                 kind: withSkills.kind,
                 sceneId: withSkills.sceneId,
                 actorId: withSkills.actorId || null,
+                connectionId: withSkills.connectionId || null,
                 taste: Boolean(withSkills.taste),
                 content: withSkills.content ?? '',
             };
@@ -220,16 +249,25 @@ export function createBudgetController({ find, api, view, getSpec }) {
         const work = view.draft;
         const st = states[scope];
         if (!work?.id || !st || !spec) return {};
-        const overridesPayload = buildOverridesPayload(st.overrides);
         const withSkills = applyWritingSkills(work, spec);
+        const rawPins = st.overrides.pinMemorySceneIds || [];
+        const filteredPins = filterEligiblePins(work.writing, withSkills, rawPins);
+        const pinsChanged = filteredPins.length !== rawPins.length
+            || filteredPins.some((id, idx) => id !== rawPins[idx]);
+        const effectiveOverrides = pinsChanged
+            ? { ...st.overrides, pinMemorySceneIds: filteredPins }
+            : st.overrides;
+        const overridesPayload = buildOverridesPayload(effectiveOverrides);
         const match = st.previewMatch;
         const fpMatches = Boolean(
-            st.fingerprintValid
+            !pinsChanged
+            && st.fingerprintValid
             && st.preview?.planFingerprint
             && match
             && match.kind === withSkills.kind
             && match.sceneId === withSkills.sceneId
             && match.actorId === (withSkills.actorId || null)
+            && match.connectionId === (withSkills.connectionId || null)
             && match.taste === Boolean(withSkills.taste)
             && match.content === (withSkills.content ?? ''),
         );

@@ -101,6 +101,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
     let undo = null;
     let drawerOpen = false;
     let drawerOpener = null;
+    let lastDisabled = null;
     let seq = 0;
 
     const slot = () => find(`[data-hunk-slot="${scope}"]`);
@@ -124,18 +125,32 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         const host = slot();
         if (host) {
             if (!plan || plan.identical || !plan.hunks.length) {
+                lastDisabled = null;
                 host.innerHTML = '';
                 host.hidden = true;
             } else {
+                const disabled = !canApply();
+                lastDisabled = disabled;
                 host.hidden = false;
                 host.innerHTML = renderHunkPanel({
                     scope,
                     plan,
                     decisions,
                     error,
-                    disabled: !canApply(),
+                    disabled,
                     drawerOpen,
                 });
+            }
+        }
+        syncUndoVisibility();
+    }
+
+    function syncState() {
+        if (plan && !plan.identical && plan.hunks.length) {
+            const nextDisabled = !canApply();
+            if (nextDisabled !== lastDisabled) {
+                render();
+                return;
             }
         }
         syncUndoVisibility();
@@ -204,13 +219,15 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
                 decisions,
             });
             const beforeText = scene.text;
-            drawerOpen = false;
-            drawerOpener = null;
             if (!result.changed) {
                 error = '当前全部块均选择保留原句，正文未作改动。';
                 render();
                 return false;
             }
+            const applied = await onApply(result.text, result);
+            if (applied === false) return false;
+            drawerOpen = false;
+            drawerOpener = null;
             undo = {
                 sceneId: scene.id,
                 before: beforeText,
@@ -218,9 +235,8 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
                 acceptedCount: result.acceptedCount,
                 totalCount: result.totalCount,
             };
-            clearCandidate();
-            onApply(result.text, result);
-            syncUndoVisibility();
+            if (plan) clearCandidate();
+            else syncUndoVisibility();
             return true;
         } catch (err) {
             error = err?.message || '应用逐块结果失败。';
@@ -312,6 +328,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         clearCandidate,
         resetAll,
         render,
+        syncState,
         syncUndoVisibility,
         closeDrawer,
         handleClick,

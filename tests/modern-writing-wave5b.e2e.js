@@ -144,16 +144,9 @@ async function saveShot(page, comboPrefix, name) {
 
 for (const combo of MATRIX_COMBOS) {
     test(`Wave 5B L3 E2E [${combo.prefix}] (${combo.width}x${combo.height}, ${combo.theme})`, async ({ browser }) => {
-        const context = await browser.newContext({
-            viewport: { width: combo.width, height: combo.height },
-            hasTouch: combo.isMobile,
-            isMobile: combo.isMobile,
-            serviceWorkers: 'block',
-        });
-        const page = await context.newPage();
-
-        const stub = await startOpenAiStubServer({ models: ['stub-gpt'] });
-        const srv = await startIsolatedServer({ configOverrides: { enableExtensions: true } });
+        let context;
+        let stub;
+        let srv;
 
         const nonLoopbackRequests = [];
         const pageErrors = [];
@@ -161,31 +154,41 @@ for (const combo of MATRIX_COMBOS) {
         const http5xx = [];
         let allowExpected409DriftConsole = false;
 
-        await page.route('**/*', route => {
-            const url = route.request().url();
-            if (!isLoopbackUrl(url)) {
-                nonLoopbackRequests.push(url);
-                return route.abort();
-            }
-            return route.continue();
-        });
-        page.on('pageerror', err => pageErrors.push(err.message || String(err)));
-        page.on('console', msg => {
-            if (msg.type() !== 'error') return;
-            const text = msg.text();
-            const locUrl = msg.location()?.url || '';
-            if (allowExpected409DriftConsole && /status of 409/i.test(text) && locUrl.includes('/turns')) {
-                return;
-            }
-            consoleErrors.push(`${text} (${locUrl})`);
-        });
-        page.on('response', res => {
-            if (res.status() >= 500) {
-                http5xx.push(`${res.status()} ${res.url()}`);
-            }
-        });
-
         try {
+            context = await browser.newContext({
+                viewport: { width: combo.width, height: combo.height },
+                hasTouch: combo.isMobile,
+                isMobile: combo.isMobile,
+                serviceWorkers: 'block',
+            });
+            const page = await context.newPage();
+
+            stub = await startOpenAiStubServer({ models: ['stub-gpt'] });
+            srv = await startIsolatedServer({ configOverrides: { enableExtensions: true } });
+
+            await page.route('**/*', route => {
+                const url = route.request().url();
+                if (!isLoopbackUrl(url)) {
+                    nonLoopbackRequests.push(url);
+                    return route.abort();
+                }
+                return route.continue();
+            });
+            page.on('pageerror', err => pageErrors.push(err.message || String(err)));
+            page.on('console', msg => {
+                if (msg.type() !== 'error') return;
+                const text = msg.text();
+                const locUrl = msg.location()?.url || '';
+                if (allowExpected409DriftConsole && /status of 409/i.test(text) && locUrl.includes('/turns')) {
+                    return;
+                }
+                consoleErrors.push(`${text} (${locUrl})`);
+            });
+            page.on('response', res => {
+                if (res.status() >= 500) {
+                    http5xx.push(`${res.status()} ${res.url()}`);
+                }
+            });
             // Seed loopback stub connection + character card
             const connRes = await srv.client.post(`${AGENT_API}/resources`, {
                 schemaVersion: 1,
@@ -328,6 +331,13 @@ for (const combo of MATRIX_COMBOS) {
             await page.locator('[data-writing-open]', { hasText: workTitle }).first().click();
             await expect(page.locator('[data-writing-heading]')).toHaveText(workTitle);
 
+            // [P1-4] Verify Light vs Dark --writing-warning-text contrast token!
+            const warningToken = await page.evaluate(() => {
+                const ws = document.querySelector('.writing-workspace');
+                return ws ? getComputedStyle(ws).getPropertyValue('--writing-warning-text').trim().toLowerCase() : '';
+            });
+            expect(warningToken, `${combo.prefix}: --writing-warning-text`).toBe(combo.theme === 'dark' ? '#f5c26b' : '#92400e');
+
             // Strictly 6 writing tabs
             const tabs = page.locator('.writing-tabs [role="tab"]');
             await expect(tabs).toHaveCount(6);
@@ -369,6 +379,9 @@ for (const combo of MATRIX_COMBOS) {
                 page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/writing-preview-context') && r.status() === 200),
                 drawer.locator('[data-budget-mute="world"]').check(),
             ]);
+
+            // [P2-3] Muted count > 0 must be reflected in budget drawer summary ("已静音 N 项")
+            await expect(drawer.locator('.writing-budget-omitted')).toContainText(/已静音 [1-9]\d* 项/);
 
             // Pin eligible memory scene s1
             await Promise.all([
@@ -559,6 +572,14 @@ for (const combo of MATRIX_COMBOS) {
             await cmdk.locator('[data-cmdk-input]').fill('钟楼');
             await expect(cmdk.locator('[data-cmdk-scene="s3"]')).toBeVisible();
 
+            // [P1-3] IME isComposing keydown inside Cmd+K MUST NOT jump or close!
+            await cmdk.locator('[data-cmdk-input]').evaluate(input => {
+                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+            });
+            await expect(cmdk).toBeVisible();
+            await expect(page.locator('[data-writing-scene][aria-current="true"]')).toHaveAttribute('data-writing-scene', 's2');
+
             await assertNoOverflowAndVisible(page, `${combo.prefix}-03-ghost-peek-and-cmdk`, [
                 '[data-writing-ghost-peek]',
                 '[data-writing-cmdk]',
@@ -571,6 +592,13 @@ for (const combo of MATRIX_COMBOS) {
             await expect(cmdk).toHaveCount(0);
             await expect(page.locator('[data-writing-scene][aria-current="true"]')).toHaveAttribute('data-writing-scene', 's3');
             await expect(manuscript).toHaveValue(SCENE_3_TEXT);
+
+            // Save activeSceneId = s3 so subsequent budget preview requests on s3 succeed with HTTP 200
+            const [saveS3Res] = await Promise.all([
+                page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/commands')),
+                page.locator('[data-writing-action="save"]').click(),
+            ]);
+            expect(saveS3Res.status()).toBe(200);
 
             // Research tab "未回收伏笔" filter
             await page.locator('[data-writing-tab="research"]').click();
@@ -600,7 +628,29 @@ for (const combo of MATRIX_COMBOS) {
                 ]);
                 await saveShot(page, combo.prefix, '04-drawer-and-peek-pane');
 
-                // Esc dismisses drawer & restores focus to tools button
+                // [P1-5] Opening Budget Drawer from inside Mobile Tools Drawer keeps Mobile Tools Drawer open & non-inverted z-index!
+                await page.locator('[data-writing-tab="director"]').click();
+                await Promise.all([
+                    page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/writing-preview-context') && r.status() === 200),
+                    page.locator('[data-writing-budget-bar="director"]').click(),
+                ]);
+                const stackedBudgetDrawer = page.locator('[data-budget-drawer="director"]');
+                await expect(stackedBudgetDrawer).toBeVisible();
+                await expect(settingsDrawer, `${combo.prefix}: mobile tools drawer must stay open when focusing budget drawer`).toBeVisible();
+                const zOrder = await page.evaluate(() => ({
+                    tools: Number(getComputedStyle(document.querySelector('.writing-settings.is-mobile-drawer-open')).zIndex),
+                    budgetBackdrop: Number(getComputedStyle(document.querySelector('[data-wave5b-backdrop="budget"]')).zIndex),
+                    budget: Number(getComputedStyle(document.querySelector('[data-budget-drawer="director"]')).zIndex),
+                }));
+                expect(zOrder.budgetBackdrop).toBeGreaterThan(zOrder.tools);
+                expect(zOrder.budget).toBeGreaterThan(zOrder.budgetBackdrop);
+
+                // First Escape closes top Budget Drawer ONLY; Mobile Tools Drawer stays open!
+                await page.keyboard.press('Escape');
+                await expect(stackedBudgetDrawer).toHaveCount(0);
+                await expect(settingsDrawer).toBeVisible();
+
+                // Second Escape dismisses Mobile Tools Drawer & restores focus to tools button
                 await page.keyboard.press('Escape');
                 await expect(settingsDrawer).toHaveCount(0);
                 await expect(toolsBtn).toBeFocused();
@@ -618,20 +668,38 @@ for (const combo of MATRIX_COMBOS) {
                 await expect(peekPane).toBeVisible();
                 await expect(page.locator('.writing-editor.has-peek-pane')).toBeVisible();
 
+                // [P2-1] 1280px peek scene title must NOT be clipped; chapter input wraps cleanly below it
+                const titleBox = await page.locator('[data-writing-field="sceneTitle"]').boundingBox();
+                const chapterBox = await page.locator('[data-writing-field="chapterTitle"]').boundingBox();
+                assert.ok(titleBox && chapterBox);
+                expect(titleBox.width, `${combo.prefix}: peek sceneTitle width`).toBeGreaterThanOrEqual(200);
+                expect(chapterBox.y, `${combo.prefix}: chapter input should wrap to 2nd row under peek`).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 2);
+
                 await assertNoOverflowAndVisible(page, `${combo.prefix}-04-drawer-and-peek-pane`, [
                     '.writing-manuscript',
                     '[data-writing-peek-pane="s1"]',
                 ]);
                 await saveShot(page, combo.prefix, '04-drawer-and-peek-pane');
-                await page.locator('[data-peek-close]').click();
+
+                // [P1-5] Desktop Escape priority: top Budget Drawer closes BEFORE background side Peek Pane!
+                await page.locator('[data-writing-tab="director"]').click();
+                await Promise.all([
+                    page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/writing-preview-context') && r.status() === 200),
+                    page.locator('[data-writing-budget-bar="director"]').click(),
+                ]);
+                const topBudget = page.locator('[data-budget-drawer="director"]');
+                await expect(topBudget).toBeVisible();
+                await page.keyboard.press('Escape');
+                await expect(topBudget).toHaveCount(0);
+                await expect(peekPane, `${combo.prefix}: background peek pane must remain open after first Escape`).toBeVisible();
+                await page.keyboard.press('Escape');
+                await expect(peekPane).toHaveCount(0);
             }
 
             const finalOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
             expect(finalOverflow, `${combo.prefix}: final horizontal overflow`).toBeLessThanOrEqual(0);
         } finally {
-            await context.close();
-            await srv.close();
-            await stub.close();
+            await Promise.allSettled([context?.close(), srv?.close(), stub?.close()]);
         }
 
         expect(nonLoopbackRequests, `${combo.prefix}: non-loopback requests`).toEqual([]);

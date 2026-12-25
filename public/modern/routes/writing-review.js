@@ -53,6 +53,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     let comparing = false;
     let compared = null;
     let summaryItems = [];
+    let lastSummaryHtml = '';
 
     const reviewers = createReviewers({
         find, view,
@@ -70,10 +71,23 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         scope: 'review',
         find,
         getCurrentScene: () => work ? currentScene() : null,
-        canApply: () => Boolean(work && !active() && revised() && run?.complete && (run.report?.status === 'pass' || disputed()) && !locked()),
+        canApply: () => Boolean(
+            work
+            && !active()
+            && revised()
+            && run?.complete
+            && (run.report?.status === 'pass' || disputed())
+            && !locked()
+            && !view.conflict
+            && !staleReason(),
+        ),
         onApply(text) {
+            if (disputed() && !window.confirm('审稿意见尚未统一。确定由你裁定采纳这份修订吗？原文会先留版。')) {
+                return false;
+            }
             replaceText(text, '逐块审修采纳前');
             clear('已应用逐块采纳，原文已留版，请检查后保存作品。');
+            return true;
         },
         onUndo(text) {
             replaceText(text, '撤销逐块采纳前');
@@ -193,7 +207,8 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const item = find(`[data-panel-issue="${key}"]`);
             if (item) item.disabled = Boolean(stale || blocked || missingModel('repair', settings));
         }
-        hunk.syncUndoVisibility();
+        updateSummaryStrip(settings, stale);
+        hunk.syncState();
         refreshVersions(busy);
     }
 
@@ -220,10 +235,15 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         stateChanged();
     }
 
-    function updateSummaryStrip() {
+    function updateSummaryStrip(settings = undefined, precomputedStale = undefined) {
         const strip = find('[data-review-summary-strip]');
         if (!strip) return;
         const report = !active() && run?.report;
+        const scene = work ? currentScene() : null;
+        const sameScene = Boolean(scene && run && scene.id === run.sceneId);
+        const stale = Boolean(run && (precomputedStale !== undefined ? precomputedStale : staleReason(settings)));
+        const canLocate = sameScene && !stale;
+        const sceneText = typeof scene?.text === 'string' ? scene.text : '';
         const items = [];
         const seen = new Set();
         const pushItem = (tag, quote, fallback = '') => {
@@ -232,7 +252,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const key = `${tag}:${q}:${preview}`;
             if (!preview || seen.has(key)) return;
             seen.add(key);
-            items.push({ tag, quote: q, preview });
+            items.push({ tag, quote: q, preview, locatable: Boolean(canLocate && q && sceneText.includes(q)) });
         };
         if (report && report.status !== 'pass') {
             for (const issue of report.issues || []) {
@@ -253,17 +273,28 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         }
         summaryItems = items;
         if (!items.length) {
-            strip.innerHTML = '';
-            strip.hidden = true;
+            if (lastSummaryHtml || !strip.hidden) {
+                strip.innerHTML = '';
+                strip.hidden = true;
+                lastSummaryHtml = '';
+            }
             return;
         }
+        const nextHtml = renderReviewSummaryStrip(items, {
+            sceneTitle: run.sceneTitle || '',
+            stale,
+            sameScene,
+        });
         strip.hidden = false;
-        strip.innerHTML = renderReviewSummaryStrip(items);
+        if (lastSummaryHtml !== nextHtml) {
+            strip.innerHTML = nextHtml;
+            lastSummaryHtml = nextHtml;
+        }
     }
 
     function locateQuote(index) {
         const item = summaryItems[index];
-        if (!item?.quote || !work || !run) return;
+        if (!item?.locatable || !item?.quote || !work || !run || staleReason()) return;
         const scene = currentScene();
         if (!scene || scene.id !== run.sceneId) return;
         const pos = scene.text.indexOf(item.quote);
@@ -347,6 +378,12 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const current = run;
         run = null;
         summaryItems = [];
+        lastSummaryHtml = '';
+        const strip = find('[data-review-summary-strip]');
+        if (strip) {
+            strip.innerHTML = '';
+            strip.hidden = true;
+        }
         hunk.resetAll();
         if (!current) return;
         current.stopping = true;
@@ -659,6 +696,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         // 没有其他审稿人时不写这个字段，与旧作品保持一致。
         work.writing.review = { ...review, ...rest, ...(items?.length ? { reviewers: items } : {}) };
         showSummary(settings);
+        budget?.invalidateFingerprint('review');
         changed(routing);
     }
 

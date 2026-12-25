@@ -18,7 +18,16 @@ import {
     sha256HexSyncFallback,
 } from '../public/modern/actions/writing-hunk.js';
 import { compileWritingPlan } from '../src/conversation/runtime/writing.js';
+import { summarizeOmissions } from '../src/conversation/runtime/writing-context.js';
 import { prepareWriting } from '../src/conversation/workspace/writing.js';
+import { createHunkController } from '../public/modern/components/writing-hunk.js';
+import { renderBudgetDrawer } from '../public/modern/components/writing-budget.js';
+import { renderContext } from '../public/modern/components/writing-context.js';
+import { createBudgetController } from '../public/modern/routes/writing-budget.js';
+import { createPeekController } from '../public/modern/routes/writing-peek.js';
+import { createDirector } from '../public/modern/routes/writing-director.js';
+import { createReview } from '../public/modern/routes/writing-review.js';
+import { projectSceneTextForActor } from '../public/modern/actions/writing-director.js';
 import { startFixture } from './conversation/integration/fixture.mjs';
 
 function makeSeededRng(seed) {
@@ -1075,5 +1084,603 @@ test('5B-2 Pure Hunk Engine (writing-hunk.js) SHA-256 parity, 22+ byte-for-byte 
             () => applyHunkDecisions({ currentText: drifted, baselineHash, plan, decisions: mixedDecisions }),
             err => err.code === 'hunk-baseline-mismatch' && /当前正文已被修改/.test(err.message),
         );
+    }
+});
+
+// =========================================================================
+// Pre-CR Sweep Regression Suite (P1-1 ~ P1-3, P2-2 ~ P2-5)
+// =========================================================================
+
+function makeFakeElement(tag = 'div') {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+        tagName: tag.toUpperCase(),
+        value: '',
+        checked: false,
+        disabled: false,
+        hidden: false,
+        inert: false,
+        innerHTML: '',
+        textContent: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+        scrollTop: 0,
+        scrollHeight: 0,
+        isConnected: true,
+        min: '1',
+        max: '10000',
+        options: [{ textContent: '' }],
+        dataset: {},
+        style: {},
+        classList: {
+            add: (...c) => c.forEach(x => classes.add(x)),
+            remove: (...c) => c.forEach(x => classes.delete(x)),
+            toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+            contains: c => classes.has(c),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: k => attrs.get(k) ?? null,
+        hasAttribute: k => attrs.has(k),
+        addEventListener() {},
+        focus() {},
+        setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+        scrollIntoView() {},
+        querySelector() { return null; },
+        closest() { return null; },
+        contains() { return false; },
+    };
+}
+
+test('Regression [P1-1]: Director strict multi-actor hunk apply preserves publicProjections/worldInfo/rotation, atomic undo restores them, and stale/conflict blocks apply', async () => {
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    find('[data-director-field="actor"]').value = 'char-lin';
+    find('[data-director-field="words"]').value = '300';
+    find('[data-director-field="steps"]').value = '1';
+    find('[data-director-field="pause"]').checked = false;
+    find('[data-director-field="connection"]').value = 'conn-1';
+
+    const characters = [
+        { id: 'char-lin', name: '林舟' },
+        { id: 'char-shen', name: '沈遥' },
+    ];
+    const origText = '旧开篇：雾港钟声刚落。';
+    const work = {
+        id: 'work-1',
+        title: '雾港',
+        connectionId: 'conn-1',
+        contentRevision: 1,
+        characters,
+        writing: {
+            kind: 'original',
+            brief: '简述',
+            activeSceneId: 's1',
+            scenes: [{
+                id: 's1',
+                title: '第一场',
+                text: origText,
+                progress: { rotation: 2, location: '码头', relationships: '', notes: '' },
+            }],
+            research: {
+                strict: true,
+                publicBrief: '雾港戒严',
+                aliases: [{ actorId: 'char-lin', label: '巡夜人' }, { actorId: 'char-shen', label: '来客' }],
+                facts: [{ id: 'f1', text: '密信藏在怀表夹层', visibleTo: ['char-lin'] }],
+            },
+        },
+    };
+    const view = { draft: work, connections: [{ id: 'conn-1', name: 'Stub' }], dirty: false, conflict: false, busy: '' };
+    let clockCalls = 0;
+    const stepWorldInfo = { turnIndex: 3, state: { 'wb:e1': { bookRevision: 1, activatedTurn: 2, activeUntil: 4, nextEligibleTurn: 6 } } };
+
+    const api = {
+        characters: async () => characters,
+        createTask: () => ({
+            turn: { id: 'turn-1', writingWorldInfo: stepWorldInfo, finishReason: 'stop' },
+            truncated: false,
+            async run() {
+                return [
+                    '<正文>',
+                    '林舟抬手压低帽檐，目光扫过石阶。',
+                    '',
+                    '林舟心里暗想：绝不能让沈遥知道密信藏在怀表夹层。',
+                    '</正文>',
+                    '<公开可见>',
+                    '巡夜人抬手压低帽檐，目光扫过石阶。',
+                    '</公开可见>',
+                ].join('\n');
+            },
+            stop() {},
+        }),
+    };
+
+    const replaceText = (value, _label, updates = {}) => {
+        const scene = work.writing.scenes[0];
+        Object.assign(scene, updates, { text: value });
+        if (updates.worldInfo) work.writing.worldInfo = structuredClone(updates.worldInfo);
+    };
+
+    const director = createDirector({
+        find,
+        api,
+        view,
+        adopt: (v, u) => replaceText(v, 'adopt', u),
+        replaceText,
+        showClock: () => { clockCalls++; },
+        locked: () => '',
+        pendingChanged: () => {},
+    });
+    director.setWork(work);
+    await director.open();
+    await director.handleAction('step');
+
+    const slot = find('[data-hunk-slot="director"]');
+    assert.match(slot.innerHTML, /data-hunk-action="apply"/);
+    assert.doesNotMatch(slot.innerHTML, /data-hunk-action="apply"\s+disabled/);
+
+    // Conflict flips -> refresh() MUST disable hunk apply button immediately
+    view.conflict = true;
+    director.refresh();
+    assert.match(slot.innerHTML, /data-hunk-action="apply"\s+disabled/);
+    const blockedClick = await director.handleHunkClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+    });
+    assert.equal(blockedClick, true);
+    assert.equal(work.writing.scenes[0].text, origText, 'conflicted state MUST block hunk apply');
+
+    // Clear conflict -> stale scene text edit MUST also disable hunk apply
+    view.conflict = false;
+    work.writing.scenes[0].text = origText + '（手动修改）';
+    director.refresh();
+    assert.match(slot.innerHTML, /data-hunk-action="apply"\s+disabled/);
+
+    // Restore baseline -> enabled again
+    work.writing.scenes[0].text = origText;
+    director.refresh();
+    assert.doesNotMatch(slot.innerHTML, /data-hunk-action="apply"\s+disabled/);
+
+    // Apply hunk -> preserves publicProjections, worldInfo, rotation, and calls showClock()
+    await director.handleHunkClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+    });
+    const appliedScene = work.writing.scenes[0];
+    assert.equal(appliedScene.progress.rotation, 3, 'hunk apply MUST advance rotation');
+    assert.deepEqual(appliedScene.worldInfo, stepWorldInfo, 'hunk apply MUST save worldInfo');
+    assert.deepEqual(work.writing.worldInfo, stepWorldInfo, 'hunk apply MUST update writing.worldInfo');
+    assert.ok(Array.isArray(appliedScene.publicProjections) && appliedScene.publicProjections.length >= 1, 'strict multi-actor hunk apply MUST populate publicProjections');
+    assert.equal(clockCalls, 1, 'hunk apply MUST call showClock()');
+
+    // Verify next actor's projected <当前场景正文> leaks ZERO private inner monologue or secret
+    const projectedForShen = projectSceneTextForActor(appliedScene, { id: 'char-shen' }, true);
+    assert.doesNotMatch(projectedForShen, /心里暗想|绝不能让|怀表夹层/);
+    assert.match(projectedForShen, /巡夜人抬手压低帽檐/);
+
+    // 1-step atomic undo -> restores exact pre-apply text, rotation, worldInfo, publicProjections, and calls showClock()
+    await director.handleHunkClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+    });
+    assert.equal(appliedScene.text, origText);
+    assert.equal(appliedScene.progress.rotation, 2, 'undo MUST restore pre-apply rotation');
+    assert.equal(appliedScene.worldInfo, undefined, 'undo MUST remove newly added scene worldInfo');
+    assert.equal(work.writing.worldInfo, undefined, 'undo MUST remove newly added writing.worldInfo');
+    assert.equal(appliedScene.publicProjections, undefined, 'undo MUST restore pre-apply publicProjections');
+    assert.equal(clockCalls, 2, 'undo MUST call showClock()');
+});
+
+test('Regression [P1-1]: Review disputed hunk apply requires confirmation and cancelling leaves text & candidate intact', async () => {
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    const origText = '旧句甲。\n\n旧句乙。';
+    const revisedText = '新句甲。\n\n旧句乙。';
+    const work = {
+        id: 'work-r1',
+        title: '审稿测试',
+        connectionId: 'conn-1',
+        contentRevision: 1,
+        writing: {
+            kind: 'original',
+            brief: '简述',
+            activeSceneId: 's1',
+            scenes: [{ id: 's1', title: '第一场', text: origText }],
+            review: {
+                checks: ['continuity'],
+                instructions: '',
+                maxRounds: 1,
+                polish: false,
+                models: { review: '', revise: '', polish: '' },
+                reviewers: [{
+                    name: '审稿人B',
+                    instructions: '',
+                    checks: ['continuity'],
+                    connectionId: 'conn-1',
+                    when: 'always',
+                }],
+            },
+        },
+    };
+    const view = { draft: work, connections: [{ id: 'conn-1', name: 'Stub' }], dirty: false, conflict: false, busy: '' };
+    const queue = [
+        JSON.stringify({ status: 'fail', issues: [{ quote: '旧句甲。', evidence: '两处事实冲突', suggestion: '改为新句甲。' }] }),
+        JSON.stringify({ status: 'fail', issues: [{ quote: '旧句甲。', evidence: '两处事实冲突', suggestion: '改为新句甲。' }] }),
+        JSON.stringify({ replacement: '新句甲。' }),
+        JSON.stringify({ status: 'pass', issues: [] }),
+        JSON.stringify({ status: 'uncertain', issues: [{ quote: '旧句乙。', evidence: '分歧依据', suggestion: '待定' }] }),
+    ];
+    let replaceCalls = 0;
+    const api = {
+        createTask: () => ({
+            turn: { finishReason: 'stop' },
+            truncated: false,
+            async run() { return queue.shift(); },
+            stop() {},
+        }),
+    };
+    const prevWindow = globalThis.window;
+    let confirmAnswer = false;
+    let confirmCalls = 0;
+    globalThis.window = {
+        confirm() { confirmCalls++; return confirmAnswer; },
+    };
+    try {
+        const review = createReview({
+            find,
+            api,
+            view,
+            locked: () => '',
+            replaceText: value => { replaceCalls++; work.writing.scenes[0].text = value; },
+            changed: () => {},
+            stateChanged: () => {},
+        });
+        review.setWork(work);
+        await review.handleAction('repair');
+
+        const slot = find('[data-hunk-slot="review"]');
+        assert.match(slot.innerHTML, /data-hunk-action="apply"/);
+
+        // Cancel confirm -> text untouched, candidate intact
+        confirmAnswer = false;
+        await review.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'review', hunkAction: 'apply' } }) },
+        });
+        assert.equal(confirmCalls, 1);
+        assert.equal(replaceCalls, 0);
+        assert.equal(work.writing.scenes[0].text, origText);
+        assert.match(slot.innerHTML, /data-hunk-action="apply"/, 'cancelled confirm MUST keep hunk panel intact');
+
+        // Confirm -> applies cleanly
+        confirmAnswer = true;
+        await review.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'review', hunkAction: 'apply' } }) },
+        });
+        assert.equal(confirmCalls, 2);
+        assert.equal(replaceCalls, 1);
+        assert.equal(work.writing.scenes[0].text, revisedText);
+    } finally {
+        globalThis.window = prevWindow;
+    }
+});
+
+test('Regression [P1-2]: Budget getTurnAttachment dynamically filters pinMemorySceneIds per task/scene/actor and omits mismatched fingerprint', async () => {
+    const work = {
+        id: 'work-p12',
+        writing: {
+            activeSceneId: 's3',
+            research: { strict: true },
+            scenes: [
+                { id: 's0', title: '场0', text: '正文0', memory: { text: '公开记忆0', sourceText: '正文0', visibleTo: null } },
+                { id: 's1', title: '场1', text: '正文1', memory: { text: '沈遥私密记忆1', sourceText: '正文1', visibleTo: ['shen'] } },
+                { id: 's2', title: '场2', text: '正文2已改写', memory: { text: '过期记忆2', sourceText: '完全不同的旧正文2内容很长很长很长', visibleTo: null } },
+                { id: 's3', title: '场3', text: '正文3' },
+            ],
+        },
+    };
+    const view = { draft: work, dirty: false };
+    const fp = 'a'.repeat(64);
+    const budget = createBudgetController({
+        find: () => makeFakeElement(),
+        api: {
+            previewContext: async () => ({
+                planFingerprint: fp,
+                budget: { usedTokens: 100, workingBudget: 1000, hardInputBudget: 2000, overBudget: false, clippedCount: 0 },
+                availableMemoryPins: [{ sceneId: 's0' }, { sceneId: 's1' }],
+                blocks: [],
+                omittedSummary: { budget: { total: 0 }, nonBudget: { duplicateSource: 0, staleSource: 0, other: 0 }, totalUnique: 0 },
+            }),
+        },
+        view,
+        getSpec: () => ({ kind: 'direct', sceneId: 's3', content: '推进' }),
+    });
+    budget.setWork(work);
+    budget.open('director');
+    await budget.fetchPreview('director');
+    // Pin both public s0 and Shen-private s1 while in narrator mode
+    budget.handleChange({ dataset: { budgetPin: 's0' }, checked: true });
+    budget.handleChange({ dataset: { budgetPin: 's1' }, checked: true });
+    await budget.fetchPreview('director');
+
+    // 1. Narrator direct on s3 keeps both s0 & s1 and keeps fingerprint
+    const narratorAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's3', content: '推进' });
+    assert.deepEqual(narratorAttach.contextOverrides.pinMemorySceneIds, ['s0', 's1']);
+    assert.equal(narratorAttach.expectedPlanFingerprint, fp);
+
+    // 2. Public-only plan in strict mode drops private s1 and omits expectedPlanFingerprint
+    const planAttach = budget.getTurnAttachment('director', { kind: 'plan', sceneId: 's3', content: '调度' });
+    assert.deepEqual(planAttach.contextOverrides.pinMemorySceneIds, ['s0']);
+    assert.equal(planAttach.expectedPlanFingerprint, undefined);
+
+    // 3. Public-only rewrite in strict mode drops private s1
+    const rewriteAttach = budget.getTurnAttachment('director', { kind: 'rewrite', sceneId: 's3', content: '重写' });
+    assert.deepEqual(rewriteAttach.contextOverrides.pinMemorySceneIds, ['s0']);
+    assert.equal(rewriteAttach.expectedPlanFingerprint, undefined);
+
+    // 4. Actor 'lin' drops Shen-private s1
+    const linAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's3', actorId: 'lin', content: '推进' });
+    assert.deepEqual(linAttach.contextOverrides.pinMemorySceneIds, ['s0']);
+    assert.equal(linAttach.expectedPlanFingerprint, undefined);
+
+    // 5. Switched to earlier scene s0 -> drops all pins (zero unexpected 422!)
+    const earlierAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's0', content: '推进' });
+    assert.equal(earlierAttach.contextOverrides, undefined);
+    assert.equal(earlierAttach.expectedPlanFingerprint, undefined);
+
+    // 6. Zero-memory task 'extract' -> drops all pins
+    const extractAttach = budget.getTurnAttachment('director', { kind: 'extract', sceneId: 's3', content: '提取' });
+    assert.equal(extractAttach.contextOverrides, undefined);
+});
+
+test('Regression [P1-3]: IME isComposing / keyCode=229 inside open Cmd+K does NOT jump or close', () => {
+    let jumped = '';
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = { activeElement: null };
+    try {
+        const peek = createPeekController({
+            find,
+            view: {
+                draft: {
+                    id: 'w1',
+                    writing: {
+                        activeSceneId: 's1',
+                        scenes: [
+                            { id: 's1', title: '雾港码头', text: '一' },
+                            { id: 's2', title: '北塔钟楼', text: '二' },
+                        ],
+                    },
+                },
+            },
+            jumpToScene: id => { jumped = id; },
+        });
+        peek.openCmdK();
+        assert.equal(peek.cmdkOpen, true);
+
+        for (const ev of [
+            { key: 'Enter', isComposing: true, preventDefault() {}, stopPropagation() {} },
+            { key: 'Escape', isComposing: true, preventDefault() {}, stopPropagation() {} },
+            { key: 'ArrowDown', isComposing: true, preventDefault() {}, stopPropagation() {} },
+            { key: 'Enter', isComposing: false, keyCode: 229, preventDefault() {}, stopPropagation() {} },
+        ]) {
+            assert.equal(peek.handleKeydown(ev), false);
+            assert.equal(peek.cmdkOpen, true, 'IME composing key MUST keep Cmd+K open');
+            assert.equal(jumped, '', 'IME composing key MUST NOT jump scene');
+        }
+    } finally {
+        globalThis.document = prevDoc;
+    }
+});
+
+test('Regression [P2-2]: Hunk onApply error preserves hunk panel & displays error without clearing candidate', async () => {
+    const slot = makeFakeElement();
+    const undoSlot = makeFakeElement();
+    const find = sel => (sel === '[data-hunk-slot="review"]' ? slot : undoSlot);
+    const scene = { id: 's1', text: '旧句一\n旧句二' };
+
+    const hunk = createHunkController({
+        scope: 'review',
+        find,
+        getCurrentScene: () => scene,
+        canApply: () => true,
+        onApply() {
+            throw new Error('作品总大小超过 16 MiB 上限');
+        },
+        onUndo() {},
+    });
+    hunk.setCandidate({ sceneId: 's1', originalText: '旧句一\n旧句二', proposedText: '新句一\n旧句二' });
+    assert.match(slot.innerHTML, /data-hunk-action="apply"/);
+
+    await hunk.handleClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'review', hunkAction: 'apply' } }) },
+    });
+    assert.match(slot.innerHTML, /data-hunk-error="review"/, 'error MUST render inside intact hunk panel');
+    assert.match(slot.innerHTML, /16 MiB/, 'error message MUST be displayed');
+    assert.match(slot.innerHTML, /data-hunk-action="apply"/, 'hunk panel MUST remain intact on apply failure');
+    assert.equal(hunk.hasUndo, false, 'failed apply MUST NOT create undo entry');
+});
+
+test('Regression [P2-3]: Muted omission count > 0 in summarizeOmissions & budget drawer, plus Chinese muted label in context audit', () => {
+    const summaryNoMute = summarizeOmissions([
+        { id: 'world:b:1', reason: 'budget' },
+        { id: 'derived:1', reason: 'duplicate-source' },
+    ]);
+    assert.equal(summaryNoMute.muted, undefined);
+
+    const summaryMuted = summarizeOmissions([
+        { id: 'writing:voice', reason: 'muted' },
+        { id: 'world:b:1', reason: 'muted' },
+    ]);
+    assert.equal(summaryMuted.muted, 2);
+
+    const drawerHtml = renderBudgetDrawer({
+        scope: 'director',
+        preview: {
+            budget: { usedTokens: 500, workingBudget: 2000, hardInputBudget: 4000, overBudget: false, clippedCount: 0 },
+            omittedSummary: summaryMuted,
+            blocks: [
+                { key: 'voice', category: 'voice', label: '文风与语癖参考', required: false, canMute: true, included: false, clipped: false, estimatedTokens: 80, reason: 'muted' },
+                { key: 'world:0', category: 'world', label: '世界书条目 #1', required: false, canMute: true, included: false, clipped: false, estimatedTokens: 120, reason: 'muted' },
+            ],
+            availableMemoryPins: [],
+            muteableCategories: [],
+        },
+        overrides: { slimMode: 'none', muteCategories: ['voice', 'world'], pinMemorySceneIds: [] },
+        loading: false,
+        error: '',
+        driftNotice: '',
+        dirty: false,
+        hasOverrides: true,
+    });
+    assert.match(drawerHtml, /已静音 2 项/);
+
+    const contextHtml = renderContext({
+        kind: 'direct',
+        mode: 'chat',
+        messages: [],
+        skills: [],
+        estimatedTokens: 100,
+        budget: { workingBudget: 1000, hardInputBudget: 2000, safetyTokens: 200 },
+        omitted: [{ source: 'voice', reason: 'muted' }],
+        truncated: false,
+        calibration: { calibrated: false, method: 'est' },
+        omittedSummary: summaryMuted,
+    });
+    assert.match(contextHtml, /本次已静音/);
+    assert.doesNotMatch(contextHtml, /（muted）/);
+});
+
+test('Regression [P2-4]: Review summary strip updates on scene switch and omits dead locate buttons when quote missing', async () => {
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    const work = {
+        id: 'work-p24',
+        title: '摘要条测试',
+        connectionId: 'conn-1',
+        contentRevision: 1,
+        writing: {
+            kind: 'original',
+            brief: '简述',
+            activeSceneId: 's1',
+            scenes: [
+                { id: 's1', title: '第一场·码头', text: '旧句甲存在于本场。\n\n旧句乙也存在于本场。' },
+                { id: 's2', title: '第二场·钟楼', text: '完全不同的第二场正文。' },
+            ],
+            review: { checks: ['continuity'], instructions: '', maxRounds: 1, polish: false, models: { review: '', revise: '', polish: '' } },
+        },
+    };
+    const view = { draft: work, connections: [{ id: 'conn-1', name: 'Stub' }], dirty: false, conflict: false, busy: '' };
+    const queue = [
+        JSON.stringify({ status: 'fail', issues: [{ quote: '旧句甲存在于本场。', evidence: '依据1', suggestion: '改1' }] }),
+        JSON.stringify({ replacement: '返修后新句甲。' }),
+        JSON.stringify({
+            status: 'fail',
+            issues: [
+                { quote: '旧句乙也存在于本场。', evidence: '仍在原稿中', suggestion: '改乙' },
+                { quote: '返修后新句甲。', evidence: '仅在候选稿中不在原稿', suggestion: '改新甲' },
+            ],
+        }),
+    ];
+    const api = {
+        createTask: () => ({
+            turn: { finishReason: 'stop' },
+            truncated: false,
+            async run() { return queue.shift(); },
+            stop() {},
+        }),
+    };
+    const review = createReview({
+        find,
+        api,
+        view,
+        locked: () => '',
+        replaceText: () => {},
+        changed: () => {},
+        stateChanged: () => {},
+    });
+    review.setWork(work);
+    await review.handleAction('repair');
+
+    const strip = find('[data-review-summary-strip]');
+    assert.equal(strip.hidden, false);
+    // Only the quote present in currentScene().text renders a locate button; revised-only quote has NO locate button
+    assert.equal((strip.innerHTML.match(/data-review-action="locate-quote"/g) || []).length, 1);
+
+    // Switch scene -> refresh() MUST hide locate buttons and label original scene title
+    work.writing.activeSceneId = 's2';
+    review.refresh();
+    assert.equal((strip.innerHTML.match(/data-review-action="locate-quote"/g) || []).length, 0);
+    assert.match(strip.innerHTML, /所属场景：第一场·码头/);
+});
+
+test('Regression [P2-5]: Muting world preserves subset monotonicity with mutually-exclusive group and recursively-triggered required:true entry', async t => {
+    const app = await startFixture();
+    t.after(() => app.close());
+    const { services } = app.application;
+    const { build } = prepareWriting(services, {
+        title: '世界书单调性测试',
+        characters: [{ kind: 'character', name: '林舟', data: { description: '巡夜人' } }],
+        worldbooks: [{
+            kind: 'worldbook',
+            name: '互斥与递归世界书',
+            data: {
+                entries: [
+                    // Higher priority optional entry wins group 'weather' in unmuted baseline
+                    { id: 'opt-winner', keys: ['灯塔'], group: 'weather', priority: 20, required: false, content: 'OPT_WINNER 触发关键词：密约暗号' },
+                    // Lower priority required:true entry is BLOCKED by opt-winner in unmuted baseline -> MUST NOT be promoted when muting 'world'!
+                    { id: 'req-blocked', keys: ['灯塔'], group: 'weather', priority: 1, required: true, content: 'REQ_BLOCKED_MUST_NOT_PROMOTE' },
+                    // Recursively-triggered required:true entry activated by opt-winner -> MUST remain included when muting 'world'!
+                    { id: 'req-recursive', keys: ['密约暗号'], recursive: true, priority: 5, required: true, content: 'REQ_RECURSIVE_MUST_STAY' },
+                ],
+            },
+        }],
+        connectionId: app.connection.id,
+        writing: {
+            version: 1,
+            kind: 'original',
+            brief: '简述',
+            activeSceneId: 's1',
+            scenes: [{ id: 's1', title: '场1', text: '灯塔夜雾。' }],
+            sources: { characterIds: ['lin.png'], worldbookIds: ['互斥与递归世界书'] },
+        },
+    });
+    const conversationId = services.store.createConversationWithResources(build).id;
+    const snapshot = services.store.getConversation(conversationId);
+    const dummyPreflight = () => ({
+        connection: { ...app.connection.data, id: app.connection.id, revision: 1 },
+        capability: { supported: true, types: ['auxiliary'], tools: false, media: [] },
+        chosen: {},
+    });
+
+    const unmuted = compileWritingPlan(services.store, snapshot, {
+        schemaVersion: 1, type: 'auxiliary', content: '灯塔雾浓', writingTask: { kind: 'direct', sceneId: 's1' },
+    }, { compile: compileContext, preflight: dummyPreflight });
+    const unmutedWorldIds = unmuted.plan.blocks.filter(b => b.id.startsWith('world:')).map(b => b.id);
+    assert.ok(unmutedWorldIds.some(id => id.endsWith(':opt-winner')));
+    assert.ok(unmutedWorldIds.some(id => id.endsWith(':req-recursive')));
+    assert.ok(!unmutedWorldIds.some(id => id.endsWith(':req-blocked')), 'baseline must block req-blocked');
+
+    const muted = compileWritingPlan(services.store, snapshot, {
+        schemaVersion: 1,
+        type: 'auxiliary',
+        content: '灯塔雾浓',
+        writingTask: { kind: 'direct', sceneId: 's1', contextOverrides: { muteCategories: ['world'] } },
+    }, { compile: compileContext, preflight: dummyPreflight });
+    const mutedWorldIds = muted.plan.blocks.filter(b => b.id.startsWith('world:')).map(b => b.id);
+    assert.ok(!mutedWorldIds.some(id => id.endsWith(':opt-winner')), 'optional world entry must be muted');
+    assert.ok(!mutedWorldIds.some(id => id.endsWith(':req-blocked')), 'muting world MUST NOT promote blocked group entry');
+    assert.ok(mutedWorldIds.some(id => id.endsWith(':req-recursive')), 'muting world MUST preserve recursively-triggered required:true entry');
+    for (const id of mutedWorldIds) {
+        assert.ok(unmutedWorldIds.includes(id), `subset monotonicity violated: ${id} not in unmuted baseline`);
     }
 });
