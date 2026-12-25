@@ -109,6 +109,7 @@ export function createWorkspaceRouter(services, options = {}) {
                 'not-found': '找不到作品或绑定的素材。',
                 'invalid-writing': '请选择已保存的作品。',
                 'workspace-resource-unavailable': '所选素材缺失、无法读取或格式无效。',
+                'writing-size-limit': error.message,
             }[error.code] ?? {
                 'worldbook.keys.regex': '世界书正则不受支持，请简化正则或改用普通关键词。',
                 'worldbook.entry.delay': '请检查世界书延迟值并启用按采纳步数计时。',
@@ -124,7 +125,7 @@ export function createWorkspaceRouter(services, options = {}) {
         if (res.headersSent) return next(error);
         const known = error instanceof ProtocolError;
         const status = error.type === 'entity.too.large' ? 413 : error.type === 'entity.parse.failed' ? 400 : known ? error.status : 500;
-        const safe = known && ['workspace-unsupported', 'workspace-resource-unavailable', 'schema-version'].includes(error.code);
+        const safe = known && ['workspace-unsupported', 'workspace-resource-unavailable', 'schema-version', 'writing-size-limit'].includes(error.code);
         res.status(status).json({ error: { code: safe ? error.code : status === 413 ? 'request-too-large' : status === 500 ? 'workspace-start-failed' : 'workspace-validation-failed',
             message: safe ? error.message : 'Workspace resources could not be prepared for Agent',
             ...(safe && error.details ? { details: error.details } : {}) } });

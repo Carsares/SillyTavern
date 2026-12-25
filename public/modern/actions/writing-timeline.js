@@ -118,7 +118,7 @@ export function editTimeline(writing, { action, name, selected, id, at, light = 
         return result;
     }
     const previousBytes = writingByteSize(writing);
-    if (['checkpoint', 'restore', 'fork'].includes(action)) checkWritingSize(writing, previousBytes);
+    if (['checkpoint', 'restore', 'fork'].includes(action)) checkWritingSize(writing);
     if (action === 'rename') {
         if (!name) throw new Error('请填写当前线名称。');
         timeline.name = name;
@@ -139,6 +139,6 @@ export function editTimeline(writing, { action, name, selected, id, at, light = 
         for (const key of lineFields) delete result[key];
         Object.assign(result, data);
     }
-    checkWritingSize(result, previousBytes);
+    if (action !== 'switch') checkWritingSize(result, previousBytes);
     return result;
 }

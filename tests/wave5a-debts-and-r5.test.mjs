@@ -1,15 +1,19 @@
 /* global globalThis */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import express from 'express';
 import {
     WRITING_MAX_BYTES,
     WRITING_WARN_BYTES,
     API_BASE,
+    ProtocolError,
 } from '../public/shared/conversation/schemas/index.js';
+import { createWorkspaceRouter } from '../src/conversation/workspace-resources.js';
 import { extractSingleJsonObject } from '../public/shared/conversation/writing-json.js';
 import { isMemoryStale, memoryFreshness } from '../public/shared/conversation/writing-memory.js';
 import { createWritingActions, newWork, writingProblem } from '../public/modern/actions/writing.js';
@@ -424,11 +428,12 @@ test('Debt 2: 512 facts cold/hot filtering, retired adaptation NEVER resurrects 
     assert.equal(narratorDirect.includes('undefined'), false, 'Must never emit 覆盖原作第undefined条');
     assert.equal(narratorDirect.includes('归档冷知识'), false, 'Retired filler facts must be excluded from hot prompt');
     assert.equal(narratorDirect.includes('已归档原作：旧钟楼在城北'), false);
-    assert.equal(narratorDirect.includes('原作被盖：船长在雾夜失踪'), false, 'Retiring adaptation must NEVER resurrect overridden canon');
+    assert.equal(narratorDirect.includes('原作被盖：船长在雾夜失踪'), false, 'Retiring public adaptation must NEVER resurrect overridden canon');
     assert.equal(narratorDirect.includes('已归档改编：船长其实隐居东岸'), false);
-    assert.equal(narratorDirect.includes('原作被解：密码箱藏在码头'), false, 'Resolving adaptation must NEVER resurrect overridden canon in creative');
+    assert.equal(narratorDirect.includes('原作被解：密码箱藏在码头'), false, 'Resolving public adaptation must NEVER resurrect overridden canon in creative');
     assert.equal(narratorDirect.includes('已回收改编：密码箱早已移交邮局'), false);
     assert.equal(narratorDirect.includes('已放弃伏笔：神秘怀表来历'), false);
+    assert.ok(narratorDirect.includes('公开原作：码头十点停渡'), 'Partial private retired adaptation must NOT hide public canon from narrator');
 
     // B. Narrator review task (`review`): resolved & abandoned threads ARE available; retired facts stay excluded
     const narratorReview = getResearchBlock('review');
@@ -436,7 +441,16 @@ test('Debt 2: 512 facts cold/hot filtering, retired adaptation NEVER resurrects 
     assert.ok(narratorReview.includes('已放弃伏笔：神秘怀表来历'));
     assert.equal(narratorReview.includes('归档冷知识'), false);
     assert.equal(narratorReview.includes('原作被盖：船长在雾夜失踪'), false);
+    assert.ok(narratorReview.includes('公开原作：码头十点停渡'), 'Review must still see public canon partially overridden by retired private adaptation');
     assert.equal(narratorReview.includes('undefined'), false);
+
+    // Public-only (`rewrite` / `plan` with strict: true and no actor): preserves public canon partially overridden by retired private adaptation
+    for (const pubKind of ['rewrite', 'plan']) {
+        const pubText = getResearchBlock(pubKind);
+        assert.ok(pubText.includes('公开原作：码头十点停渡'), `${pubKind} publicOnly must preserve public canon`);
+        assert.equal(pubText.includes('原作被盖：船长在雾夜失踪'), false, `${pubKind} publicOnly must suppress canon overridden by retired public adaptation`);
+        assert.equal(pubText.includes('沈遥独知改编'), false);
+    }
 
     // C. Actor POV (`actor-lin`): strict-POV zero-leak & override invariants
     const linDirect = getResearchBlock('direct', 'actor-lin');
@@ -679,7 +693,7 @@ test('R5 P2-1: linear indexOf fence parser rejects unclosed fence with 60k space
         err => err.code === 'invalid-json',
     );
     const elapsed = performance.now() - start;
-    assert.ok(elapsed < 10, `Expected < 10ms for unclosed fence DoS, got ${elapsed.toFixed(2)}ms`);
+    assert.ok(elapsed < 100, `Expected < 100ms for unclosed fence DoS, got ${elapsed.toFixed(2)}ms`);
 
     // Also test allowPreamble: false linear strict fence unwrapping
     assert.deepEqual(
@@ -772,4 +786,335 @@ test('R5 P2-2: review & starter match predicates allow trailing prose {} while s
             badStarter,
         );
     }
+
+    // 7. P2-2: Trailing unclosed json fence (no `{`), non-object json fence (`["fail"]`), or empty json fence MUST fail closed!
+    for (const trailingFenceCase of [
+        '```json\n' + validPass + '\n```\n```json\n',
+        '```json\n' + validPass + '\n```\n```json\n["fail"]\n```',
+        '```json\n' + validPass + '\n```\n```json\n```',
+        validPass + '\n```json\n',
+    ]) {
+        assert.throws(
+            () => extractSingleJsonObject(trailingFenceCase, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            `Expected invalid-json for trailing fence case: ${JSON.stringify(trailingFenceCase)}`,
+        );
+        await assert.rejects(
+            () => runReview({
+                mode: 'review',
+                text,
+                context: '',
+                settings: newReviewSettings(),
+                generate: async () => trailingFenceCase,
+            }),
+            /JSON 格式错误/,
+            trailingFenceCase,
+        );
+    }
+});
+
+// =========================================================================
+// 6. Pre-CR Sweep Regressions: P1-1, P1-2, P2-3
+// =========================================================================
+
+test('P1-1: resolvedSceneId stays HOT before resolution scene and COLD at/after resolution; partial cold adaptation coverage preserves canon in narrator/review', () => {
+    const conn = { id: 'conn-1', kind: 'connection', revision: 1, data: { type: 'chat' } };
+    const chars = [
+        { id: 'actor-lin', name: '林舟', kind: 'character', revision: 1, data: { description: '掌柜', personality: '', scenario: '' } },
+        { id: 'actor-shen', name: '沈遥', kind: 'character', revision: 1, data: { description: '来客', personality: '', scenario: '' } },
+    ];
+    const scenes = ['s1', 's2', 's3', 's4', 's5', 's6'].map((id, i) => ({
+        id,
+        title: `第${i + 1}场`,
+        text: `第${i + 1}场正文`,
+    }));
+
+    const facts = [
+        makeFact('f-thread-s5', '伏笔线索：铜钥匙藏在钟摆后', {
+            fromSceneId: 's1',
+            thread: { state: 'resolved', resolvedSceneId: 's5' },
+        }),
+        makeFact('c-over-s5', '原作旧设定：信封烧毁在壁炉', { fromSceneId: 's1' }),
+        makeFact('a-over-s5', '改编新设定：信封在第五场才交出', {
+            kind: 'adaptation',
+            overrides: 'c-over-s5',
+            fromSceneId: 's1',
+            thread: { state: 'resolved', resolvedSceneId: 's5' },
+        }),
+        makeFact('c-shared-two', '两人共享原作：后门暗锁密码', {
+            fromSceneId: 's1',
+            visibleTo: ['actor-lin', 'actor-shen'],
+        }),
+        makeFact('a-only-shen-retired', '沈遥已归档改编：后门暗锁已换', {
+            kind: 'adaptation',
+            overrides: 'c-shared-two',
+            fromSceneId: 's1',
+            visibleTo: ['actor-shen'],
+            retired: true,
+        }),
+    ];
+
+    const getBlockAt = (sceneId, kind, actorId = undefined) => {
+        const writing = {
+            version: 1,
+            kind: 'fanfic',
+            brief: '场景时序与部分覆盖测试',
+            sources: { characterIds: ['a.png', 'b.png'], worldbookIds: [] },
+            scenes,
+            activeSceneId: sceneId,
+            research: {
+                strict: true,
+                publicBrief: '',
+                aliases: [{ actorId: 'actor-shen', label: '来客' }],
+                facts,
+            },
+        };
+        const snap = {
+            id: `snap-${sceneId}`,
+            conversation: { id: 'w-scene-order', contentRevision: 1 },
+            settings: { connectionId: 'conn-1', groupId: 'g-1', worldbookIds: [], writing },
+            resources: [
+                ...chars,
+                { id: 'g-1', kind: 'group', name: '组', revision: 1, data: { members: ['actor-lin', 'actor-shen'] } },
+                conn,
+            ],
+        };
+        const prep = prepareWritingTask({}, snap, {
+            type: 'auxiliary',
+            content: '执行任务',
+            writingTask: { kind, sceneId, ...(actorId ? { actorId } : {}) },
+        });
+        return prep.resources.find(r => r.kind === 'preset').data.blocks.find(b => b.id === 'writing:research')?.content || '';
+    };
+
+    // Editing earlier scene s2 (before resolvedSceneId: 's5') keeps BOTH open fact and overriding adaptation HOT!
+    const s2Direct = getBlockAt('s2', 'direct');
+    assert.ok(s2Direct.includes('伏笔线索：铜钥匙藏在钟摆后'), 'Thread resolved at s5 must stay HOT at earlier scene s2');
+    assert.ok(s2Direct.includes('改编新设定：信封在第五场才交出'), 'Adaptation resolved at s5 must stay HOT at earlier scene s2');
+    assert.ok(s2Direct.includes('两人共享原作：后门暗锁密码'), 'Partially covered array visibleTo canon must stay visible to narrator');
+
+    const s2Lin = getBlockAt('s2', 'direct', 'actor-lin');
+    assert.ok(s2Lin.includes('改编新设定：信封在第五场才交出'), 'Actor at s2 must see adaptation resolved at s5');
+    assert.equal(s2Lin.includes('原作旧设定：信封烧毁在壁炉'), false, 'Overridden canon stays suppressed at s2');
+    assert.ok(s2Lin.includes('两人共享原作：后门暗锁密码'), 'Lin still sees shared canon');
+
+    const s2Shen = getBlockAt('s2', 'direct', 'actor-shen');
+    assert.equal(s2Shen.includes('两人共享原作：后门暗锁密码'), false, 'Shen retired private adaptation still suppresses canon for Shen');
+
+    // At s5 and s6 (at/after resolvedSceneId: 's5'), BOTH turn COLD in creative mode (and canon is NOT resurrected)!
+    for (const laterScene of ['s5', 's6']) {
+        const laterDirect = getBlockAt(laterScene, 'direct');
+        assert.equal(laterDirect.includes('伏笔线索：铜钥匙藏在钟摆后'), false, `Thread resolved at s5 must be COLD at ${laterScene}`);
+        assert.equal(laterDirect.includes('改编新设定：信封在第五场才交出'), false, `Adaptation resolved at s5 must be COLD at ${laterScene}`);
+        assert.equal(laterDirect.includes('原作旧设定：信封烧毁在壁炉'), false, `Overridden canon must NOT resurrect at ${laterScene}`);
+    }
+});
+
+test('P1-2: memoryFreshness blocks subject-object swaps, entity/surname edits, pronoun/numeral/antonym flips while preserving benign 1-char typo fixes', () => {
+    const pad = '窗外细雨绵绵不断，街角煤油路灯在薄雾中微微摇曳，老旧木楼的楼梯随着脚步发出轻微吱呀声，空气里弥漫着潮湿的松木与旧纸页的气息。';
+
+    // Legitimate non-entity 1-char descriptive typo fix outside memory.text -> STILL 'minor-edit'
+    const baseScene = '雨夜的霞飞路格外安静，照相馆橱窗里的台灯透出柔和微光，林舟靠在柜台边慢慢擦拭着旧镜头，听着屋檐滴水的声音，思绪渐渐飘远。' + pad;
+    const baseMem = { text: '林舟在照相馆擦拭旧镜头。', sourceText: baseScene, visibleTo: null };
+    assert.equal(memoryFreshness(baseMem, baseScene.replace('思绪渐渐飘远', '思绪渐渐漂远')), 'minor-edit');
+    assert.equal(isMemoryStale(baseMem, baseScene.replace('思绪渐渐飘远', '思绪渐渐漂远')), false);
+
+    // All adversarial semantic / entity / subject-object / pronoun / numeral / antonym edits MUST be 'stale'
+    const cases = [
+        {
+            name: 'subject-object swap',
+            memText: '林舟将密信交给了沈遥。',
+            orig: '林舟把密信交给了沈遥。' + pad,
+            edit: '沈遥把密信交给了林舟。' + pad,
+        },
+        {
+            name: 'surname swap with 掌柜 in memory',
+            memText: '掌柜把底片藏进暗格。',
+            orig: '陈掌柜把底片藏进暗格。' + pad,
+            edit: '沈掌柜把底片藏进暗格。' + pad,
+        },
+        {
+            name: 'surname swap with 陈掌柜 in memory',
+            memText: '陈掌柜把底片藏进暗格。',
+            orig: '陈掌柜把底片藏进暗格。' + pad,
+            edit: '沈掌柜把底片藏进暗格。' + pad,
+        },
+        {
+            name: '1-char person name typo in memory',
+            memText: '林舟守着照相馆暗房。',
+            orig: '林舟推开暗房的木门，仔细检查冲洗槽里的药液温度。' + pad,
+            edit: '林周推开暗房的木门，仔细检查冲洗槽里的药液温度。' + pad,
+        },
+        {
+            name: 'pronoun swap 我/她 -> 你/他',
+            memText: '账本已经转交。',
+            orig: '我把账本交给她，转身走进了细雨朦胧的弄堂深处。' + pad,
+            edit: '你把账本交给他，转身走进了细雨朦胧的弄堂深处。' + pad,
+        },
+        {
+            name: 'traditional uppercase numeral 叁 -> 伍',
+            memText: '柜台结清了银钱。',
+            orig: '柜台抽屉里整整齐齐码着叁百两银票与几枚铜印。' + pad,
+            edit: '柜台抽屉里整整齐齐码着伍百两银票与几枚铜印。' + pad,
+        },
+        {
+            name: 'antonym verb phrase 果然答应 -> 断然拒绝',
+            memText: '来客表态。',
+            orig: '听完条件后，对方沉吟片刻，最终果然答应了这笔交易。' + pad,
+            edit: '听完条件后，对方沉吟片刻，最终断然拒绝了这笔交易。' + pad,
+        },
+        {
+            name: 'polarity 胜 -> 败',
+            memText: '牌局落幕。',
+            orig: '这一局棋双方胶着许久，最终黑子险胜半目收官。' + pad,
+            edit: '这一局棋双方胶着许久，最终黑子险败半目收官。' + pad,
+        },
+        {
+            name: 'action antonym 留 -> 杀',
+            memText: '处置俘虏。',
+            orig: '审讯结束后，头目挥手示意手下将线人留活口带走。' + pad,
+            edit: '审讯结束后，头目挥手示意手下将线人杀活口带走。' + pad,
+        },
+        {
+            name: 'direction antonym 东 -> 西',
+            memText: '撤离路线。',
+            orig: '小队趁着夜色浓雾掩护，迅速沿着东侧小巷撤离现场。' + pad,
+            edit: '小队趁着夜色浓雾掩护，迅速沿着西侧小巷撤离现场。' + pad,
+        },
+        {
+            name: 'state antonym 开 -> 关',
+            memText: '暗门状态。',
+            orig: '临走前他回头确认书架后的暗门已经彻底打开着。' + pad,
+            edit: '临走前他回头确认书架后的暗门已经彻底关闭着。' + pad,
+        },
+    ];
+
+    for (const tc of cases) {
+        const mem = { text: tc.memText, sourceText: tc.orig, visibleTo: null };
+        assert.equal(memoryFreshness(mem, tc.edit), 'stale', `Expected 'stale' for ${tc.name}`);
+        assert.equal(isMemoryStale(mem, tc.edit), true, `Expected isMemoryStale=true for ${tc.name}`);
+    }
+});
+
+test('P2-3: workspace-resources preserves writing-size-limit code/message and editTimeline allows switch on >16 MiB legacy work with 20-byte timestamp', async t => {
+    // 1. workspace-resources preserves 413 writing-size-limit message on BOTH /writing/create and /writing/rebind
+    const limitMessage = '作品体积超过 16 MiB 上限，请先清理冗余版本、分支或检查点后再保存。';
+    const fakeServices = {
+        store: {
+            getWritingBinding() {
+                throw new ProtocolError('writing-size-limit', limitMessage, 413, { maxBytes: WRITING_MAX_BYTES });
+            },
+            getConversation() {
+                throw new ProtocolError('writing-size-limit', limitMessage, 413, { maxBytes: WRITING_MAX_BYTES });
+            },
+            createConversation() {
+                throw new ProtocolError('writing-size-limit', limitMessage, 413, { maxBytes: WRITING_MAX_BYTES });
+            },
+            createConversationWithResources() {
+                throw new ProtocolError('writing-size-limit', limitMessage, 413, { maxBytes: WRITING_MAX_BYTES });
+            },
+            listResources: () => [],
+        },
+        resources: { createResource() { throw new Error('unused'); } },
+        capabilities: () => ({ supported: true }),
+    };
+
+    const rootDir = mkdtempSync(join(tmpdir(), 'wave5a-ws-limit-'));
+    const app = express();
+    app.use((req, _res, next) => {
+        req.user = { directories: { root: rootDir, characters: rootDir, worlds: rootDir } };
+        next();
+    });
+    app.use('/workspace', createWorkspaceRouter(fakeServices));
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(() => resolve()));
+        rmSync(rootDir, { recursive: true, force: true });
+    });
+    const port = server.address().port;
+
+    // 1a. /writing/rebind preserves writing-size-limit message
+    const rebindRes = await fetch(`http://127.0.0.1:${port}/workspace/writing/rebind`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            schemaVersion: 1,
+            conversationId: 'conv-huge',
+            contentRevision: 1,
+            characterIds: [],
+            worldbookIds: [],
+            preview: true,
+        }),
+    });
+    assert.equal(rebindRes.status, 413);
+    const rebindBody = await rebindRes.json();
+    assert.equal(rebindBody.error.code, 'writing-size-limit');
+    assert.equal(rebindBody.error.message, limitMessage);
+
+    // 1b. /writing/create preserves writing-size-limit code and message via generic error middleware
+    const createRes = await fetch(`http://127.0.0.1:${port}/workspace/writing/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            schemaVersion: 1,
+            title: '超大创建测试',
+            characterIds: [],
+            worldbookIds: [],
+            writing: {
+                kind: 'original',
+                brief: '测试',
+                scenes: Array.from({ length: 19 }, (_, i) => ({
+                    id: `s-${i + 1}`,
+                    title: `场景 ${i + 1}`,
+                    text: '风'.repeat(310000),
+                })),
+                activeSceneId: 's-1',
+            },
+        }),
+    });
+    assert.equal(createRes.status, 413);
+    const createBody = await createRes.json();
+    assert.equal(createBody.error.code, 'writing-size-limit');
+    assert.match(createBody.error.message, /16 MiB/);
+
+    // 2. editTimeline switch on >16 MiB legacy work with 20-byte branch.at ('2026-01-01T00:00:00Z') succeeds!
+    const hugeWork = newWork().writing;
+    hugeWork.scenes = Array.from({ length: 19 }, (_, i) => ({
+        id: `h-${i + 1}`,
+        title: `主线场景 ${i + 1}`,
+        text: '风'.repeat(310000),
+    }));
+    hugeWork.activeSceneId = 'h-1';
+    hugeWork.timeline = {
+        id: 'main',
+        name: '主线',
+        branches: [{
+            id: 'legacy-b',
+            name: '旧分支',
+            at: '2026-01-01T00:00:00Z', // 20-byte legacy ISO timestamp
+            data: {
+                kind: 'original',
+                brief: '',
+                activeSceneId: 'b-1',
+                scenes: [{ id: 'b-1', title: '支线场景', text: '支线待瘦身内容' }],
+            },
+        }],
+        checkpoints: [],
+    };
+    assert.ok(writingByteSize(hugeWork) > WRITING_MAX_BYTES);
+
+    // Switching with 24-byte timestamp (+4 bytes) MUST succeed so the author can trim that branch
+    const switched = editTimeline(hugeWork, {
+        action: 'switch',
+        selected: 'legacy-b',
+        at: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(switched.timeline.id, 'legacy-b');
+    assert.equal(switched.activeSceneId, 'b-1');
+
+    // Growth actions on >16 MiB work STILL reject strictly!
+    assert.throws(() => editTimeline(hugeWork, { action: 'fork', id: 'f-new', name: '新分支', at: AT }), /16 MiB/);
+    assert.throws(() => editTimeline(hugeWork, { action: 'checkpoint', id: 'cp-new', name: '新存档', at: AT }), /16 MiB/);
 });

@@ -182,18 +182,19 @@ async function run() {
     const unitName = `novel-modern-wave5a-test-${rand}.service`;
     const unitPath = path.join(SYSTEMD_USER_DIR, unitName);
     const tempDir = mkdtempSync(path.join(tmpdir(), 'wave5a-self-heal-'));
-    const stateHome = path.join(tempDir, 'home');
-    const dataRoot = path.join(tempDir, 'data');
-    const configPath = path.join(tempDir, 'config.yaml');
-    mkdirSync(stateHome, { recursive: true, mode: 0o700 });
-    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
-
-    const port = await findFreePort();
-    assert.notEqual(port, 18001, 'Test must never bind live port 18001');
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const stub = await startHangingModelStub();
+    let stub = null;
 
     try {
+        const stateHome = path.join(tempDir, 'home');
+        const dataRoot = path.join(tempDir, 'data');
+        const configPath = path.join(tempDir, 'config.yaml');
+        mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+        mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+
+        const port = await findFreePort();
+        assert.notEqual(port, 18001, 'Test must never bind live port 18001');
+        const baseUrl = `http://127.0.0.1:${port}`;
+        stub = await startHangingModelStub();
         writeFileSync(configPath, buildTempConfigYaml(dataRoot, port), 'utf8');
         const template = readFileSync(TEMPLATE_PATH, 'utf8');
         const rendered = renderTemplate(template, {
@@ -338,7 +339,7 @@ async function run() {
             liveServiceUntouched: { unit: liveUnit, mainPid: livePidBefore, activeState: liveStateBefore },
         }, null, 2));
     } finally {
-        await stub.close();
+        await stub?.close();
         try { systemctl('stop', unitName); } catch { /* ignore */ }
         try { systemctl('reset-failed', unitName); } catch { /* ignore */ }
         try { unlinkSync(unitPath); } catch { /* ignore */ }

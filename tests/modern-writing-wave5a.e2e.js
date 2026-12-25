@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { write as writeCard } from '../src/character-card-parser.js';
@@ -20,7 +21,23 @@ const MATRIX_COMBOS = [
 ];
 
 const AGENT_API = '/api/conversation/v1';
-const SCREENSHOT_DIR = process.env.WAVE5A_SCREENSHOT_DIR || '/tmp/wave5a-screenshots';
+const EXPLICIT_SCREENSHOT_DIR = process.env.WAVE5A_SCREENSHOT_DIR || '';
+let tempScreenshotDir = '';
+
+function getScreenshotDir() {
+    if (EXPLICIT_SCREENSHOT_DIR) return EXPLICIT_SCREENSHOT_DIR;
+    if (!tempScreenshotDir) {
+        tempScreenshotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave5a-e2e-shots-'));
+    }
+    return tempScreenshotDir;
+}
+
+test.afterAll(() => {
+    if (tempScreenshotDir) {
+        fs.rmSync(tempScreenshotDir, { recursive: true, force: true });
+        tempScreenshotDir = '';
+    }
+});
 const BASE_SCENE_TEXT = '雨夜的霞飞路格外安静，照相馆橱窗里的台灯透出柔和微光，林舟靠在柜台边慢慢擦拭着旧镜头，听着屋檐滴水的声音，思绪渐渐飘远。街角路灯被雾气晕开，偶尔有黄包车夫拉着车铃匆匆经过，车轮碾过积水发出轻响，留下一串很快被雨水抹平的痕迹。';
 const TYPO_SCENE_TEXT = BASE_SCENE_TEXT.replace('擦拭着旧镜头', '擦拭地旧镜头');
 const PLOT_EDIT_TEXT = BASE_SCENE_TEXT + '突然有人破门而入，掏出一封带血的电报拍在柜台上。';
@@ -100,9 +117,10 @@ async function scrollBelowStickyHeader(page, locator, padding = 10) {
 }
 
 async function saveShot(page, comboPrefix, name) {
-    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    const dir = getScreenshotDir();
+    fs.mkdirSync(dir, { recursive: true });
     await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, `${comboPrefix}-${name}.png`),
+        path: path.join(dir, `${comboPrefix}-${name}.png`),
         fullPage: false,
     });
 }

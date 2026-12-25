@@ -39,30 +39,78 @@ export const MAX_TRANSPORTS = 32;
 
 export function createTransportCache(createTransport, maxSize = MAX_TRANSPORTS) {
     const transports = new Map();
-    return {
-        get size() { return transports.size; },
-        get(key, connection) {
-            if (transports.has(key)) {
-                const existing = transports.get(key);
-                transports.delete(key);
-                transports.set(key, existing);
-                return existing;
+    const evictedPending = new Set();
+
+    function closeEntry(entry) {
+        if (!entry || entry.closed) return;
+        entry.closed = true;
+        evictedPending.delete(entry);
+        try { entry.transport?.close?.(); } catch { /* Ignore close failure during eviction or shutdown. */ }
+    }
+
+    function getOrCreateEntry(key, connection) {
+        if (transports.has(key)) {
+            const existing = transports.get(key);
+            transports.delete(key);
+            transports.set(key, existing);
+            return existing;
+        }
+        if (transports.size >= maxSize) {
+            let idleKey;
+            for (const [candidateKey, candidate] of transports) {
+                if (candidate.refCount === 0) {
+                    idleKey = candidateKey;
+                    break;
+                }
             }
-            if (transports.size >= maxSize) {
+            if (idleKey !== undefined) {
+                const evicted = transports.get(idleKey);
+                transports.delete(idleKey);
+                closeEntry(evicted);
+            } else {
                 const oldestKey = transports.keys().next().value;
                 const evicted = transports.get(oldestKey);
                 transports.delete(oldestKey);
-                try { evicted?.close?.(); } catch { /* Ignore close failure during eviction. */ }
+                evicted.pendingClose = true;
+                evictedPending.add(evicted);
             }
-            const created = createTransport(connection);
-            transports.set(key, created);
-            return created;
+        }
+        const entry = { key, transport: createTransport(connection), refCount: 0, pendingClose: false, closed: false };
+        transports.set(key, entry);
+        return entry;
+    }
+
+    return {
+        get size() { return transports.size; },
+        get(key, connection) {
+            return getOrCreateEntry(key, connection).transport;
+        },
+        acquire(key, connection) {
+            const entry = getOrCreateEntry(key, connection);
+            entry.refCount++;
+            let released = false;
+            return {
+                transport: entry.transport,
+                fetch: entry.transport.fetch,
+                release() {
+                    if (released) return;
+                    released = true;
+                    entry.refCount = Math.max(0, entry.refCount - 1);
+                    if (entry.refCount === 0 && entry.pendingClose) {
+                        closeEntry(entry);
+                    }
+                },
+            };
         },
         clear() {
-            for (const transport of transports.values()) {
-                try { transport?.close?.(); } catch { /* Ignore close failure during shutdown. */ }
+            for (const entry of transports.values()) {
+                closeEntry(entry);
             }
             transports.clear();
+            for (const entry of [...evictedPending]) {
+                closeEntry(entry);
+            }
+            evictedPending.clear();
         },
     };
 }
@@ -78,8 +126,24 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
     const retrievalInstances = new Map();
     const activeSnapshots = new Map();
     const transports = createTransportCache(connection => createConnectionFetch(connection, { fetch: fetchImpl }), MAX_TRANSPORTS);
+    async function withConnectionFetch(connection, fn) {
+        const lease = transports.acquire(JSON.stringify(connection), connection);
+        try {
+            return await fn(lease.fetch);
+        } finally {
+            lease.release();
+        }
+    }
     function connectionFetch(connection) {
-        return transports.get(JSON.stringify(connection), connection).fetch;
+        const key = JSON.stringify(connection);
+        return async (...args) => {
+            const lease = transports.acquire(key, connection);
+            try {
+                return await lease.fetch(...args);
+            } finally {
+                lease.release();
+            }
+        };
     }
     try {
         const rawTrace = createTraceService({ store });
@@ -198,25 +262,26 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
                         kind: options.requestPlan.type === 'auxiliary' ? 'memory' : 'text', traceId: options.traceId }) : undefined;
                     if (providerJob && options.traceId) store.saveTrace({ id: options.traceId, conversationId, turnId: parentTrace?.turnId,
                         providerJob: { id: providerJob.id, resumed: Boolean(providerJob.jobId), originalTraceId: providerJob.traceId } });
-                    let chosen = override;
-                    const fetch = connectionFetch(c);
-                    if (!chosen && c.executor === 'claude') chosen = createClaudeExecutor({ onRequest, fetch });
-                    else if (!chosen && c.executor === 'codex') chosen = createCodexExecutor({ onRequest, fetch });
-                    else if (!chosen && ['openai', 'openai-compatible', 'openai_compatible'].includes(c.provider) && c.type !== 'text' && !needsMediaBridge(c)) chosen = createPiExecutor({ onRequest, fetch });
-                    else if (!chosen) chosen = createPiExecutor({ onRequest, fetch,
-                        streamFn: createProviderStream(c, { fetch, ...(providerJob ? { jobId: providerJob.jobId, onJob: providerJob.onJob } : {}), ...(c.type === 'text' ? { renderPrompt: frozenTextPrompt(options.requestPlan) } : {}) }),
-                        model: createProviderModel(c), capabilityResolver: capabilities });
-                    const previousSnapshot = activeSnapshots.get(turnId);
-                    if (turnId) activeSnapshots.set(turnId, options.snapshot);
-                    try {
-                        const result = await chosen.runTurn({ ...options, connection: c });
-                        await providerJob?.finish();
-                        return { ...result, ...(result.media ? { media: await registerMedia(result.media, options.signal) } : {}) };
-                    } catch (error) { await providerJob?.fail(error); throw error; } finally {
-                        if (turnId && activeSnapshots.get(turnId) === options.snapshot) {
-                            if (previousSnapshot) activeSnapshots.set(turnId, previousSnapshot); else activeSnapshots.delete(turnId);
+                    return withConnectionFetch(c, async fetch => {
+                        let chosen = override;
+                        if (!chosen && c.executor === 'claude') chosen = createClaudeExecutor({ onRequest, fetch });
+                        else if (!chosen && c.executor === 'codex') chosen = createCodexExecutor({ onRequest, fetch });
+                        else if (!chosen && ['openai', 'openai-compatible', 'openai_compatible'].includes(c.provider) && c.type !== 'text' && !needsMediaBridge(c)) chosen = createPiExecutor({ onRequest, fetch });
+                        else if (!chosen) chosen = createPiExecutor({ onRequest, fetch,
+                            streamFn: createProviderStream(c, { fetch, ...(providerJob ? { jobId: providerJob.jobId, onJob: providerJob.onJob } : {}), ...(c.type === 'text' ? { renderPrompt: frozenTextPrompt(options.requestPlan) } : {}) }),
+                            model: createProviderModel(c), capabilityResolver: capabilities });
+                        const previousSnapshot = activeSnapshots.get(turnId);
+                        if (turnId) activeSnapshots.set(turnId, options.snapshot);
+                        try {
+                            const result = await chosen.runTurn({ ...options, connection: c });
+                            await providerJob?.finish();
+                            return { ...result, ...(result.media ? { media: await registerMedia(result.media, options.signal) } : {}) };
+                        } catch (error) { await providerJob?.fail(error); throw error; } finally {
+                            if (turnId && activeSnapshots.get(turnId) === options.snapshot) {
+                                if (previousSnapshot) activeSnapshots.set(turnId, previousSnapshot); else activeSnapshots.delete(turnId);
+                            }
                         }
-                    }
+                    });
                 },
             };
         }
@@ -291,10 +356,12 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
                     const accounting = auxiliaryTrace(connection, { conversationId }, 'embedding');
                     let result;
                     try {
-                        const adapter = createProviderAdapter({ ...connection, type: 'embedding' }, { fetch: connectionFetch(connection), onRequest: accounting.onRequest });
-                        const capability = getAuxiliaryCapabilities({ ...connection, type: 'embedding' });
-                        result = await adapter.embed(texts, { signal, ...(capability.operationParameters?.embed?.includes('inputType')
-                            ? { inputType: purpose === 'query' ? 'search_query' : 'search_document' } : {}) });
+                        result = await withConnectionFetch(connection, async fetch => {
+                            const adapter = createProviderAdapter({ ...connection, type: 'embedding' }, { fetch, onRequest: accounting.onRequest });
+                            const capability = getAuxiliaryCapabilities({ ...connection, type: 'embedding' });
+                            return adapter.embed(texts, { signal, ...(capability.operationParameters?.embed?.includes('inputType')
+                                ? { inputType: purpose === 'query' ? 'search_query' : 'search_document' } : {}) });
+                        });
                     } catch (error) { accounting.fail(); throw error; }
                     accounting.finish(result.usage);
                     signal?.throwIfAborted();
@@ -322,8 +389,10 @@ export function createConversationServices({ directory, fetch: fetchImpl, execut
             const accounting = auxiliaryTrace(connection, { conversationId, turnId }, 'image', providerJob?.id);
             let result;
             try {
-                const adapter = createProviderAdapter({ ...connection, type: 'image' }, { fetch: connectionFetch(connection), onRequest: accounting.onRequest });
-                result = await adapter.generateImage({ prompt, idempotencyKey, signal, ...(providerJob ? { jobId: providerJob.jobId, onJob: providerJob.onJob } : {}) });
+                result = await withConnectionFetch(connection, async fetch => {
+                    const adapter = createProviderAdapter({ ...connection, type: 'image' }, { fetch, onRequest: accounting.onRequest });
+                    return adapter.generateImage({ prompt, idempotencyKey, signal, ...(providerJob ? { jobId: providerJob.jobId, onJob: providerJob.onJob } : {}) });
+                });
             } catch (error) { accounting.fail(); await providerJob?.fail(); throw error; }
             // Persist usage and artifacts even if cancellation arrived after the chargeable result.
             accounting.finish(result.usage);

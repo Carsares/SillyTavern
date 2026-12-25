@@ -159,10 +159,21 @@ function castText(characters, actor, research, publicOnly) {
 export const PROGRESS_FIELD_MAX_CHARS = 800;
 const MEMORY_BLOCK_MAX_CHARS = 2000;
 
-function isColdFact(fact, kind) {
+function isColdFact(fact, kind, order, current) {
     if (fact.retired === true) return true;
-    if (kind !== 'review' && (fact.thread?.state === 'resolved' || fact.thread?.state === 'abandoned')) return true;
+    if (kind !== 'review' && (fact.thread?.state === 'resolved' || fact.thread?.state === 'abandoned')) {
+        const resolvedSceneId = fact.thread.resolvedSceneId;
+        return !resolvedSceneId || (order.has(resolvedSceneId) && order.get(resolvedSceneId) <= current);
+    }
     return false;
+}
+
+function isFullyCoveredByColdAdaptations(fact, coldAdapts) {
+    if (!coldAdapts.length) return false;
+    if (fact.visibleTo === null) return coldAdapts.some(a => a.visibleTo === null);
+    if (!Array.isArray(fact.visibleTo) || fact.visibleTo.length === 0) return false;
+    return fact.visibleTo.every(id => coldAdapts.some(a => a.visibleTo === null
+        || (Array.isArray(a.visibleTo) && a.visibleTo.includes(id))));
 }
 
 function researchText({ research, scenes, activeSceneId }, characters, actor, kind) {
@@ -178,8 +189,8 @@ function researchText({ research, scenes, activeSceneId }, characters, actor, ki
     // 2. Compute overridden canons from ALL permittedFacts BEFORE cold/hot filtering
     // so retiring or resolving an adaptation NEVER resurrects its overridden canon.
     const overridden = new Set(permittedFacts.map(fact => fact.overrides).filter(Boolean));
-    // 3. Filter out cold facts (retired across all tasks; resolved/abandoned threads in creative tasks).
-    const hotFacts = permittedFacts.filter(fact => !isColdFact(fact, kind));
+    // 3. Filter out cold facts (retired across all tasks; resolved/abandoned threads at or before current scene in creative tasks).
+    const hotFacts = permittedFacts.filter(fact => !isColdFact(fact, kind, order, current));
     if (actor) {
         // Titles, citations and internal IDs can themselves reveal an identity.
         return ['只按当前视点已知的事实行动，未经告知不得推断其他人物的真实身份。',
@@ -194,9 +205,24 @@ function researchText({ research, scenes, activeSceneId }, characters, actor, ki
     }
 
     // In narrator/review mode, drop a canon whose overriding adaptation(s) are all cold
-    // so retiring/resolving an adaptation never resurrects its overridden canon here either.
+    // ONLY when those cold adaptations completely cover the canon's visibility scope,
+    // so retiring/resolving a private adaptation never hides public canon from other actors or review.
     const hotOverridden = new Set(hotFacts.map(fact => fact.overrides).filter(Boolean));
-    const displayFacts = hotFacts.filter(fact => !overridden.has(fact.id) || hotOverridden.has(fact.id));
+    const coldOverridesByTarget = new Map();
+    for (const fact of permittedFacts) {
+        if (fact.overrides && isColdFact(fact, kind, order, current)) {
+            let list = coldOverridesByTarget.get(fact.overrides);
+            if (!list) {
+                list = [];
+                coldOverridesByTarget.set(fact.overrides, list);
+            }
+            list.push(fact);
+        }
+    }
+    const displayFacts = hotFacts.filter(fact => {
+        if (!overridden.has(fact.id) || hotOverridden.has(fact.id)) return true;
+        return !isFullyCoveredByColdAdaptations(fact, coldOverridesByTarget.get(fact.id) ?? []);
+    });
 
     const names = new Map(characters.map((card, index) => [card.id, `人物${index + 1}（${card.name}）`]));
     const numbers = new Map(displayFacts.map((fact, index) => [fact.id, index + 1]));

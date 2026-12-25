@@ -352,12 +352,13 @@ function unwrapStrictFence(cleaned) {
  * Strictly linear O(n) fenced code-block extractor using `indexOf('```')`.
  * Zero regex backtracking even on unclosed fences with tens of thousands of spaces.
  * @param {string} cleaned
- * @returns {Array<{ start: number, end: number, isJson: boolean, body: string }>}
+ * @returns {{ blocks: Array<{ start: number, end: number, isJson: boolean, body: string }>, unclosedStart: number }}
  */
 function extractFencedBlocks(cleaned) {
     const blocks = [];
     const len = cleaned.length;
     let pos = 0;
+    let unclosedStart = -1;
     while (pos < len) {
         const open = cleaned.indexOf('```', pos);
         if (open === -1) break;
@@ -376,7 +377,10 @@ function extractFencedBlocks(cleaned) {
         if (i < len && cleaned[i] === '\n') i++;
 
         const close = cleaned.indexOf('```', i);
-        if (close === -1) break;
+        if (close === -1) {
+            unclosedStart = open;
+            break;
+        }
         blocks.push({
             start: open,
             end: close + 3,
@@ -385,7 +389,7 @@ function extractFencedBlocks(cleaned) {
         });
         pos = close + 3;
     }
-    return blocks;
+    return { blocks, unclosedStart };
 }
 
 /**
@@ -423,7 +427,7 @@ export function extractSingleJsonObject(raw, {
     }
 
     // 1. Prefer fenced code blocks (preferring ```json blocks when present).
-    const fencedBlocks = extractFencedBlocks(cleaned);
+    const { blocks: fencedBlocks, unclosedStart } = extractFencedBlocks(cleaned);
 
     if (!preferLast) {
         const orderedFences = [
@@ -453,6 +457,12 @@ export function extractSingleJsonObject(raw, {
         if (chosenFence) {
             const { block, scan, selected } = chosenFence;
             if (scan.lastMalformedStart >= selected.end) {
+                throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+            }
+            if (unclosedStart >= block.end) {
+                throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+            }
+            if (fencedBlocks.some(other => other.start >= block.end && other.isJson)) {
                 throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
             }
             const tail = cleaned.slice(block.end);
@@ -486,7 +496,7 @@ export function extractSingleJsonObject(raw, {
         throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
     }
     const { selected } = selectJsonCandidate(scan.found, { preferLast, match });
-    if (preferLast && scan.lastMalformedStart >= selected.end) {
+    if (preferLast && (scan.lastMalformedStart >= selected.end || unclosedStart >= selected.end)) {
         throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
     }
     return selected.value;
