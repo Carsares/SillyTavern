@@ -1162,4 +1162,151 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         assert.equal(okRun.turn.starterResult.quirks.length, 1);
         assert.equal(okRun.turn.starterResult.quirks[0].quote, UNPREVIEWED_CHAR_SENTINEL);
     });
+
+    test('9. P1-01 (R3): 绑定角色或群组在预览后被删除 -> starter 返回原子 HTTP 409 conflict 且 0 上游请求（非 404）', async () => {
+        async function createIsolatedWork(title, characterIds) {
+            const s1 = `scene-${randomUUID().slice(0, 8)}`;
+            const createRes = await server.client.post(`${AGENT_API}/workspace/writing/create`, {
+                schemaVersion: SCHEMA_VERSION,
+                title,
+                characterIds,
+                worldbookIds: [],
+                connectionId: stubConnectionId,
+                writing: {
+                    kind: 'original',
+                    brief: '用于验证删除绑定资源时返回 409 冲突。',
+                    scenes: [{ id: s1, title: '第一场', text: '' }],
+                    activeSceneId: s1,
+                },
+            });
+            assert.equal(createRes.status, 201, `Create work(${title}) failed: ${createRes.text}`);
+            const cid = createRes.data.conversationId;
+            const snapRes = await server.client.get(`${AGENT_API}/conversations/${encodeURIComponent(cid)}`);
+            assert.equal(snapRes.status, 200, `GET work(${title}) failed: ${snapRes.text}`);
+            return { cid, sceneId: s1, snap: snapRes.data };
+        }
+
+        // (a) Single-character work: freeze starter resourceRevisions -> DELETE bound character -> 409 conflict & 0 upstream calls
+        {
+            const { cid, sceneId, snap } = await createIsolatedWork('Wave4C 删除单角色测试', [aliceAvatar]);
+            const frozenRevs = starterResourceRevisions(snap.conversation.settings, snap.resources);
+            const charId = snap.conversation.settings.characterId;
+            const charRes = snap.resources.find(r => r.kind === 'character' && r.id === charId);
+            assert.ok(charRes, 'Expected bound single character');
+            assert.deepEqual(frozenRevs, { [charId]: charRes.revision });
+
+            const delChar = await server.client.request('DELETE', `${AGENT_API}/resources/${encodeURIComponent(charId)}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: charRes.revision },
+            });
+            assert.equal(delChar.status, 200, `DELETE character failed: ${delChar.text}`);
+
+            stub.clearRequests();
+            const starterRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '测试已删除单角色的起稿卡拦截',
+                writingTask: { kind: 'starter', sceneId, resourceRevisions: frozenRevs },
+            });
+            assert.equal(starterRes.status, 409, `Expected 409 on deleted character, got ${starterRes.status}: ${starterRes.text}`);
+            assert.equal(starterRes.data?.error?.code, 'conflict');
+            assert.match(starterRes.data?.error?.message ?? '', /重新预览后再发送/);
+            assert.equal(stub.requests.length, 0, 'Deleted bound character MUST send 0 upstream LLM requests');
+
+            // Even with empty resourceRevisions {}, missing bound character still fails closed with 409 conflict
+            const emptyRevsRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '测试空映射对已删除角色的拦截',
+                writingTask: { kind: 'starter', sceneId, resourceRevisions: {} },
+            });
+            assert.equal(emptyRevsRes.status, 409, `Expected 409 for {} on deleted character, got ${emptyRevsRes.status}: ${emptyRevsRes.text}`);
+            assert.equal(emptyRevsRes.data?.error?.code, 'conflict');
+
+            // Non-starter task on the same work keeps strict 404 for missing character resource, and 0 upstream requests
+            const nonStarterRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '非起稿卡任务应保持严格资源校验',
+                writingTask: { kind: 'direct', sceneId },
+            });
+            assert.equal(nonStarterRes.status, 404, `Expected 404 for non-starter with deleted character, got ${nonStarterRes.status}: ${nonStarterRes.text}`);
+            assert.equal(stub.requests.length, 0);
+        }
+
+        // (b) Group-bound work: DELETE bound member character -> 409 conflict & 0 upstream calls
+        {
+            const { cid, sceneId, snap } = await createIsolatedWork('Wave4C 删除群成员测试', [aliceAvatar, bobAvatar]);
+            const frozenRevs = starterResourceRevisions(snap.conversation.settings, snap.resources);
+            const groupRes = snap.resources.find(r => r.kind === 'group' && r.id === snap.conversation.settings.groupId);
+            assert.ok(groupRes, 'Expected bound group');
+            const memberId = groupRes.data.members[1];
+            const memberRes = snap.resources.find(r => r.kind === 'character' && r.id === memberId);
+            assert.ok(memberRes, 'Expected bound group member character');
+
+            const delMember = await server.client.request('DELETE', `${AGENT_API}/resources/${encodeURIComponent(memberId)}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: memberRes.revision },
+            });
+            assert.equal(delMember.status, 200, `DELETE group member failed: ${delMember.text}`);
+
+            stub.clearRequests();
+            const starterRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '测试已删除群成员的起稿卡拦截',
+                writingTask: { kind: 'starter', sceneId, resourceRevisions: frozenRevs },
+            });
+            assert.equal(starterRes.status, 409, `Expected 409 on deleted group member, got ${starterRes.status}: ${starterRes.text}`);
+            assert.equal(starterRes.data?.error?.code, 'conflict');
+            assert.match(starterRes.data?.error?.message ?? '', /重新预览后再发送/);
+            assert.equal(stub.requests.length, 0, 'Deleted group member MUST send 0 upstream LLM requests');
+        }
+
+        // (c) Group-bound work: DELETE bound group resource -> 409 conflict & 0 upstream calls
+        {
+            const { cid, sceneId, snap } = await createIsolatedWork('Wave4C 删除群组测试', [aliceAvatar, bobAvatar]);
+            const frozenRevs = starterResourceRevisions(snap.conversation.settings, snap.resources);
+            const groupRes = snap.resources.find(r => r.kind === 'group' && r.id === snap.conversation.settings.groupId);
+            assert.ok(groupRes, 'Expected bound group');
+            assert.equal(frozenRevs[groupRes.id], groupRes.revision);
+
+            const delGroup = await server.client.request('DELETE', `${AGENT_API}/resources/${encodeURIComponent(groupRes.id)}`, {
+                body: { schemaVersion: SCHEMA_VERSION, expectedRevision: groupRes.revision },
+            });
+            assert.equal(delGroup.status, 200, `DELETE group failed: ${delGroup.text}`);
+
+            stub.clearRequests();
+            const starterRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '测试已删除群组的起稿卡拦截',
+                writingTask: { kind: 'starter', sceneId, resourceRevisions: frozenRevs },
+            });
+            assert.equal(starterRes.status, 409, `Expected 409 on deleted group, got ${starterRes.status}: ${starterRes.text}`);
+            assert.equal(starterRes.data?.error?.code, 'conflict');
+            assert.match(starterRes.data?.error?.message ?? '', /重新预览后再发送/);
+            assert.equal(stub.requests.length, 0, 'Deleted bound group MUST send 0 upstream LLM requests');
+
+            // Missing connection still rejects with 422 and 0 upstream requests
+            const missingConnRes = await server.client.post(`${AGENT_API}/conversations/${encodeURIComponent(cid)}/turns`, {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'auxiliary',
+                clientRequestId: randomUUID(),
+                expectedContentRevision: snap.conversation.contentRevision,
+                content: '测试缺失连接优先级',
+                writingTask: { kind: 'starter', sceneId, connectionId: 'missing-conn-p101', resourceRevisions: frozenRevs },
+            });
+            assert.equal(missingConnRes.status, 422, `Expected 422 on missing connection, got ${missingConnRes.status}: ${missingConnRes.text}`);
+            assert.equal(stub.requests.length, 0);
+        }
+    });
 });

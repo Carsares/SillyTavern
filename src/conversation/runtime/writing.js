@@ -4,6 +4,7 @@ import { validTaste } from '../../../public/shared/conversation/writing-taste.js
 import { expandMacros } from '../../../public/shared/conversation/macros/index.js';
 import {
     STARTER_RESOURCE_CONFLICT_MESSAGE,
+    hasMissingStarterResource,
     invariant,
     matchStarterResourceRevisions,
     starterResourceRevisions,
@@ -290,21 +291,24 @@ export function prepareWritingTask(store, snapshot, request) {
     const task = validateWritingTask(request);
 
     const { writing, turnTimeoutMs } = snapshot.settings;
-    const characters = writingCharacters(snapshot.settings, id => snapshot.resources.find(item => item.id === id));
-    const selected = snapshot.resources.filter(item => item.kind === 'worldbook' && snapshot.settings.worldbookIds?.includes(item.id));
-    // The full timeline is validated on write. No inactive line participates in generation.
-    const activeWriting = writing && { ...writing, timeline: undefined };
-    checkWriting(activeWriting, { characters, books: selected, previous: activeWriting });
     const starter = task.kind === 'starter';
     if (starter) {
         const expectedRevisions = starterResourceRevisions(snapshot.settings, snapshot.resources);
         invariant(
-            matchStarterResourceRevisions(task.resourceRevisions, expectedRevisions),
+            !hasMissingStarterResource(snapshot.settings, snapshot.resources)
+            && matchStarterResourceRevisions(task.resourceRevisions, expectedRevisions),
             'conflict',
             STARTER_RESOURCE_CONFLICT_MESSAGE,
             409,
             { expectedRevisions },
         );
+    }
+    const characters = writingCharacters(snapshot.settings, id => snapshot.resources.find(item => item.id === id));
+    const selected = snapshot.resources.filter(item => item.kind === 'worldbook' && snapshot.settings.worldbookIds?.includes(item.id));
+    // The full timeline is validated on write. No inactive line participates in generation.
+    const activeWriting = writing && { ...writing, timeline: undefined };
+    checkWriting(activeWriting, { characters, books: selected, previous: activeWriting });
+    if (starter) {
         invariant(writing.scenes.length > 0 && task.sceneId === writing.scenes[0].id, 'invalid-scene', '起稿卡仅支持首场', 422);
     }
     invariant(writing.activeSceneId === task.sceneId, 'revision-conflict', '当前场景已变化，请刷新作品后重试', 409);

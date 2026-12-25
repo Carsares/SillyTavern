@@ -462,7 +462,7 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
         error => error.status === 422,
     );
 
-    // P1-01: starter with stale/missing/extra resourceRevisions -> 409 conflict
+    // P1-01: starter with stale/missing/extra resourceRevisions or missing/deleted bound character/group -> 409 conflict
     for (const staleRevs of [{}, { 'actor-uuid-1': 2 }, { 'actor-uuid-1': 1, 'extra-id': 1 }]) {
         assert.throws(
             () => prepareWritingTask({}, snapOf(), {
@@ -472,6 +472,27 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
             JSON.stringify(staleRevs),
         );
     }
+    const deletedCharSnap = {
+        ...snapOf(),
+        resources: [{ ...chars[0], missing: true, deletedAt: at }, conn],
+    };
+    assert.throws(
+        () => prepareWritingTask({}, deletedCharSnap, {
+            type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1', resourceRevisions: { 'actor-uuid-1': 1 } },
+        }),
+        error => error.status === 409 && error.code === 'conflict' && error.message.includes('重新预览后再发送'),
+    );
+    const deletedGroupSnap = {
+        ...snapOf(),
+        settings: { ...snapOf().settings, groupId: 'group-del' },
+        resources: [{ id: 'group-del', kind: 'group', name: '已删群组', revision: 1, data: {}, missing: true, deletedAt: at }, ...chars, conn],
+    };
+    assert.throws(
+        () => prepareWritingTask({}, deletedGroupSnap, {
+            type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1', resourceRevisions: {} },
+        }),
+        error => error.status === 409 && error.code === 'conflict' && error.message.includes('重新预览后再发送'),
+    );
 
     // starter on scene 1: no {{ in instruction (G8), macro-expanded once (G7), no mes_example / UUID
     const starterPrep = prepareWritingTask({}, snapOf(), {
@@ -699,12 +720,21 @@ test('R1-9: 64000 个未闭合 { 线性时间失败 (<200ms) 且合法嵌套/前
     const elapsed2 = performance.now() - t1;
     assert.ok(elapsed2 < 200, `Expected <200ms for 12k unclosed '{"a":', got ${elapsed2.toFixed(1)}ms`);
 
-    // Trailing valid JSON after unclosed braces still extracts in O(n)
+    // Unclosed outer JSON objects wrapping an inner object MUST fail closed in O(n) without promoting the inner object
     const t2 = performance.now();
-    const extracted = extractSingleJsonObject(`${'{"a":'.repeat(10000)}{"ok":true}`);
+    assert.throws(
+        () => extractSingleJsonObject(`${'{"a":'.repeat(10000)}{"ok":true}`),
+        error => error.code === 'invalid-json',
+    );
     const elapsed3 = performance.now() - t2;
+    assert.ok(elapsed3 < 50, `Expected <50ms for unclosed nested JSON prefix, got ${elapsed3.toFixed(1)}ms`);
+
+    // Trailing valid JSON after non-JSON prose prefix still extracts in O(n)
+    const t3 = performance.now();
+    const extracted = extractSingleJsonObject(`${'{noise '.repeat(10000)}{"ok":true}`);
+    const elapsed4 = performance.now() - t3;
     assert.deepEqual(extracted, { ok: true });
-    assert.ok(elapsed3 < 200, `Expected <200ms for noisy prefix + valid JSON, got ${elapsed3.toFixed(1)}ms`);
+    assert.ok(elapsed4 < 50, `Expected <50ms for noisy prose prefix + valid JSON, got ${elapsed4.toFixed(1)}ms`);
 });
 
 test('R1-11: writingContext 在 omitted 超过 256 条时仍保留 writing:taste 裁剪项且总数 <= 256', () => {
@@ -798,45 +828,75 @@ test('P1-02: writing-json 跨候选零 inString 污染、末尾截断失败闭�
     assert.equal(reviewRes.report.issues.length, 1);
     assert.equal(reviewRes.report.issues[0].quote, '雨夜');
 
-    // 2. Valid earlier pass followed by unclosed/corrupted trailing object -> MUST fail closed (never silently return pass)
-    const trailingBroken = '{"status":"pass","issues":[]} {"broken":"oops';
-    assert.throws(
-        () => extractSingleJsonObject(trailingBroken, { preferLast: true }),
-        err => err.code === 'invalid-json',
-    );
-    assert.throws(() => readJson(trailingBroken), /JSON 格式错误/);
-    await assert.rejects(
-        () => runReview({
-            mode: 'review',
-            text: '雨夜街角，行人匆匆。',
-            context: '',
-            settings: newReviewSettings(),
-            generate: async () => trailingBroken,
-        }),
-        /JSON 格式错误/,
-    );
+    // 2. Valid earlier pass followed by unclosed/corrupted trailing object (including lone `{` or `{   \n\t`) -> MUST fail closed
+    for (const trailingBroken of [
+        '{"status":"pass","issues":[]} {"broken":"oops',
+        '{"status":"pass","issues":[]} {',
+        '{"status":"pass","issues":[]} {   \n\t',
+    ]) {
+        assert.throws(
+            () => extractSingleJsonObject(trailingBroken, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            `Expected invalid-json for: ${JSON.stringify(trailingBroken)}`,
+        );
+        assert.throws(() => readJson(trailingBroken), /JSON 格式错误/);
+        await assert.rejects(
+            () => runReview({
+                mode: 'review',
+                text: '雨夜街角，行人匆匆。',
+                context: '',
+                settings: newReviewSettings(),
+                generate: async () => trailingBroken,
+            }),
+            /JSON 格式错误/,
+        );
+    }
 
-    // 3. Adversarial DoS inputs all complete in <50ms
+    // 2b. R3 P1-02: Truncated outer object containing complete inner `pass` object -> MUST fail closed (NEVER promote inner `pass`!)
+    for (const nestedTruncated of [
+        '{"status":"fail","issues":[{"nested":{"status":"pass","issues":[]}}',
+        '{"status":"fail","issues":[{"status":"pass","issues":[]}',
+        '{"wrapper":{"status":"pass","issues":[]},"broken":',
+        '{"status":"pass","issues":[]} {"status":"fail","issues":[{"nested":{"status":"pass","issues":[]}}',
+        '{"status":"fail","issues":[{"nested":{"status":"pass","issues":[]}}],"tail":"unclosed',
+    ]) {
+        assert.throws(
+            () => extractSingleJsonObject(nestedTruncated, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            `Must never promote nested object in: ${nestedTruncated}`,
+        );
+        assert.throws(() => readJson(nestedTruncated), /JSON 格式错误/);
+        await assert.rejects(
+            () => runReview({
+                mode: 'review',
+                text: '雨夜街角，行人匆匆。',
+                context: '',
+                settings: newReviewSettings(),
+                generate: async () => nestedTruncated,
+            }),
+            /JSON 格式错误/,
+        );
+    }
+
+    // 3. Adversarial DoS inputs all reject cleanly and complete in <50ms
     const dosCases = [
-        { name: '64k open braces', input: '{'.repeat(64000), expectObject: null },
-        { name: '32k open braces + {}', input: '{'.repeat(32000) + '{}', expectObject: {} },
-        { name: '32k open braces + unclosed quote + }', input: '{'.repeat(32000) + '"unclosed' + '}', expectObject: null },
-        { name: 'unclosed string + 60k open braces', input: '{"a":"' + '{'.repeat(60000), expectObject: null },
-        { name: '5k nested {"a": + 5k }', input: '{"a":'.repeat(5000) + '}'.repeat(5000), expectObject: null },
-        { name: 'pass + 5k nested malformed', input: '{"status":"pass","issues":[]} ' + '{"a":'.repeat(5000) + '}'.repeat(5000), expectObject: null },
+        { name: '64k open braces', input: '{'.repeat(64000) },
+        { name: '32k open braces + 32k close braces', input: '{'.repeat(32000) + '}'.repeat(32000) },
+        { name: '10k nested {"a":', input: '{"a":'.repeat(10000) },
+        { name: '10k nested {"a": + {}', input: '{"a":'.repeat(10000) + '{}' },
+        { name: '32k open braces + {}', input: '{'.repeat(32000) + '{}' },
+        { name: '32k open braces + unclosed quote + }', input: '{'.repeat(32000) + '"unclosed' + '}' },
+        { name: 'unclosed string + 60k open braces', input: '{"a":"' + '{'.repeat(60000) },
+        { name: '5k nested {"a": + 5k }', input: '{"a":'.repeat(5000) + '}'.repeat(5000) },
+        { name: 'pass + 5k nested malformed', input: '{"status":"pass","issues":[]} ' + '{"a":'.repeat(5000) + '}'.repeat(5000) },
     ];
     for (const tc of dosCases) {
         const start = performance.now();
-        if (tc.expectObject !== null) {
-            const val = extractSingleJsonObject(tc.input, { preferLast: true });
-            assert.deepEqual(val, tc.expectObject, tc.name);
-        } else {
-            assert.throws(
-                () => extractSingleJsonObject(tc.input, { preferLast: true }),
-                err => err.code === 'invalid-json',
-                tc.name,
-            );
-        }
+        assert.throws(
+            () => extractSingleJsonObject(tc.input, { preferLast: true }),
+            err => err.code === 'invalid-json',
+            tc.name,
+        );
         const elapsed = performance.now() - start;
         assert.ok(elapsed < 50, `Expected <50ms for "${tc.name}", got ${elapsed.toFixed(1)}ms`);
     }

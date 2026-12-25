@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import {
     SCHEMA_VERSION, RESOURCE_KINDS, TERMINAL_STATES, STARTER_RESOURCE_CONFLICT_MESSAGE,
     canonicalJson, validateTurnRequest, invariant, sourceRef,
-    starterResourceRevisions, matchStarterResourceRevisions,
+    hasMissingStarterResource, starterResourceRevisions, matchStarterResourceRevisions,
 } from '../../../public/shared/conversation/schemas/index.js';
 import { assertValidConnection, resolveWritingConnection } from '../../../public/shared/conversation/writing-tiers.js';
 
@@ -393,17 +393,19 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                     skipPrimaryConnection: Boolean(c.settings.connectionId) && resolvedConnectionId !== c.settings.connectionId,
                 };
             }
-            const before = snapshot(s, cid, true, refOpts);
             if (request.writingTask?.kind === 'starter') {
-                const expectedRevisions = starterResourceRevisions(c.settings, before.resources);
+                const softBefore = snapshot(s, cid, false, refOpts);
+                const expectedRevisions = starterResourceRevisions(c.settings, softBefore.resources);
                 invariant(
-                    matchStarterResourceRevisions(request.writingTask.resourceRevisions, expectedRevisions),
+                    !hasMissingStarterResource(c.settings, softBefore.resources)
+                    && matchStarterResourceRevisions(request.writingTask.resourceRevisions, expectedRevisions),
                     'conflict',
                     STARTER_RESOURCE_CONFLICT_MESSAGE,
                     409,
                     { expectedRevisions },
                 );
             }
+            const before = snapshot(s, cid, true, refOpts);
             let plannedMembers; let pendingEffects = [];
             const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
             if (preflight) { const value = preflight(copy(before), copy(request)); invariant(!value?.then, 'async-preflight', 'Preflight must be synchronous'); if (request.type === 'group' && !request.retryTurnId) plannedMembers = copy(value?.members); }

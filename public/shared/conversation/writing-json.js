@@ -113,14 +113,17 @@ export function hasDuplicateKeysInJson(json) {
  * Finds the matching closing `}` for an opening `{` at `start`, respecting
  * JSON string literals and backslash escapes. Always starts with fresh local
  * parser state so an unclosed quote in an earlier malformed `{` never bleeds
- * into later candidates. Returns `-1` if unbalanced or budget exceeded.
+ * into later candidates. When `nestedStarts` is provided, records every
+ * structurally nested `{` index encountered while `depth >= 1 && !inString`
+ * (never recording `{` inside a broken/unclosed string literal).
+ * Returns `-1` if unbalanced or budget exceeded.
  * @param {string} text
  * @param {number} start
- * @param {Int32Array | null} [remainingCloses]
  * @param {{ steps: number, exceeded: boolean } | null} [budget]
+ * @param {number[] | null} [nestedStarts]
  * @returns {number}
  */
-function findBalancedEnd(text, start, remainingCloses = null, budget = null) {
+function findBalancedEnd(text, start, budget = null, nestedStarts = null) {
     let depth = 0;
     let inString = false;
     let escaped = false;
@@ -149,8 +152,8 @@ function findBalancedEnd(text, start, remainingCloses = null, budget = null) {
         if (ch === '"') {
             inString = true;
         } else if (ch === '{') {
+            if (depth >= 1 && nestedStarts) nestedStarts.push(i);
             depth++;
-            if (remainingCloses && depth > remainingCloses[i + 1]) return -1;
         } else if (ch === '}') {
             depth--;
             if (depth === 0) return i;
@@ -177,20 +180,37 @@ function parsePlainObject(slice) {
     return parsed;
 }
 
-function startsJsonObject(text, pos) {
-    for (let i = pos + 1; i < text.length; i++) {
+/**
+ * Checks whether `{` at `pos` begins a JSON object candidate (including a
+ * truncated `{` + optional whitespace right before EOF, or consecutive `{`
+ * leading into `"`, `}`, or EOF). For non-JSON prose like `{{char}}`, returns
+ * the non-brace index `next` so the caller skips the run in O(1) amortized.
+ * @param {string} text
+ * @param {number} pos
+ * @returns {{ ok: boolean, next: number }}
+ */
+function inspectJsonObjectStart(text, pos) {
+    let i = pos + 1;
+    while (i < text.length) {
         const ch = text[i];
-        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
-        return ch === '"' || ch === '}';
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '{') {
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === '}') return { ok: true, next: pos };
+        return { ok: false, next: i };
     }
-    return false;
+    // Top-level `{` followed only by optional whitespace up to EOF is a
+    // truncated/malformed trailing object candidate.
+    return { ok: true, next: pos };
 }
 
 /**
  * Scans text for balanced `{...}` segments that parse as plain JSON objects.
  * Each candidate `{` starts with fresh local string/brace state so an unclosed
- * quote never swallows a later valid object, while remaining-close pruning and
- * bounded step/parse budgets protect against quadratic DoS.
+ * quote never swallows a later valid object, while suppressing structurally
+ * nested `{` inside failed/unclosed outer JSON objects so an inner object is
+ * never promoted to a standalone top-level result.
  * @param {string} text
  * @returns {{ found: Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>, budgetExceeded: boolean, hasTrailingMalformed: boolean }}
  */
@@ -201,23 +221,35 @@ function scanJsonObjects(text) {
         return { found: [], budgetExceeded: false, hasTrailingMalformed: false };
     }
 
-    const remainingCloses = new Int32Array(len + 1);
-    for (let i = lastClose; i >= 0; i--) {
-        remainingCloses[i] = remainingCloses[i + 1] + (text.charCodeAt(i) === 125 ? 1 : 0);
-    }
-
     const found = [];
     const budget = {
         steps: Math.max(len * 16, 262144),
         parseChars: Math.max(len * 8, 262144),
         exceeded: false,
     };
+    /** @type {Uint8Array | null} */
+    let suppressed = null;
+    /** @type {number[]} */
+    const nestedStarts = [];
     let lastFailedCandidateStart = -1;
+
+    const suppressNested = () => {
+        if (!nestedStarts.length) return;
+        if (!suppressed) suppressed = new Uint8Array(len);
+        for (let k = 0; k < nestedStarts.length; k++) {
+            suppressed[nestedStarts[k]] = 1;
+        }
+    };
 
     for (let i = 0; i < len; i++) {
         if (text.charCodeAt(i) !== 123) continue; // '{'
-        if (!startsJsonObject(text, i)) continue;
-        if (i >= lastClose || remainingCloses[i + 1] === 0) {
+        if (suppressed && suppressed[i]) continue;
+        const startCheck = inspectJsonObjectStart(text, i);
+        if (!startCheck.ok) {
+            i = startCheck.next;
+            continue;
+        }
+        if (i >= lastClose) {
             lastFailedCandidateStart = i;
             break;
         }
@@ -225,9 +257,11 @@ function scanJsonObjects(text) {
             budget.exceeded = true;
             break;
         }
-        const end = findBalancedEnd(text, i, remainingCloses, budget);
+        nestedStarts.length = 0;
+        const end = findBalancedEnd(text, i, budget, nestedStarts);
         if (budget.exceeded) break;
         if (end < 0) {
+            suppressNested();
             lastFailedCandidateStart = i;
             continue;
         }
@@ -242,6 +276,7 @@ function scanJsonObjects(text) {
             found.push({ value, json: slice, start: i, end: end + 1 });
             i = end;
         } else {
+            suppressNested();
             budget.parseChars -= sliceLen;
             lastFailedCandidateStart = i;
             if (budget.parseChars <= 0) {

@@ -1186,3 +1186,118 @@ test('P1-01: starterSnapshot 保留角色/群组版本、预览冻结透传 reso
     assert.deepEqual(sentTurns[1].writingTask.resourceRevisions, { 'group-1': 6, 'char-a': 5, 'char-b': 4 });
     assert.equal(controller.phase, 'ready');
 });
+
+test('P1-01 (R3): 删除绑定角色/群组返回 409 conflict 时设置 previewResourceDrift、禁用确认发送、零重试、不改正文，重新预览可恢复', async () => {
+    const initialText = '首场原有草稿，绝不能被 409 冲突覆盖。';
+    const work = makeWork({
+        id: 'work-p101-deleted',
+        scene1Text: initialText,
+        contentRevision: 0,
+        connectionId: 'conn-primary',
+        characterIds: ['linzhou.png'],
+        characters: [{ id: 'char-a', name: '林舟' }],
+    });
+
+    let deletedOnServer = true;
+    let confirmPosts = 0;
+    const realActions = createWritingActions({
+        apiFetch: async (url, opts) => {
+            if (url.endsWith('/turns')) {
+                confirmPosts++;
+                if (deletedOnServer) {
+                    const err = new Error('HTTP 409');
+                    err.status = 409;
+                    err.body = JSON.stringify({
+                        error: {
+                            code: 'conflict',
+                            message: '角色或群组设定在预览后已更新，请重新预览后再发送',
+                        },
+                    });
+                    throw err;
+                }
+                return { turnId: 'turn-recovered', status: 'queued' };
+            }
+            if (url.includes('/turns/turn-recovered')) {
+                return {
+                    id: 'turn-recovered',
+                    status: 'completed',
+                    content: '{}',
+                    starterResult: {
+                        version: 1,
+                        hooks: [{ angle: '重预览恢复', opening: '恢复后的新开头。', question: 'Q' }],
+                        beats: [],
+                        quirks: [],
+                        rejected: { hooks: 0, beats: 0, quirks: 0 },
+                    },
+                };
+            }
+            // Snapshot: before deletion has char-a rev 1; after re-bind/re-preview has char-b rev 1
+            const liveChar = deletedOnServer
+                ? { id: 'char-a', kind: 'character', name: '林舟', revision: 1, data: { description: '旧描述', personality: '', scenario: '' } }
+                : { id: 'char-b', kind: 'character', name: '沈遥', revision: 1, data: { description: '新描述', personality: '', scenario: '' } };
+            return {
+                conversation: {
+                    id: work.id,
+                    title: work.title,
+                    contentRevision: work.contentRevision,
+                    activeTurnId: null,
+                    settings: {
+                        writing: work.writing,
+                        connectionId: work.connectionId,
+                        characterId: liveChar.id,
+                        worldbookIds: [],
+                        worldInfo: { turnIndex: 0, state: {} },
+                    },
+                },
+                resources: [liveChar],
+            };
+        },
+    });
+
+    const opened = await realActions.open(work.id);
+    work.baseline = opened.baseline;
+
+    const panel = { hidden: true };
+    const body = { innerHTML: '' };
+    const view = {
+        draft: work,
+        connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+        dirty: false,
+        busy: '',
+        conflict: false,
+    };
+    const controller = createStarterCard({
+        find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+        api: realActions,
+        view,
+        replaceText: () => assert.fail('409 on deleted resource must never overwrite scene text'),
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    // 1. Open preview while char-a exists, then char-a is deleted -> confirm gets 409 conflict
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'preview');
+    await controller.handleAction('confirm');
+
+    assert.equal(confirmPosts, 1);
+    assert.equal(controller.phase, 'preview');
+    assert.equal(work.writing.scenes[0].text, initialText);
+    assert.ok(body.innerHTML.includes('角色或群组设定在预览后已更新，请重新预览后再发送'));
+    assert.match(body.innerHTML, /data-starter-card-action="confirm"[^>]*disabled/);
+
+    // 2. Repeated confirm on stale preview triggers 0 retries and keeps text untouched
+    await controller.handleAction('confirm');
+    assert.equal(confirmPosts, 1);
+    assert.equal(work.writing.scenes[0].text, initialText);
+
+    // 3. After rebinding / refreshing work, re-preview recovers cleanly
+    deletedOnServer = false;
+    work.baseline = (await realActions.open(work.id)).baseline;
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'preview');
+    await controller.handleAction('confirm');
+    assert.equal(confirmPosts, 2);
+    assert.equal(controller.phase, 'ready');
+    assert.equal(work.writing.scenes[0].text, initialText);
+});

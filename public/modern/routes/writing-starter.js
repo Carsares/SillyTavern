@@ -400,7 +400,7 @@ export function createStarterCard({
             if (!serverCode && typeof err?.body === 'string') {
                 try { serverCode = JSON.parse(err.body)?.error?.code || ''; } catch { /* ignore */ }
             }
-            if (err?.status === 409 && serverCode === 'conflict') {
+            if (serverCode === 'conflict' || (err?.status === 409 && !serverCode)) {
                 previewResourceDrift = true;
                 error = STARTER_RESOURCE_CONFLICT_MESSAGE;
             } else {

@@ -92,6 +92,22 @@ export function starterResourceRevisions(settings, resources = []) {
     return revisions;
 }
 
+export function hasMissingStarterResource(settings, resources = []) {
+    const { groupId, characterId } = settings || {};
+    const list = Array.isArray(resources) ? resources : [];
+    const hasLive = (kind, id) => list.some(item => item?.kind === kind && item.id === id && !item.missing);
+    if (groupId) {
+        const group = list.find(item => item?.kind === 'group' && item.id === groupId && !item.missing);
+        if (!group) return true;
+        const members = group.data?.members;
+        if (!Array.isArray(members) || members.some(charId => typeof charId !== 'string' || !hasLive('character', charId))) {
+            return true;
+        }
+    }
+    if (characterId && !hasLive('character', characterId)) return true;
+    return false;
+}
+
 export function matchStarterResourceRevisions(provided, expected) {
     if (!provided || typeof provided !== 'object' || Array.isArray(provided)) return false;
     const expectedKeys = Object.keys(expected);
