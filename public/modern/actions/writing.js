@@ -1,5 +1,5 @@
 import { isLegacyWorkflow } from '../../shared/conversation/writing-workflow.js';
-import { SCHEMA_VERSION, canonicalJson } from '../../shared/conversation/schemas/index.js';
+import { SCHEMA_VERSION, canonicalJson, starterResourceRevisions } from '../../shared/conversation/schemas/index.js';
 import { AGENT_API } from '../core/chat-agent-state.js';
 import { describeAgentError } from '../core/chat-agent-errors.js';
 import { applyWritingSkills, validateWorkflow } from './writing-workflow.js';
@@ -189,8 +189,10 @@ export function createWritingActions({ apiFetch }) {
         const work = readWork(snapshot?.conversation, id);
         const { characterId, groupId } = snapshot.conversation.settings;
         const resources = snapshot.resources || [];
-        const ids = resources.find(item => item.kind === 'group' && item.id === groupId)?.data?.members
-            || (characterId ? [characterId] : []);
+        const group = groupId
+            ? resources.find(item => item.kind === 'group' && item.id === groupId && !item.missing)
+            : null;
+        const ids = groupId ? group?.data?.members : (characterId ? [characterId] : []);
         const chars = (Array.isArray(ids) ? ids : []).flatMap(charId => {
             const item = resources.find(value => value.kind === 'character' && value.id === charId && !value.missing);
             if (!item) return [];
@@ -198,12 +200,14 @@ export function createWritingActions({ apiFetch }) {
             return [{
                 id: item.id,
                 name: item.name,
+                revision: item.revision,
                 description: typeof data.description === 'string' ? data.description : '',
                 personality: typeof data.personality === 'string' ? data.personality : '',
                 scenario: typeof data.scenario === 'string' ? data.scenario : '',
             }];
         });
-        return { work, characters: chars };
+        const resourceRevisions = starterResourceRevisions(snapshot.conversation.settings, resources);
+        return { work, characters: chars, resourceRevisions };
     }
 
     // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
@@ -212,7 +216,11 @@ export function createWritingActions({ apiFetch }) {
         if (frozen) {
             const connectionId = spec.connectionId || frozen.resolvedConnections[spec.kind];
             const connectionRevision = frozen.connectionRevision[connectionId];
+            const resourceRevisions = spec.kind === 'starter'
+                ? (spec.resourceRevisions ?? frozen.resourceRevisions)
+                : spec.resourceRevisions;
             spec = { ...spec, connectionId, connectionRevision,
+                ...(resourceRevisions !== undefined ? { resourceRevisions } : {}),
                 invalidConnection: !connectionId || !Object.hasOwn(frozen.connectionRevision, connectionId) };
         }
         return createWritingTask({

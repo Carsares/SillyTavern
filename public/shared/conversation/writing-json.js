@@ -111,16 +111,27 @@ export function hasDuplicateKeysInJson(json) {
 
 /**
  * Finds the matching closing `}` for an opening `{` at `start`, respecting
- * JSON string literals and backslash escapes. Returns `-1` if unbalanced.
+ * JSON string literals and backslash escapes. Always starts with fresh local
+ * parser state so an unclosed quote in an earlier malformed `{` never bleeds
+ * into later candidates. Returns `-1` if unbalanced or budget exceeded.
  * @param {string} text
  * @param {number} start
+ * @param {Int32Array | null} [remainingCloses]
+ * @param {{ steps: number, exceeded: boolean } | null} [budget]
  * @returns {number}
  */
-function findBalancedEnd(text, start) {
+function findBalancedEnd(text, start, remainingCloses = null, budget = null) {
     let depth = 0;
     let inString = false;
     let escaped = false;
     for (let i = start; i < text.length; i++) {
+        if (budget) {
+            if (budget.steps <= 0) {
+                budget.exceeded = true;
+                return -1;
+            }
+            budget.steps--;
+        }
         const ch = text[i];
         if (inString) {
             if (escaped) {
@@ -129,6 +140,9 @@ function findBalancedEnd(text, start) {
                 escaped = true;
             } else if (ch === '"') {
                 inString = false;
+            } else if (ch === '\n' || ch === '\r') {
+                // RFC 8259 forbids unescaped line breaks inside JSON strings.
+                return -1;
             }
             continue;
         }
@@ -136,6 +150,7 @@ function findBalancedEnd(text, start) {
             inString = true;
         } else if (ch === '{') {
             depth++;
+            if (remainingCloses && depth > remainingCloses[i + 1]) return -1;
         } else if (ch === '}') {
             depth--;
             if (depth === 0) return i;
@@ -172,81 +187,73 @@ function startsJsonObject(text, pos) {
 }
 
 /**
- * Scans text in O(n) for balanced `{...}` segments that parse as plain JSON objects.
+ * Scans text for balanced `{...}` segments that parse as plain JSON objects.
+ * Each candidate `{` starts with fresh local string/brace state so an unclosed
+ * quote never swallows a later valid object, while remaining-close pruning and
+ * bounded step/parse budgets protect against quadratic DoS.
  * @param {string} text
- * @returns {Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>}
+ * @returns {{ found: Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>, budgetExceeded: boolean, hasTrailingMalformed: boolean }}
  */
 function scanJsonObjects(text) {
+    const len = text.length;
+    const lastClose = text.lastIndexOf('}');
+    if (lastClose < 0) {
+        return { found: [], budgetExceeded: false, hasTrailingMalformed: false };
+    }
+
+    const remainingCloses = new Int32Array(len + 1);
+    for (let i = lastClose; i >= 0; i--) {
+        remainingCloses[i] = remainingCloses[i + 1] + (text.charCodeAt(i) === 125 ? 1 : 0);
+    }
+
     const found = [];
-    const openStack = [];
-    /** @type {Array<{ start: number, end: number }>} */
-    let pendingPairs = [];
-    let inString = false;
-    let escaped = false;
-    const failedBudgetMax = Math.max(text.length * 4, 262144);
-    let failedBudgetUsed = 0;
+    const budget = {
+        steps: Math.max(len * 16, 262144),
+        parseChars: Math.max(len * 8, 262144),
+        exceeded: false,
+    };
+    let lastFailedCandidateStart = -1;
 
-    function flushPendingPairs() {
-        if (!pendingPairs.length) return;
-        pendingPairs.sort((a, b) => a.start - b.start || b.end - a.end);
-        let coveredUntil = -1;
-        for (const pair of pendingPairs) {
-            if (pair.end <= coveredUntil || pair.start < coveredUntil) continue;
-            if (failedBudgetUsed > failedBudgetMax) break;
-            const slice = text.slice(pair.start, pair.end);
-            const value = parsePlainObject(slice);
-            if (value !== null) {
-                found.push({ value, json: slice, start: pair.start, end: pair.end });
-                coveredUntil = pair.end;
-            } else {
-                failedBudgetUsed += slice.length;
-            }
+    for (let i = 0; i < len; i++) {
+        if (text.charCodeAt(i) !== 123) continue; // '{'
+        if (!startsJsonObject(text, i)) continue;
+        if (i >= lastClose || remainingCloses[i + 1] === 0) {
+            lastFailedCandidateStart = i;
+            break;
         }
-        pendingPairs = [];
-    }
-
-    for (let i = 0; i < text.length; i++) {
-        const ch = text[i];
-        if (inString) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch === '\\') {
-                escaped = true;
-            } else if (ch === '"' || ch === '\n' || ch === '\r') {
-                inString = false;
-            }
+        if (budget.steps <= 0) {
+            budget.exceeded = true;
+            break;
+        }
+        const end = findBalancedEnd(text, i, remainingCloses, budget);
+        if (budget.exceeded) break;
+        if (end < 0) {
+            lastFailedCandidateStart = i;
             continue;
         }
-        if (ch === '"') {
-            if (openStack.length > 0) inString = true;
-            continue;
+        const sliceLen = end - i + 1;
+        if (sliceLen > budget.parseChars) {
+            budget.exceeded = true;
+            break;
         }
-        if (ch === '{') {
-            if (openStack.length > 0 || startsJsonObject(text, i)) {
-                openStack.push(i);
-            }
-            continue;
-        }
-        if (ch === '}' && openStack.length > 0) {
-            const start = openStack.pop();
-            const end = i + 1;
-            if (openStack.length === 0) {
-                const slice = text.slice(start, end);
-                const value = parsePlainObject(slice);
-                if (value !== null) {
-                    found.push({ value, json: slice, start, end });
-                    pendingPairs = [];
-                } else {
-                    failedBudgetUsed += slice.length;
-                    flushPendingPairs();
-                }
-            } else if (startsJsonObject(text, start)) {
-                pendingPairs.push({ start, end });
+        const slice = text.slice(i, end + 1);
+        const value = parsePlainObject(slice);
+        if (value !== null) {
+            found.push({ value, json: slice, start: i, end: end + 1 });
+            i = end;
+        } else {
+            budget.parseChars -= sliceLen;
+            lastFailedCandidateStart = i;
+            if (budget.parseChars <= 0) {
+                budget.exceeded = true;
+                break;
             }
         }
     }
-    flushPendingPairs();
-    return found;
+
+    const lastFound = found.length ? found[found.length - 1] : null;
+    const hasTrailingMalformed = lastFound !== null && lastFailedCandidateStart >= lastFound.end;
+    return { found, budgetExceeded: budget.exceeded, hasTrailingMalformed };
 }
 
 /**
@@ -296,17 +303,21 @@ export function extractSingleJsonObject(raw, {
         ...fencedBlocks.filter(block => !block.isJson),
     ];
     for (const block of orderedFences) {
-        const candidates = scanJsonObjects(block.body);
-        if (!candidates.length) continue;
-        const matched = match ? candidates.filter(item => match(item.value)) : candidates;
-        const chosen = matched.length ? matched : candidates;
+        const { found, budgetExceeded, hasTrailingMalformed } = scanJsonObjects(block.body);
+        if (budgetExceeded) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+        if (!found.length) continue;
+        if (preferLast && hasTrailingMalformed) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+        const matched = match ? found.filter(item => match(item.value)) : found;
+        const chosen = matched.length ? matched : found;
         return (preferLast ? chosen[chosen.length - 1] : chosen[0]).value;
     }
 
     // 2. Fall back to balanced-brace scanning on the cleaned text.
-    const candidates = scanJsonObjects(cleaned);
-    if (!candidates.length) throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
-    const matched = match ? candidates.filter(item => match(item.value)) : candidates;
-    const chosen = matched.length ? matched : candidates;
+    const { found, budgetExceeded, hasTrailingMalformed } = scanJsonObjects(cleaned);
+    if (budgetExceeded || !found.length || (preferLast && hasTrailingMalformed)) {
+        throw makeError('invalid-json', '模型返回的 JSON 格式错误。');
+    }
+    const matched = match ? found.filter(item => match(item.value)) : found;
+    const chosen = matched.length ? matched : found;
     return (preferLast ? chosen[chosen.length - 1] : chosen[0]).value;
 }

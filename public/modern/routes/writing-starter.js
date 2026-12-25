@@ -1,3 +1,4 @@
+import { STARTER_RESOURCE_CONFLICT_MESSAGE } from '../../shared/conversation/schemas/index.js';
 import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { writingProblem } from '../actions/writing.js';
 import {
@@ -40,6 +41,7 @@ export function createStarterCard({
     let previewDraft = null;
     let previewFrozen = null;
     let previewCharacters = [];
+    let previewResourceDrift = false;
     let task = null;
     let stopping = false;
     let result = null;
@@ -100,6 +102,9 @@ export function createStarterCard({
         if (!Object.hasOwn(previewFrozen.connectionRevision || {}, liveConnId)
             || previewFrozen.connectionRevision[liveConnId] !== liveConn.revision) {
             return '模型连接列表或配置已在预览后更新，请重新预览后再发送。';
+        }
+        if (previewResourceDrift) {
+            return STARTER_RESOURCE_CONFLICT_MESSAGE;
         }
         return '';
     }
@@ -215,6 +220,7 @@ export function createStarterCard({
         previewDraft = null;
         previewFrozen = null;
         previewCharacters = [];
+        previewResourceDrift = false;
         stopping = false;
         result = null;
         resultMeta = null;
@@ -270,6 +276,7 @@ export function createStarterCard({
         const target = work;
         const gen = ++previewGen;
         phase = 'loading-preview';
+        previewResourceDrift = false;
         error = '';
         notice = '';
         pendingHookChoice = null;
@@ -280,16 +287,30 @@ export function createStarterCard({
 
         try {
             let characters = Array.isArray(target.characters) ? target.characters : [];
+            let resourceRevisions = {};
             if (typeof api.starterSnapshot === 'function') {
                 const snap = await api.starterSnapshot(target.id);
                 if (gen !== previewGen || work !== target) return;
                 characters = snap.characters || [];
                 target.characters = characters.map(({ id, name }) => ({ id, name }));
+                if (snap.resourceRevisions && typeof snap.resourceRevisions === 'object' && !Array.isArray(snap.resourceRevisions)) {
+                    resourceRevisions = { ...snap.resourceRevisions };
+                } else {
+                    for (const char of characters) {
+                        if (char?.id && Number.isSafeInteger(char.revision) && char.revision >= 0) {
+                            resourceRevisions[char.id] = char.revision;
+                        }
+                    }
+                }
             }
             if (gen !== previewGen || work !== target) return;
             previewCharacters = characters;
             previewDraft = structuredClone(target);
-            previewFrozen = freezeWritingRun(target, view.connections);
+            const baseFrozen = freezeWritingRun(target, view.connections);
+            previewFrozen = Object.freeze({
+                ...baseFrozen,
+                resourceRevisions: Object.freeze({ ...resourceRevisions }),
+            });
             preview = buildStarterPreview(previewDraft, {
                 characters: previewCharacters,
                 connections: view.connections,
@@ -375,7 +396,16 @@ export function createStarterCard({
             task = null;
             stopping = false;
             phase = preview ? 'preview' : 'idle';
-            error = writingProblem(err).message;
+            let serverCode = typeof err?.code === 'string' ? err.code : '';
+            if (!serverCode && typeof err?.body === 'string') {
+                try { serverCode = JSON.parse(err.body)?.error?.code || ''; } catch { /* ignore */ }
+            }
+            if (err?.status === 409 && serverCode === 'conflict') {
+                previewResourceDrift = true;
+                error = STARTER_RESOURCE_CONFLICT_MESSAGE;
+            } else {
+                error = writingProblem(err).message;
+            }
             render();
             stateChanged();
         }
@@ -394,6 +424,7 @@ export function createStarterCard({
             kind: 'starter',
             sceneId: preview.sceneId,
             connectionId: preview.connection.connectionId,
+            resourceRevisions: previewFrozen.resourceRevisions,
             content: preview.content,
         }, previewFrozen);
         await runTask(currentGen);

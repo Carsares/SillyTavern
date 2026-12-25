@@ -8,7 +8,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve, basename, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { SCHEMA_VERSION, RESOURCE_KINDS, TERMINAL_STATES, canonicalJson, validateTurnRequest, invariant, sourceRef } from '../../../public/shared/conversation/schemas/index.js';
+import {
+    SCHEMA_VERSION, RESOURCE_KINDS, TERMINAL_STATES, STARTER_RESOURCE_CONFLICT_MESSAGE,
+    canonicalJson, validateTurnRequest, invariant, sourceRef,
+    starterResourceRevisions, matchStarterResourceRevisions,
+} from '../../../public/shared/conversation/schemas/index.js';
 import { assertValidConnection, resolveWritingConnection } from '../../../public/shared/conversation/writing-tiers.js';
 
 const copy = value => structuredClone(value);
@@ -390,6 +394,16 @@ export function createStore({ directory, now = () => new Date().toISOString(), i
                 };
             }
             const before = snapshot(s, cid, true, refOpts);
+            if (request.writingTask?.kind === 'starter') {
+                const expectedRevisions = starterResourceRevisions(c.settings, before.resources);
+                invariant(
+                    matchStarterResourceRevisions(request.writingTask.resourceRevisions, expectedRevisions),
+                    'conflict',
+                    STARTER_RESOURCE_CONFLICT_MESSAGE,
+                    409,
+                    { expectedRevisions },
+                );
+            }
             let plannedMembers; let pendingEffects = [];
             const turnIndex = c.settings.worldInfo?.turnIndex ?? 0;
             if (preflight) { const value = preflight(copy(before), copy(request)); invariant(!value?.then, 'async-preflight', 'Preflight must be synchronous'); if (request.type === 'group' && !request.retryTurnId) plannedMembers = copy(value?.members); }

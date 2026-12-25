@@ -1059,3 +1059,130 @@ test('R1-13 & R1-14: 触发图标为 fa-wand-magic-sparkles；勾选节拍/口�
     controller.handleChange({ dataset: { starterCardQuirk: '0' }, checked: true });
     assert.equal(focused.at(-1), 'quirk-0');
 });
+
+test('P1-01: starterSnapshot 保留角色/群组版本、预览冻结透传 resourceRevisions、409 漂移提示重预览且不改稿不重试', async () => {
+    const work = makeWork({
+        id: 'work-p101',
+        scene1Text: '',
+        contentRevision: 1,
+        connectionId: 'conn-primary',
+        characterIds: ['linzhou.png', 'shenyao.png'],
+        characters: [{ id: 'char-a', name: '林舟' }, { id: 'char-b', name: '沈遥' }],
+    });
+
+    let charARevision = 2;
+    let groupRevision = 3;
+    let returnConflict409 = true;
+    const sentTurns = [];
+
+    const realActions = createWritingActions({
+        apiFetch: async (url, opts) => {
+            if (url.endsWith('/turns')) {
+                sentTurns.push(opts.body);
+                if (returnConflict409) {
+                    const err = new Error('HTTP 409');
+                    err.status = 409;
+                    err.body = JSON.stringify({
+                        error: {
+                            code: 'conflict',
+                            message: '角色或群组设定在预览后已更新，请重新预览后再发送',
+                        },
+                    });
+                    throw err;
+                }
+                return { turnId: 'turn-p101-ok', status: 'queued' };
+            }
+            if (url.includes('/turns/turn-p101-ok')) {
+                return {
+                    id: 'turn-p101-ok',
+                    status: 'completed',
+                    content: '{}',
+                    starterResult: {
+                        version: 1,
+                        hooks: [{ angle: '新版本开头', opening: '更新后的开头。', question: 'Q' }],
+                        beats: [],
+                        quirks: [],
+                        rejected: { hooks: 0, beats: 0, quirks: 0 },
+                    },
+                };
+            }
+            // GET /conversations/:id snapshot
+            return {
+                conversation: {
+                    id: work.id,
+                    title: work.title,
+                    contentRevision: work.contentRevision,
+                    activeTurnId: null,
+                    settings: {
+                        writing: work.writing,
+                        connectionId: work.connectionId,
+                        characterId: 'char-a',
+                        groupId: 'group-1',
+                        worldbookIds: [],
+                        worldInfo: { turnIndex: 0, state: {} },
+                    },
+                },
+                resources: [
+                    { id: 'group-1', kind: 'group', name: '群组', revision: groupRevision, data: { members: ['char-a', 'char-b'] } },
+                    { id: 'char-a', kind: 'character', name: '林舟', revision: charARevision, data: { description: '林舟描述', personality: '性格', scenario: '背景' } },
+                    { id: 'char-b', kind: 'character', name: '沈遥', revision: 4, data: { description: '沈遥描述', personality: '', scenario: '' } },
+                ],
+            };
+        },
+    });
+
+    // 1. Verify starterSnapshot preserves exact character + group resourceRevisions
+    const snap = await realActions.starterSnapshot(work.id);
+    assert.deepEqual(snap.resourceRevisions, { 'group-1': 3, 'char-a': 2, 'char-b': 4 });
+    assert.equal(snap.characters.length, 2);
+    assert.equal(snap.characters[0].revision, 2);
+    assert.equal(snap.characters[1].revision, 4);
+
+    // Sync work baseline from real open()
+    const opened = await realActions.open(work.id);
+    work.baseline = opened.baseline;
+
+    const panel = { hidden: true };
+    const body = { innerHTML: '' };
+    const view = {
+        draft: work,
+        connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+        dirty: false,
+        busy: '',
+        conflict: false,
+    };
+    const controller = createStarterCard({
+        find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+        api: realActions,
+        view,
+        replaceText: () => assert.fail('409 drift must never overwrite scene text'),
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    // 2. Open preview -> send -> server returns 409 conflict
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'preview');
+    await controller.handleAction('confirm');
+
+    assert.equal(sentTurns.length, 1);
+    assert.deepEqual(sentTurns[0].writingTask.resourceRevisions, { 'group-1': 3, 'char-a': 2, 'char-b': 4 });
+    assert.equal(controller.phase, 'preview');
+    assert.equal(work.writing.scenes[0].text, '');
+    assert.ok(body.innerHTML.includes('角色或群组设定在预览后已更新，请重新预览后再发送'));
+
+    // 3. Clicking confirm again without re-previewing is blocked (0 extra requests!)
+    await controller.handleAction('confirm');
+    assert.equal(sentTurns.length, 1);
+
+    // 4. Re-preview picks up updated revisions and succeeds cleanly
+    charARevision = 5;
+    groupRevision = 6;
+    returnConflict409 = false;
+    await controller.handleAction('open');
+    await controller.handleAction('confirm');
+
+    assert.equal(sentTurns.length, 2);
+    assert.deepEqual(sentTurns[1].writingTask.resourceRevisions, { 'group-1': 6, 'char-a': 5, 'char-b': 4 });
+    assert.equal(controller.phase, 'ready');
+});

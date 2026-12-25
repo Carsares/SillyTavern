@@ -2,7 +2,13 @@ import { assertValidConnection, resolveWritingConnection } from '../../../public
 import { isLegacyVoice, VOICE_QUIRKS_MAX_INJECT_CHARS } from '../../../public/shared/conversation/writing-voice.js';
 import { validTaste } from '../../../public/shared/conversation/writing-taste.js';
 import { expandMacros } from '../../../public/shared/conversation/macros/index.js';
-import { invariant, validateWritingTask } from '../../../public/shared/conversation/schemas/index.js';
+import {
+    STARTER_RESOURCE_CONFLICT_MESSAGE,
+    invariant,
+    matchStarterResourceRevisions,
+    starterResourceRevisions,
+    validateWritingTask,
+} from '../../../public/shared/conversation/schemas/index.js';
 import { CARD_MATCH_FIELDS, withWritingScan } from '../../../public/shared/conversation/world-info/index.js';
 import { writingFilenames } from '../workspace/projection.js';
 import { checkWriting, writingCharacters } from '../workspace/validation.js';
@@ -291,6 +297,14 @@ export function prepareWritingTask(store, snapshot, request) {
     checkWriting(activeWriting, { characters, books: selected, previous: activeWriting });
     const starter = task.kind === 'starter';
     if (starter) {
+        const expectedRevisions = starterResourceRevisions(snapshot.settings, snapshot.resources);
+        invariant(
+            matchStarterResourceRevisions(task.resourceRevisions, expectedRevisions),
+            'conflict',
+            STARTER_RESOURCE_CONFLICT_MESSAGE,
+            409,
+            { expectedRevisions },
+        );
         invariant(writing.scenes.length > 0 && task.sceneId === writing.scenes[0].id, 'invalid-scene', '起稿卡仅支持首场', 422);
     }
     invariant(writing.activeSceneId === task.sceneId, 'revision-conflict', '当前场景已变化，请刷新作品后重试', 409);

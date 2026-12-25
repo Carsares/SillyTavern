@@ -67,10 +67,66 @@ export function validateTurnRequest(body) {
     return body;
 }
 
+export const STARTER_RESOURCE_CONFLICT_MESSAGE = '角色或群组设定在预览后已更新，请重新预览后再发送';
+const STARTER_RESOURCE_REVISIONS_MAX_KEYS = 33;
+const FORBIDDEN_REVISION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function starterResourceRevisions(settings, resources = []) {
+    const revisions = {};
+    const { groupId, characterId } = settings || {};
+    const list = Array.isArray(resources) ? resources : [];
+    const group = groupId
+        ? list.find(item => item?.kind === 'group' && item.id === groupId && !item.missing)
+        : null;
+    if (group && Number.isSafeInteger(group.revision) && group.revision >= 0) {
+        revisions[group.id] = group.revision;
+    }
+    const ids = groupId ? group?.data?.members : (characterId ? [characterId] : []);
+    for (const charId of Array.isArray(ids) ? ids : []) {
+        if (typeof charId !== 'string') continue;
+        const card = list.find(item => item?.kind === 'character' && item.id === charId && !item.missing);
+        if (card && Number.isSafeInteger(card.revision) && card.revision >= 0) {
+            revisions[card.id] = card.revision;
+        }
+    }
+    return revisions;
+}
+
+export function matchStarterResourceRevisions(provided, expected) {
+    if (!provided || typeof provided !== 'object' || Array.isArray(provided)) return false;
+    const expectedKeys = Object.keys(expected);
+    const providedKeys = Object.keys(provided);
+    return expectedKeys.length === providedKeys.length
+        && expectedKeys.every(key => Object.hasOwn(provided, key) && provided[key] === expected[key]);
+}
+
+function validateStarterResourceRevisions(value) {
+    const proto = value && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+    invariant(
+        value !== null && typeof value === 'object' && !Array.isArray(value)
+        && (proto === Object.prototype || proto === null)
+        && Object.getOwnPropertySymbols(value).length === 0,
+        'invalid-request',
+        '起稿卡必须提供有效的资源版本映射',
+    );
+    const ownNames = Object.getOwnPropertyNames(value);
+    invariant(ownNames.length <= STARTER_RESOURCE_REVISIONS_MAX_KEYS, 'invalid-request', '起稿卡资源版本映射超出上限');
+    for (const key of ownNames) {
+        invariant(
+            typeof key === 'string' && key.trim().length > 0 && key.length <= 256 && !FORBIDDEN_REVISION_KEYS.has(key),
+            'invalid-request',
+            '起稿卡资源版本键无效',
+        );
+        const rev = value[key];
+        invariant(Number.isSafeInteger(rev) && rev >= 0, 'invalid-request', '起稿卡资源版本号必须为非负整数');
+    }
+    return value;
+}
+
 export function validateWritingTask(body) {
     const task = requireObject(body.writingTask, 'writingTask');
     invariant(body.type === 'auxiliary' && body.writingContext === undefined && WRITING_TASK_KINDS.includes(task.kind)
-        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'connectionRevision', 'previousTurnId', 'taste'].includes(key)), 'invalid-request', '无效的写作任务');
+        && Object.keys(task).every(key => ['kind', 'sceneId', 'actorId', 'connectionId', 'connectionRevision', 'previousTurnId', 'taste', 'resourceRevisions'].includes(key)), 'invalid-request', '无效的写作任务');
     invariant(body.targetMessageId === undefined && (body.media === undefined || Array.isArray(body.media) && !body.media.length),
         'invalid-request', '写作任务仅接受文本指令');
     requireString(body.content, 'content');
@@ -88,6 +144,12 @@ export function validateWritingTask(body) {
     if (task.taste !== undefined) {
         invariant(task.taste === true && task.kind === 'review' && task.actorId === undefined,
             'invalid-request', '仅无演员视角的审稿任务可启用个人口味标尺');
+    }
+    if (task.kind === 'starter') {
+        invariant(task.resourceRevisions !== undefined, 'invalid-request', '起稿卡必须提供资源版本映射');
+        validateStarterResourceRevisions(task.resourceRevisions);
+    } else {
+        invariant(task.resourceRevisions === undefined, 'invalid-request', '仅起稿卡任务可提交资源版本映射');
     }
     return task;
 }

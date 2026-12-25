@@ -6,6 +6,7 @@ import { after, before, describe, test } from 'node:test';
 import { write as writeCard } from '../src/character-card-parser.js';
 import { buildPlaceholderAvatarPng } from '../src/conversation/workspace/bridge.js';
 import { DEFAULT_TASTE_PROFILE } from '../public/shared/conversation/writing-taste.js';
+import { starterResourceRevisions } from '../public/shared/conversation/schemas/index.js';
 import { startIsolatedServer } from './helpers/isolated-server.mjs';
 import { startOpenAiStubServer } from './helpers/openai-stub-server.mjs';
 
@@ -170,6 +171,11 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         return res.data.conversation.settings.writing;
     }
 
+    async function getStarterResourceRevisions() {
+        const snap = await getWritingSnapshot();
+        return starterResourceRevisions(snap.conversation.settings, snap.resources);
+    }
+
     async function runTurn({
         kind,
         sceneId,
@@ -177,9 +183,13 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         taste = undefined,
         connectionId = undefined,
         connectionRevision = undefined,
+        resourceRevisions = undefined,
         content = `执行 ${kind} 任务。`,
         scenario = { mode: 'normal-sse', content: '确定性输出。' },
     }) {
+        const resolvedRevs = kind === 'starter'
+            ? (resourceRevisions !== undefined ? resourceRevisions : await getStarterResourceRevisions())
+            : resourceRevisions;
         stub.clearQueue();
         stub.clearRequests();
         stub.enqueue(scenario);
@@ -190,6 +200,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             ...(taste !== undefined ? { taste } : {}),
             ...(connectionId !== undefined ? { connectionId } : {}),
             ...(connectionRevision !== undefined ? { connectionRevision } : {}),
+            ...(resolvedRevs !== undefined ? { resourceRevisions: resolvedRevs } : {}),
         };
         const startRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
             schemaVersion: SCHEMA_VERSION,
@@ -505,20 +516,23 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         });
 
         // 400 cases
+        const validStarterRevs = await getStarterResourceRevisions();
         for (const badTask of [
             { kind: 'review', sceneId: scene2Id, actorId: actorAId, taste: true },
             { kind: 'direct', sceneId: scene2Id, taste: true },
             { kind: 'rewrite', sceneId: scene2Id, taste: true },
             { kind: 'review', sceneId: scene2Id, taste: false },
-            { kind: 'starter', sceneId: scene1Id, taste: true },
-            { kind: 'starter', sceneId: scene1Id, actorId: actorAId },
+            { kind: 'review', sceneId: scene2Id, resourceRevisions: validStarterRevs },
+            { kind: 'starter', sceneId: scene1Id },
+            { kind: 'starter', sceneId: scene1Id, taste: true, resourceRevisions: validStarterRevs },
+            { kind: 'starter', sceneId: scene1Id, actorId: actorAId, resourceRevisions: validStarterRevs },
         ]) {
             const res = await postTurn(badTask);
             assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(badTask)}, got ${res.status}: ${res.text}`);
         }
 
         // starter targeting Scene 2 -> 422
-        const scene2Starter = await postTurn({ kind: 'starter', sceneId: scene2Id });
+        const scene2Starter = await postTurn({ kind: 'starter', sceneId: scene2Id, resourceRevisions: validStarterRevs });
         assert.equal(scene2Starter.status, 422, `Expected 422 for starter on Scene 2, got ${scene2Starter.status}: ${scene2Starter.text}`);
 
         // taste: true when taste.enabled === false -> 409
@@ -755,6 +769,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         await assertZeroSseLeak(badJsonRun.turn.id, seq5b, ['turn.failed'], TRUNCATED_SENTINEL);
 
         // 5c. Aborted via POST /turns/:id/stop while delayed, zero SSE/content leak
+        const starterRevs5 = await getStarterResourceRevisions();
         const seq5c = await getEventSeq();
         stub.clearQueue();
         stub.clearRequests();
@@ -765,7 +780,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '生成起稿卡（中止测试）',
-            writingTask: { kind: 'starter', sceneId: scene1Id },
+            writingTask: { kind: 'starter', sceneId: scene1Id, resourceRevisions: starterRevs5 },
         });
         assert.equal(abortStart.status, 202);
         await new Promise(resolve => setTimeout(resolve, 150));
@@ -838,7 +853,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '生成起稿卡（流中途止测试）',
-            writingTask: { kind: 'starter', sceneId: scene1Id },
+            writingTask: { kind: 'starter', sceneId: scene1Id, resourceRevisions: starterRevs5 },
         });
         assert.equal(midStart.status, 202);
         await partialSent;
@@ -909,6 +924,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
 
         stub.clearRequests();
         stub2.clearRequests();
+        const starterRevs6 = await getStarterResourceRevisions();
 
         // Stale connectionRevision -> 409, 0 requests to either stub
         const staleRevRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
@@ -917,7 +933,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '测试过时连接版本',
-            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId, connectionRevision: tempConnRev1 },
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId, connectionRevision: tempConnRev1, resourceRevisions: starterRevs6 },
         });
         assert.equal(staleRevRes.status, 409, `Expected 409 for stale connectionRevision, got ${staleRevRes.status}: ${staleRevRes.text}`);
 
@@ -936,7 +952,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '测试已删除连接',
-            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId },
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: tempConnId, resourceRevisions: starterRevs6 },
         });
         assert.equal(deletedConnRes.status, 422, `Expected 422 for deleted connection, got ${deletedConnRes.status}: ${deletedConnRes.text}`);
 
@@ -947,7 +963,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '测试不存在连接',
-            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: 'nonexistent-conn-id' },
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: 'nonexistent-conn-id', resourceRevisions: starterRevs6 },
         });
         assert.equal(missingConnRes.status, 422);
 
@@ -958,7 +974,7 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             clientRequestId: randomUUID(),
             expectedContentRevision: currentRevision,
             content: '测试主连接版本不符',
-            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: stubConnectionId, connectionRevision: stubConnectionRev + 99 },
+            writingTask: { kind: 'starter', sceneId: scene1Id, connectionId: stubConnectionId, connectionRevision: stubConnectionRev + 99, resourceRevisions: starterRevs6 },
         });
         assert.equal(stalePrimaryRes.status, 409);
 
@@ -1020,5 +1036,130 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
             enabled: true,
             text: `${TASTE_SENTINEL} 修订版本A`,
         });
+    });
+
+    test('8. P1-01: 绑定角色与群组资源在预览后独立修改（作品 contentRevision 不变）-> 原子 409 且 0 上游请求，重读快照后成功', async () => {
+        // Restore both characters into a bound group so we test BOTH character and group drift on real stack
+        const beforeSnap = await getWritingSnapshot();
+        const revBefore = beforeSnap.conversation.contentRevision;
+        const rebindPreview = await server.client.post(`${AGENT_API}/workspace/writing/rebind`, {
+            schemaVersion: SCHEMA_VERSION,
+            conversationId: workId,
+            contentRevision: revBefore,
+            characterIds: [aliceAvatar, bobAvatar],
+            worldbookIds: [bookName],
+            preview: true,
+        });
+        assert.equal(rebindPreview.status, 200);
+        const rebindCommit = await server.client.post(`${AGENT_API}/workspace/writing/rebind`, {
+            schemaVersion: SCHEMA_VERSION,
+            conversationId: workId,
+            contentRevision: revBefore,
+            characterIds: [aliceAvatar, bobAvatar],
+            worldbookIds: [bookName],
+            preview: false,
+            token: rebindPreview.data.token,
+        });
+        assert.equal(rebindCommit.status, 200);
+        currentRevision = rebindCommit.data.conversation.contentRevision;
+
+        await setActiveScene(scene1Id);
+
+        // 1. Open starter snapshot: capture work contentRevision + bound character & group revisions
+        const snap1 = await getWritingSnapshot();
+        const workRev1 = snap1.conversation.contentRevision;
+        const staleRevs1 = starterResourceRevisions(snap1.conversation.settings, snap1.resources);
+        const groupRes1 = snap1.resources.find(r => r.kind === 'group' && r.id === snap1.conversation.settings.groupId);
+        assert.ok(groupRes1, 'Expected bound group resource');
+        const char1Id = groupRes1.data.members[0];
+        const char1Res = snap1.resources.find(r => r.kind === 'character' && r.id === char1Id);
+        assert.ok(char1Res, 'Expected bound character resource');
+        assert.equal(staleRevs1[groupRes1.id], groupRes1.revision);
+        assert.equal(staleRevs1[char1Id], char1Res.revision);
+
+        // 2. Independently edit bound character resource in another tab with a secret sentinel
+        const UNPREVIEWED_CHAR_SENTINEL = 'UNPREVIEWED_CHAR_DRIFT_SENTINEL_P101';
+        const patchChar = await server.client.patch(`${AGENT_API}/resources/${encodeURIComponent(char1Id)}`, {
+            schemaVersion: SCHEMA_VERSION,
+            expectedRevision: char1Res.revision,
+            name: char1Res.name,
+            data: {
+                ...char1Res.data,
+                description: `${char1Res.data.description}\n${UNPREVIEWED_CHAR_SENTINEL}`,
+            },
+        });
+        assert.equal(patchChar.status, 200, `PATCH character failed: ${patchChar.text}`);
+        assert.equal(patchChar.data.revision, char1Res.revision + 1);
+
+        // Confirm work contentRevision did NOT change!
+        const snapAfterChar = await getWritingSnapshot();
+        assert.equal(snapAfterChar.conversation.contentRevision, workRev1);
+
+        // 3. POST starter with stale preview resourceRevisions -> MUST reject with 409 and ZERO upstream requests
+        stub.clearRequests();
+        const charDriftRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: workRev1,
+            content: '测试角色设定漂移拦截',
+            writingTask: { kind: 'starter', sceneId: scene1Id, resourceRevisions: staleRevs1 },
+        });
+        assert.equal(charDriftRes.status, 409, `Expected 409 on character drift, got ${charDriftRes.status}: ${charDriftRes.text}`);
+        assert.equal(charDriftRes.data?.error?.code, 'conflict');
+        assert.match(charDriftRes.data?.error?.message ?? '', /重新预览后再发送/);
+        assert.equal(stub.requests.length, 0, 'Character drift MUST send 0 upstream LLM requests');
+        assert.equal(charDriftRes.text.includes(UNPREVIEWED_CHAR_SENTINEL), false);
+
+        // 4. Refresh snapshot after char edit, then independently update bound group resource (work contentRevision STILL unchanged)
+        const staleRevs2 = starterResourceRevisions(snapAfterChar.conversation.settings, snapAfterChar.resources);
+        const patchGroup = await server.client.patch(`${AGENT_API}/resources/${encodeURIComponent(groupRes1.id)}`, {
+            schemaVersion: SCHEMA_VERSION,
+            expectedRevision: groupRes1.revision,
+            name: `${groupRes1.name}-已更新`,
+            data: { ...groupRes1.data },
+        });
+        assert.equal(patchGroup.status, 200, `PATCH group failed: ${patchGroup.text}`);
+        assert.equal(patchGroup.data.revision, groupRes1.revision + 1);
+
+        const snapAfterGroup = await getWritingSnapshot();
+        assert.equal(snapAfterGroup.conversation.contentRevision, workRev1);
+
+        // POST starter with stale group revision -> MUST reject with 409 and ZERO upstream requests
+        stub.clearRequests();
+        const groupDriftRes = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: workRev1,
+            content: '测试群组设定漂移拦截',
+            writingTask: { kind: 'starter', sceneId: scene1Id, resourceRevisions: staleRevs2 },
+        });
+        assert.equal(groupDriftRes.status, 409, `Expected 409 on group drift, got ${groupDriftRes.status}: ${groupDriftRes.text}`);
+        assert.equal(groupDriftRes.data?.error?.code, 'conflict');
+        assert.match(groupDriftRes.data?.error?.message ?? '', /重新预览后再发送/);
+        assert.equal(stub.requests.length, 0, 'Group drift MUST send 0 upstream LLM requests');
+
+        // 5. Re-fetch snapshot with fresh resourceRevisions -> starter succeeds cleanly!
+        const freshRevs = starterResourceRevisions(snapAfterGroup.conversation.settings, snapAfterGroup.resources);
+        const okRun = await runTurn({
+            kind: 'starter',
+            sceneId: scene1Id,
+            resourceRevisions: freshRevs,
+            content: '重新预览后发送起稿卡',
+            scenario: {
+                mode: 'normal-sse',
+                content: JSON.stringify({
+                    hooks: [{ angle: '新设定切入', opening: '雨夜橱窗映出更新后的影子。', question: '来客是谁？' }],
+                    beats: ['核对更新后的档案'],
+                    quirks: [{ actorId: 'A1', rule: '最新描述依据', quote: UNPREVIEWED_CHAR_SENTINEL }],
+                }),
+            },
+        });
+        assert.equal(okRun.requestCount, 1);
+        assert.equal(okRun.turn.status, 'completed', `Fresh starter failed: ${JSON.stringify(okRun.turn.error)}`);
+        assert.equal(okRun.wireText.includes(UNPREVIEWED_CHAR_SENTINEL), true);
+        assert.equal(okRun.turn.starterResult.quirks.length, 1);
+        assert.equal(okRun.turn.starterResult.quirks[0].quote, UNPREVIEWED_CHAR_SENTINEL);
     });
 });

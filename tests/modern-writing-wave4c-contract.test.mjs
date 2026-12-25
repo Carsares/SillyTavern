@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { createWritingActions, newWork } from '../public/modern/actions/writing.js';
+import { newReviewSettings, readJson, runReview } from '../public/modern/actions/writing-review.js';
 import { createWritingTask } from '../public/modern/actions/writing-task.js';
 import { editTimeline, keepLegacyExtensions } from '../public/modern/actions/writing-timeline.js';
 import { SCHEMA_VERSION, validateTurnRequest, validateWritingTask, WRITING_TASK_KINDS } from '../public/shared/conversation/schemas/index.js';
@@ -340,7 +341,19 @@ test('WRITING_TASK_TIERS/KINDS、createWritingTask 透传 taste、validateWritin
     });
 
     assert.doesNotThrow(() => validateTurnRequest(reqOf({ kind: 'review', sceneId: 's1', taste: true })));
-    assert.doesNotThrow(() => validateTurnRequest(reqOf({ kind: 'starter', sceneId: 's1' })));
+    assert.doesNotThrow(() => validateTurnRequest(reqOf({ kind: 'starter', sceneId: 's1', resourceRevisions: {} })));
+    assert.doesNotThrow(() => validateTurnRequest(reqOf({ kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': 1, 'group-1': 0 } })));
+    assert.doesNotThrow(() => validateTurnRequest(reqOf({
+        kind: 'starter',
+        sceneId: 's1',
+        resourceRevisions: Object.assign(Object.create(null), { 'char-1': 2 }),
+    })));
+
+    const tooManyRevs = Object.fromEntries(Array.from({ length: 34 }, (_, i) => [`char-${i}`, 1]));
+    const protoPoison = JSON.parse('{"__proto__":1}');
+    const ctorPoison = { constructor: 1 };
+    const prototypePoison = { prototype: 1 };
+    const inheritedRev = Object.assign(Object.create({ inherited: 1 }), { 'char-1': 1 });
 
     for (const badTask of [
         { kind: 'review', sceneId: 's1', taste: false },
@@ -348,10 +361,28 @@ test('WRITING_TASK_TIERS/KINDS、createWritingTask 透传 taste、validateWritin
         { kind: 'review', sceneId: 's1', taste: 1 },
         { kind: 'review', sceneId: 's1', taste: null },
         { kind: 'review', sceneId: 's1', actorId: 'a', taste: true },
-        { kind: 'starter', sceneId: 's1', actorId: 'a' },
-        { kind: 'starter', sceneId: 's1', previousTurnId: 't0' },
-        { kind: 'starter', sceneId: 's1', taste: true },
-        ...WRITING_TASK_KINDS.filter(k => k !== 'review').map(kind => ({ kind, sceneId: 's1', taste: true })),
+        { kind: 'starter', sceneId: 's1' },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: null },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: [] },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: '{}' },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: 123 },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': -1 } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': 1.5 } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': '1' } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': Number.NaN } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { 'char-1': Number.POSITIVE_INFINITY } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { '': 1 } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: { '   ': 1 } },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: protoPoison },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: ctorPoison },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: prototypePoison },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: inheritedRev },
+        { kind: 'starter', sceneId: 's1', resourceRevisions: tooManyRevs },
+        { kind: 'starter', sceneId: 's1', actorId: 'a', resourceRevisions: {} },
+        { kind: 'starter', sceneId: 's1', previousTurnId: 't0', resourceRevisions: {} },
+        { kind: 'starter', sceneId: 's1', taste: true, resourceRevisions: {} },
+        ...WRITING_TASK_KINDS.filter(k => k !== 'review').map(kind => ({ kind, sceneId: 's1', taste: true, ...(kind === 'starter' ? { resourceRevisions: {} } : {}) })),
+        ...WRITING_TASK_KINDS.filter(k => k !== 'starter').map(kind => ({ kind, sceneId: 's1', resourceRevisions: {} })),
     ]) {
         assert.throws(
             () => validateWritingTask(reqOf(badTask)),
@@ -368,6 +399,7 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
             id: 'actor-uuid-1',
             name: '林舟',
             kind: 'character',
+            revision: 1,
             data: {
                 description: '{{char}}站在码头，袖口沾着显影液。',
                 personality: '话少且警惕，常问「日期对得上吗？」。',
@@ -425,14 +457,25 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
     // starter on scene 2 -> 422
     assert.throws(
         () => prepareWritingTask({}, snapOf({ activeSceneId: 's2' }), {
-            type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's2' },
+            type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's2', resourceRevisions: { 'actor-uuid-1': 1 } },
         }),
         error => error.status === 422,
     );
 
+    // P1-01: starter with stale/missing/extra resourceRevisions -> 409 conflict
+    for (const staleRevs of [{}, { 'actor-uuid-1': 2 }, { 'actor-uuid-1': 1, 'extra-id': 1 }]) {
+        assert.throws(
+            () => prepareWritingTask({}, snapOf(), {
+                type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1', resourceRevisions: staleRevs },
+            }),
+            error => error.status === 409 && error.code === 'conflict' && error.message.includes('重新预览后再发送'),
+            JSON.stringify(staleRevs),
+        );
+    }
+
     // starter on scene 1: no {{ in instruction (G8), macro-expanded once (G7), no mes_example / UUID
     const starterPrep = prepareWritingTask({}, snapOf(), {
-        type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1' },
+        type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1', resourceRevisions: { 'actor-uuid-1': 1 } },
     });
     const starterPreset = starterPrep.resources.find(r => r.kind === 'preset');
     const instr = starterPreset.data.generationInstructions.auxiliary;
@@ -457,7 +500,7 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
 
     // starter with 0 bound characters -> valid, starterCards = [], no writing:cast block
     const emptyCast = prepareWritingTask({}, snapOf({}, []), {
-        type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1' },
+        type: 'auxiliary', content: '生成起稿卡', writingTask: { kind: 'starter', sceneId: 's1', resourceRevisions: {} },
     });
     assert.deepEqual(emptyCast.starterCards, []);
     assert.equal(emptyCast.resources.find(r => r.kind === 'preset').data.blocks.some(b => b.id === 'writing:cast'), false);
@@ -734,4 +777,83 @@ test('R1-17: verifyStarter 偏移映射正确处理 UTF-16 代理对（Emoji/CJK
         quote: '先问日期   再查存根。',
         field: 'description',
     });
+});
+
+test('P1-02: writing-json 跨候选零 inString 污染、末尾截断失败闭环、线性 DoS 防护与边界用例', async () => {
+    // 1. Exact R2 differential repro: unclosed quote in broken middle object must NOT swallow later fail object
+    const r2Repro = '{"status":"pass","issues":[]} {"broken":"oops ... {"status":"fail","issues":[{"quote":"雨夜","evidence":"上文晴天","suggestion":"改晴天"}]}';
+    const extracted = extractSingleJsonObject(r2Repro, { preferLast: true });
+    assert.equal(extracted.status, 'fail');
+    assert.equal(extracted.issues.length, 1);
+    assert.deepEqual(extracted.issues[0], { quote: '雨夜', evidence: '上文晴天', suggestion: '改晴天' });
+
+    const reviewRes = await runReview({
+        mode: 'review',
+        text: '雨夜街角，行人匆匆。',
+        context: '约束：前文交代今天是晴天。',
+        settings: newReviewSettings(),
+        generate: async () => r2Repro,
+    });
+    assert.equal(reviewRes.report.status, 'fail');
+    assert.equal(reviewRes.report.issues.length, 1);
+    assert.equal(reviewRes.report.issues[0].quote, '雨夜');
+
+    // 2. Valid earlier pass followed by unclosed/corrupted trailing object -> MUST fail closed (never silently return pass)
+    const trailingBroken = '{"status":"pass","issues":[]} {"broken":"oops';
+    assert.throws(
+        () => extractSingleJsonObject(trailingBroken, { preferLast: true }),
+        err => err.code === 'invalid-json',
+    );
+    assert.throws(() => readJson(trailingBroken), /JSON 格式错误/);
+    await assert.rejects(
+        () => runReview({
+            mode: 'review',
+            text: '雨夜街角，行人匆匆。',
+            context: '',
+            settings: newReviewSettings(),
+            generate: async () => trailingBroken,
+        }),
+        /JSON 格式错误/,
+    );
+
+    // 3. Adversarial DoS inputs all complete in <50ms
+    const dosCases = [
+        { name: '64k open braces', input: '{'.repeat(64000), expectObject: null },
+        { name: '32k open braces + {}', input: '{'.repeat(32000) + '{}', expectObject: {} },
+        { name: '32k open braces + unclosed quote + }', input: '{'.repeat(32000) + '"unclosed' + '}', expectObject: null },
+        { name: 'unclosed string + 60k open braces', input: '{"a":"' + '{'.repeat(60000), expectObject: null },
+        { name: '5k nested {"a": + 5k }', input: '{"a":'.repeat(5000) + '}'.repeat(5000), expectObject: null },
+        { name: 'pass + 5k nested malformed', input: '{"status":"pass","issues":[]} ' + '{"a":'.repeat(5000) + '}'.repeat(5000), expectObject: null },
+    ];
+    for (const tc of dosCases) {
+        const start = performance.now();
+        if (tc.expectObject !== null) {
+            const val = extractSingleJsonObject(tc.input, { preferLast: true });
+            assert.deepEqual(val, tc.expectObject, tc.name);
+        } else {
+            assert.throws(
+                () => extractSingleJsonObject(tc.input, { preferLast: true }),
+                err => err.code === 'invalid-json',
+                tc.name,
+            );
+        }
+        const elapsed = performance.now() - start;
+        assert.ok(elapsed < 50, `Expected <50ms for "${tc.name}", got ${elapsed.toFixed(1)}ms`);
+    }
+
+    // 4. Valid edge cases: braces in strings, \" and \\ escapes, <think> blocks, preferLast true vs false, duplicate keys
+    assert.deepEqual(extractSingleJsonObject('{"a":"}{","b":"x\\"}\\\\"}'), { a: '}{', b: 'x"}\\' });
+    assert.deepEqual(extractSingleJsonObject('{"a":"}{","b":"x\\"}\\\\\\"}"}'), { a: '}{', b: 'x"}\\"}' });
+    assert.deepEqual(
+        extractSingleJsonObject('<think>先思考 {"status":"pass"}</think>\n{"a":1} {"a":2}', { preferLast: true }),
+        { a: 2 },
+    );
+    assert.deepEqual(
+        extractSingleJsonObject('<think>先思考 {"status":"pass"}</think>\n{"a":1} {"a":2}', { preferLast: false }),
+        { a: 1 },
+    );
+    assert.throws(
+        () => extractSingleJsonObject('{"status":"pass","issues":[]} {"broken":"oops {"a":1,"a":2}', { preferLast: true }),
+        err => err.code === 'duplicate-key',
+    );
 });

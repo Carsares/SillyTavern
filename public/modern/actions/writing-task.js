@@ -91,6 +91,7 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
         ...(spec.connectionRevision ? { connectionRevision: spec.connectionRevision } : {}),
         ...(spec.previousTurnId ? { previousTurnId: spec.previousTurnId } : {}),
         ...(spec.taste === true ? { taste: true } : {}),
+        ...(kind === 'starter' && spec.resourceRevisions !== undefined ? { resourceRevisions: spec.resourceRevisions } : {}),
     };
     const turnPath = id => `/turns/${encodeURIComponent(id)}`;
     let body = null;
