@@ -67,6 +67,25 @@ function buildOverridesPayload(overrides) {
     return payload;
 }
 
+function escapeAttrValue(value) {
+    const str = String(value ?? '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(str);
+    return str.replace(/["\\]/g, '\\$&');
+}
+
+function captureBudgetFocusSelector(slot) {
+    if (typeof document === 'undefined' || !slot?.contains) return '';
+    const active = document.activeElement;
+    if (!active || !slot.contains(active)) return '';
+    const ds = active.dataset;
+    if (ds?.budgetSlim) return `[data-budget-slim="${escapeAttrValue(ds.budgetSlim)}"]`;
+    if (ds?.budgetMute) return `[data-budget-mute="${escapeAttrValue(ds.budgetMute)}"]`;
+    if (ds?.budgetPin) return `[data-budget-pin="${escapeAttrValue(ds.budgetPin)}"]`;
+    if (ds?.budgetAction) return `[data-budget-action="${escapeAttrValue(ds.budgetAction)}"]`;
+    if (ds?.budgetDrawer) return `[data-budget-drawer="${escapeAttrValue(ds.budgetDrawer)}"]`;
+    return '';
+}
+
 export function createBudgetController({ find, api, view, getSpec }) {
     const states = {
         director: emptyScopeState(),
@@ -75,6 +94,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
     let openScope = null;
     let opener = null;
     let workId = '';
+    let pendingFocusSelector = '';
 
     const host = () => find('[data-wave5b-budget-host]');
 
@@ -108,11 +128,22 @@ export function createBudgetController({ find, api, view, getSpec }) {
         const slot = host();
         if (!slot) return;
         if (!openScope || !view.draft?.id) {
+            pendingFocusSelector = '';
             slot.innerHTML = '';
             slot.hidden = true;
             return;
         }
         const st = states[openScope];
+        const prevScrollTop = slot.querySelector?.('.writing-budget-drawer-body')?.scrollTop ?? 0;
+        const activeSelector = captureBudgetFocusSelector(slot);
+        if (activeSelector) {
+            pendingFocusSelector = activeSelector;
+        } else if (typeof document !== 'undefined') {
+            const active = document.activeElement;
+            if (active && active !== document.body && active !== document.documentElement && !slot.contains?.(active)) {
+                pendingFocusSelector = '';
+            }
+        }
         slot.hidden = false;
         slot.innerHTML = renderBudgetDrawer({
             scope: openScope,
@@ -124,6 +155,19 @@ export function createBudgetController({ find, api, view, getSpec }) {
             dirty: Boolean(view.dirty),
             hasOverrides: hasActiveOverrides(st.overrides),
         });
+        const body = slot.querySelector?.('.writing-budget-drawer-body');
+        if (body && prevScrollTop > 0) body.scrollTop = prevScrollTop;
+        const restoreSelector = activeSelector || pendingFocusSelector;
+        if (restoreSelector) {
+            const target = slot.querySelector?.(restoreSelector);
+            if (target && !target.disabled) {
+                target.focus?.({ preventScroll: true });
+                pendingFocusSelector = '';
+            } else if (!st.loading) {
+                pendingFocusSelector = '';
+                slot.querySelector?.('[data-budget-drawer]')?.focus?.({ preventScroll: true });
+            }
+        }
     }
 
     function syncAll() {
@@ -134,6 +178,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
     function reset() {
         openScope = null;
         opener = null;
+        pendingFocusSelector = '';
         workId = view.draft?.id || '';
         for (const scope of SCOPES) states[scope] = emptyScopeState();
         syncAll();
@@ -165,11 +210,15 @@ export function createBudgetController({ find, api, view, getSpec }) {
         if (!work?.id || !st) return null;
         const spec = getSpec?.(scope);
         if (!spec || !spec.sceneId) {
+            st.fingerprintValid = false;
+            st.previewMatch = null;
             st.error = '当前场景不可用，请先保存作品或选择模型连接。';
             syncAll();
             return null;
         }
         const seq = ++st.seq;
+        st.fingerprintValid = false;
+        st.previewMatch = null;
         st.loading = true;
         st.error = '';
         if (!keepDriftNotice) st.driftNotice = '';
@@ -188,6 +237,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
                 ...(withSkills.actorId ? { actorId: withSkills.actorId } : {}),
                 ...(withSkills.connectionId ? { connectionId: withSkills.connectionId } : {}),
                 ...(withSkills.taste === true ? { taste: true } : {}),
+                ...(withSkills.previousTurnId ? { previousTurnId: withSkills.previousTurnId } : {}),
                 ...(overridesPayload ? { contextOverrides: overridesPayload } : {}),
             };
             const response = await api.previewContext(work.id, {
@@ -203,6 +253,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
                 actorId: withSkills.actorId || null,
                 connectionId: withSkills.connectionId || null,
                 taste: Boolean(withSkills.taste),
+                previousTurnId: withSkills.previousTurnId ?? null,
                 content: withSkills.content ?? '',
             };
             // Prune any pinned sceneId no longer returned in availableMemoryPins
@@ -226,6 +277,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
     function open(scope, triggerEl = null) {
         if (!SCOPES.includes(scope) || !view.draft?.id) return;
         opener = triggerEl || find(`[data-writing-budget-bar="${scope}"]`);
+        pendingFocusSelector = '';
         openScope = scope;
         syncAll();
         const drawer = find('[data-budget-drawer]');
@@ -238,6 +290,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
         const returnTo = opener;
         openScope = null;
         opener = null;
+        pendingFocusSelector = '';
         syncAll();
         if (restoreFocus && returnTo?.isConnected) {
             returnTo.focus({ preventScroll: true });
@@ -269,6 +322,7 @@ export function createBudgetController({ find, api, view, getSpec }) {
             && match.actorId === (withSkills.actorId || null)
             && match.connectionId === (withSkills.connectionId || null)
             && match.taste === Boolean(withSkills.taste)
+            && match.previousTurnId === (withSkills.previousTurnId ?? null)
             && match.content === (withSkills.content ?? ''),
         );
         if (!overridesPayload && !fpMatches) return {};

@@ -169,6 +169,7 @@ export function createWave5b({ find, api, view, getDirector, getReview, chooseSc
     }
 
     function handleKeydown(event) {
+        if (event.isComposing || event.keyCode === 229) return false;
         if (peek.handleCmdKKeydown(event)) return true;
         if (getReview()?.handleHunkKeydown?.(event)) return true;
         if (getDirector()?.handleHunkKeydown?.(event)) return true;

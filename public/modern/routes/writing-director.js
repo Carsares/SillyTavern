@@ -121,18 +121,30 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
         return updates;
     }
 
-    function capturePreApplyMeta() {
+    const hasAnyProgressText = progress => Boolean(
+        progress && (
+            (typeof progress.location === 'string' && progress.location.length > 0)
+            || (typeof progress.relationships === 'string' && progress.relationships.length > 0)
+            || (typeof progress.notes === 'string' && progress.notes.length > 0)
+        ),
+    );
+
+    function capturePreApplyMeta(isRewrite, updates) {
         const scene = currentScene();
         return {
             sceneId: scene.id,
-            hasProgress: Object.hasOwn(scene, 'progress'),
-            progress: scene.progress !== undefined ? structuredClone(scene.progress) : undefined,
-            hasWorldInfo: Object.hasOwn(scene, 'worldInfo'),
-            worldInfo: scene.worldInfo !== undefined ? structuredClone(scene.worldInfo) : undefined,
-            hasPublicProjections: Object.hasOwn(scene, 'publicProjections'),
-            publicProjections: scene.publicProjections !== undefined ? structuredClone(scene.publicProjections) : undefined,
-            hasWritingWorldInfo: Object.hasOwn(work.writing, 'worldInfo'),
-            writingWorldInfo: work.writing.worldInfo !== undefined ? structuredClone(work.writing.worldInfo) : undefined,
+            isRewrite,
+            touchedRotation: !isRewrite && updates.progress !== undefined,
+            hadProgress: Boolean(scene.progress),
+            prevRotation: scene.progress?.rotation,
+            touchedWorldInfo: !isRewrite && updates.worldInfo !== undefined,
+            hadWorldInfo: Object.hasOwn(scene, 'worldInfo'),
+            prevWorldInfo: scene.worldInfo !== undefined ? structuredClone(scene.worldInfo) : undefined,
+            hadWritingWorldInfo: Object.hasOwn(work.writing, 'worldInfo'),
+            prevWritingWorldInfo: work.writing.worldInfo !== undefined ? structuredClone(work.writing.worldInfo) : undefined,
+            touchedPublicProjections: updates.publicProjections !== undefined,
+            hadPublicProjections: Object.hasOwn(scene, 'publicProjections'),
+            prevPublicProjections: scene.publicProjections !== undefined ? structuredClone(scene.publicProjections) : undefined,
         };
     }
 
@@ -149,6 +161,7 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
             && !staleReason()
             && (!run.targeted || verifyPendingTarget(run.targeted).ok),
         ),
+        canUndo: () => !active() && !locked() && !view.conflict,
         onApply(text) {
             if (run.mode === 'rewrite' && run.targeted) {
                 const check = verifyPendingTarget(run.targeted);
@@ -157,8 +170,9 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
                     throw new Error(check.reason);
                 }
             }
-            const preApply = capturePreApplyMeta();
+            const isRewrite = run.mode === 'rewrite';
             const updates = buildAdoptUpdates(text);
+            const preApply = capturePreApplyMeta(isRewrite, updates);
             if (replaceText) replaceText(text, '逐块导演采纳前', updates);
             else adopt(text, updates);
             showClock?.();
@@ -168,24 +182,43 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
         },
         onUndo(text) {
             const meta = hunkUndoMeta;
-            hunkUndoMeta = null;
             const scene = currentScene();
             const restoreUpdates = {};
             const matched = Boolean(meta && scene && scene.id === meta.sceneId);
+            let deleteProgress = false;
             if (matched) {
-                if (meta.hasProgress) restoreUpdates.progress = structuredClone(meta.progress);
-                if (meta.hasWorldInfo) restoreUpdates.worldInfo = structuredClone(meta.worldInfo);
-                if (meta.hasPublicProjections) restoreUpdates.publicProjections = structuredClone(meta.publicProjections);
+                if (!meta.isRewrite && meta.touchedRotation) {
+                    const currentProgress = scene.progress;
+                    if (!meta.hadProgress && !hasAnyProgressText(currentProgress) && meta.prevRotation === undefined) {
+                        deleteProgress = true;
+                    } else {
+                        const restoredProgress = { ...sceneProgress(scene) };
+                        if (meta.prevRotation === undefined) restoredProgress.rotation = 0;
+                        else restoredProgress.rotation = meta.prevRotation;
+                        restoreUpdates.progress = restoredProgress;
+                    }
+                }
+                if (!meta.isRewrite && meta.touchedWorldInfo && meta.hadWorldInfo && meta.prevWorldInfo !== undefined) {
+                    restoreUpdates.worldInfo = structuredClone(meta.prevWorldInfo);
+                }
+                if (meta.touchedPublicProjections && meta.hadPublicProjections && meta.prevPublicProjections !== undefined) {
+                    restoreUpdates.publicProjections = structuredClone(meta.prevPublicProjections);
+                }
             }
             if (replaceText) replaceText(text, '撤销逐块采纳前', restoreUpdates);
             else adopt(text, restoreUpdates);
+            hunkUndoMeta = null;
             if (matched) {
                 const activeSceneNow = currentScene();
-                if (!meta.hasProgress) delete activeSceneNow.progress;
-                if (!meta.hasWorldInfo) delete activeSceneNow.worldInfo;
-                if (!meta.hasPublicProjections) delete activeSceneNow.publicProjections;
-                if (meta.hasWritingWorldInfo) work.writing.worldInfo = structuredClone(meta.writingWorldInfo);
-                else delete work.writing.worldInfo;
+                if (deleteProgress) delete activeSceneNow.progress;
+                if (!meta.isRewrite && meta.touchedWorldInfo) {
+                    if (!meta.hadWorldInfo) delete activeSceneNow.worldInfo;
+                    if (meta.hadWritingWorldInfo) work.writing.worldInfo = structuredClone(meta.prevWritingWorldInfo);
+                    else delete work.writing.worldInfo;
+                }
+                if (meta.touchedPublicProjections && !meta.hadPublicProjections) {
+                    delete activeSceneNow.publicProjections;
+                }
             }
             showClock?.();
             notice = '已撤销本次逐块采纳，请检查后保存作品。';
@@ -487,11 +520,21 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
         const index = writing.scenes.findIndex(item => item.id === scene.id);
         const previous = writing.scenes[index - 1];
         const details = { title, kind: writing.kind, brief: writing.brief, research: writing.research };
+        const continuing = Boolean(
+            run
+            && run.phase === 'ready'
+            && !staleReason()
+            && run.steps?.length > 0
+            && !['rewrite', 'compose'].includes(run.mode)
+            && !run.truncated,
+        );
+        const steps = continuing ? run.steps : [];
         const selectedActorMode = field('actor')?.value || '';
         const knownCharacters = characters || work.characters || [];
         let actor = null;
         if (selectedActorMode === 'rotate' && cast.length) {
-            const id = cast[sceneProgress(scene).rotation % cast.length];
+            const turn = continuing ? run.firstTurn + run.steps.length : sceneProgress(scene).rotation;
+            const id = cast[turn % cast.length];
             actor = knownCharacters.find(item => item.id === id) || null;
         } else if (selectedActorMode && selectedActorMode !== 'auto') {
             actor = knownCharacters.find(item => item.id === selectedActorMode) || null;
@@ -502,16 +545,18 @@ export function createDirector({ find, api, view, adopt, replaceText, showClock,
         const ending = field('ending')?.value.trim() || '';
         const strictMulti = Boolean(writing.research?.strict && actor && ['auto', 'rotate'].includes(selectedActorMode) && knownCharacters.length >= 2);
         const content = directorContent({
-            mode: 'step', work: details, scene, previous, steps: [], actor,
-            action: undefined, directive, words, ending, step: 1, total: 1,
+            mode: 'step', work: details, scene, previous, steps, actor,
+            action: undefined, directive, words, ending, step: continuing ? run.steps.length + 1 : 1, total: 1,
             characters: knownCharacters, strictMulti,
         });
         const connectionId = field('connection')?.value || '';
+        const previousTurnId = continuing ? run.previousTurnId : undefined;
         return {
             kind: 'direct',
             sceneId: scene.id,
             ...(actor ? { actorId: actor.id } : {}),
             ...(connectionId ? { connectionId } : {}),
+            ...(previousTurnId ? { previousTurnId } : {}),
             content,
         };
     }

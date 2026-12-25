@@ -25,6 +25,7 @@ import { renderBudgetDrawer } from '../public/modern/components/writing-budget.j
 import { renderContext } from '../public/modern/components/writing-context.js';
 import { createBudgetController } from '../public/modern/routes/writing-budget.js';
 import { createPeekController } from '../public/modern/routes/writing-peek.js';
+import { createWave5b } from '../public/modern/routes/writing-wave5b.js';
 import { createDirector } from '../public/modern/routes/writing-director.js';
 import { createReview } from '../public/modern/routes/writing-review.js';
 import { projectSceneTextForActor } from '../public/modern/actions/writing-director.js';
@@ -1683,4 +1684,561 @@ test('Regression [P2-5]: Muting world preserves subset monotonicity with mutuall
     for (const id of mutedWorldIds) {
         assert.ok(unmutedWorldIds.includes(id), `subset monotonicity violated: ${id} not in unmuted baseline`);
     }
+});
+
+// =========================================================================
+// Formal R1 Claude CR Regression Suite (W5B-R1-01 ~ W5B-R1-06)
+// =========================================================================
+
+test('Regression [W5B-R1-01]: Director hunk undo rolls back text & rotation while preserving hand-edited scene.progress text fields and rewrite leaves progress/worldInfo untouched', async () => {
+    const makeDirectorHarness = ({ initialProgress, initialWorldInfo } = {}) => {
+        const elements = new Map();
+        const find = sel => {
+            if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+            return elements.get(sel);
+        };
+        find('[data-director-field="actor"]').value = '';
+        find('[data-director-field="words"]').value = '300';
+        find('[data-director-field="steps"]').value = '1';
+        find('[data-director-field="pause"]').checked = false;
+        find('[data-director-field="connection"]').value = 'conn-1';
+
+        const origText = '第一段：雾港夜色正沉。';
+        const scene = {
+            id: 's1',
+            title: '第一场',
+            text: origText,
+            ...(initialProgress !== undefined ? { progress: structuredClone(initialProgress) } : {}),
+            ...(initialWorldInfo !== undefined ? { worldInfo: structuredClone(initialWorldInfo) } : {}),
+        };
+        const work = {
+            id: 'work-r101',
+            title: '雾港',
+            connectionId: 'conn-1',
+            contentRevision: 1,
+            characters: [],
+            writing: {
+                kind: 'original',
+                brief: '简述',
+                activeSceneId: 's1',
+                scenes: [scene],
+                ...(initialWorldInfo !== undefined ? { worldInfo: structuredClone(initialWorldInfo) } : {}),
+            },
+        };
+        const view = { draft: work, connections: [{ id: 'conn-1', name: 'Stub' }], dirty: false, conflict: false, busy: '' };
+        let clockCalls = 0;
+        let stepReply = '新续写：北塔灯火忽明忽暗。';
+        const api = {
+            characters: async () => [],
+            createTask: () => ({
+                turn: { id: 'turn-r101', writingWorldInfo: { turnIndex: 5, state: {} }, finishReason: 'stop' },
+                truncated: false,
+                async run() { return stepReply; },
+                stop() {},
+            }),
+        };
+        const replaceText = (value, _label, updates = {}) => {
+            Object.assign(scene, updates, { text: value });
+            if (updates.worldInfo) work.writing.worldInfo = structuredClone(updates.worldInfo);
+        };
+        const director = createDirector({
+            find,
+            api,
+            view,
+            adopt: (v, u) => replaceText(v, 'adopt', u),
+            replaceText,
+            showClock: () => { clockCalls++; },
+            locked: () => '',
+            pendingChanged: () => {},
+        });
+        director.setWork(work);
+        return { director, work, scene, find, origText, setReply: r => { stepReply = r; }, getClockCalls: () => clockCalls };
+    };
+
+    // Case A: Existing scene.progress -> apply hunk -> hand-edit location/relationships/notes -> undo
+    {
+        const h = makeDirectorHarness({
+            initialProgress: { rotation: 2, location: '旧码头', relationships: '初遇', notes: '风急' },
+        });
+        await h.director.open();
+        await h.director.handleAction('step');
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+        });
+        assert.equal(h.scene.progress.rotation, 3);
+
+        // Author hand-edits progress text fields after hunk apply
+        h.scene.progress.location = '北塔顶层';
+        h.scene.progress.relationships = '林舟已起疑';
+        h.scene.progress.notes = '怀表停在子时';
+
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+        });
+        assert.equal(h.scene.text, h.origText);
+        assert.equal(h.scene.progress.rotation, 2, 'rotation MUST roll back to pre-apply value');
+        assert.equal(h.scene.progress.location, '北塔顶层', 'hand-edited location MUST be preserved');
+        assert.equal(h.scene.progress.relationships, '林舟已起疑', 'hand-edited relationships MUST be preserved');
+        assert.equal(h.scene.progress.notes, '怀表停在子时', 'hand-edited notes MUST be preserved');
+        assert.equal(h.getClockCalls(), 2, 'showClock MUST be called on apply and undo');
+    }
+
+    // Case B: No initial scene.progress -> apply hunk -> hand-edit notes -> undo keeps progress with rotation 0
+    {
+        const h = makeDirectorHarness();
+        await h.director.open();
+        await h.director.handleAction('step');
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+        });
+        assert.equal(h.scene.progress.rotation, 1);
+        h.scene.progress.notes = '临时手记';
+
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+        });
+        assert.equal(h.scene.text, h.origText);
+        assert.deepEqual(h.scene.progress, { rotation: 0, location: '', relationships: '', notes: '临时手记' });
+    }
+
+    // Case C: No initial scene.progress -> apply hunk -> NO hand-edits -> undo removes scene.progress cleanly
+    {
+        const h = makeDirectorHarness();
+        await h.director.open();
+        await h.director.handleAction('step');
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+        });
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+        });
+        assert.equal(h.scene.text, h.origText);
+        assert.equal(h.scene.progress, undefined);
+    }
+
+    // Case D: Rewrite mode hunk undo NEVER touches scene.progress or worldInfo
+    {
+        const initWi = { turnIndex: 4, state: {} };
+        const h = makeDirectorHarness({
+            initialProgress: { rotation: 2, location: '旧码头', relationships: '', notes: '' },
+            initialWorldInfo: initWi,
+        });
+        await h.director.open();
+        const editor = h.find('[data-writing-field="text"]');
+        editor.selectionStart = 0;
+        editor.selectionEnd = h.origText.length;
+        h.find('[data-director-field="rewrite"]').value = '改得更冷峻';
+        h.setReply('第一段：雾港寒夜如铁。');
+        await h.director.handleAction('rewrite');
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+        });
+        h.scene.progress.location = '改写后手改地点';
+        h.scene.progress.rotation = 9;
+        await h.director.handleHunkClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+        });
+        assert.equal(h.scene.text, h.origText);
+        assert.deepEqual(h.scene.progress, { rotation: 9, location: '改写后手改地点', relationships: '', notes: '' });
+        assert.deepEqual(h.scene.worldInfo, initWi);
+        assert.deepEqual(h.work.writing.worldInfo, initWi);
+    }
+});
+
+test('Regression [W5B-R1-02]: Hunk undo respects canUndo guard and preserves undo state & error message when onUndo throws', async () => {
+    const slot = makeFakeElement();
+    const undoSlot = makeFakeElement();
+    const find = sel => (sel === '[data-hunk-slot="director"]' ? slot : undoSlot);
+    const scene = { id: 's1', text: '旧句一\n旧句二' };
+    let allowUndo = true;
+    let shouldThrow = true;
+    let undoCalls = 0;
+
+    const hunk = createHunkController({
+        scope: 'director',
+        find,
+        getCurrentScene: () => scene,
+        canApply: () => true,
+        canUndo: () => allowUndo,
+        onApply(text) {
+            scene.text = text;
+            return true;
+        },
+        onUndo(text) {
+            undoCalls++;
+            if (shouldThrow) throw new Error('作品将超过 16 MiB，请先减少版本、分支或检查点，再进行此操作。');
+            scene.text = text;
+        },
+    });
+
+    hunk.setCandidate({ sceneId: 's1', originalText: '旧句一\n旧句二', proposedText: '新句一\n旧句二' });
+    await hunk.handleClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkAction: 'apply' } }) },
+    });
+    assert.equal(scene.text, '新句一\n旧句二');
+    assert.equal(hunk.hasUndo, true);
+    assert.doesNotMatch(undoSlot.innerHTML, /data-hunk-undo="director"\s+disabled/);
+
+    // canUndo() === false disables button AND blocks click
+    allowUndo = false;
+    hunk.syncState();
+    assert.match(undoSlot.innerHTML, /data-hunk-undo="director"\s+disabled/);
+    await hunk.handleClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+    });
+    assert.equal(undoCalls, 0, 'canUndo() === false MUST block onUndo');
+    assert.equal(hunk.hasUndo, true, 'blocked undo MUST keep undo state');
+
+    // Re-enable canUndo, trigger throwing onUndo -> preserves undo & surfaces error
+    allowUndo = true;
+    hunk.syncState();
+    await hunk.handleClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+    });
+    assert.equal(undoCalls, 1);
+    assert.equal(hunk.hasUndo, true, 'throwing onUndo MUST preserve undo state');
+    assert.equal(scene.text, '新句一\n旧句二');
+    assert.match(undoSlot.innerHTML, /data-hunk-undo-error="director"/);
+    assert.match(undoSlot.innerHTML, /16 MiB/);
+
+    // Subsequent retry succeeds cleanly and clears undo + error
+    shouldThrow = false;
+    await hunk.handleClick({
+        target: { closest: () => ({ dataset: { hunkScope: 'director', hunkUndo: 'director' } }) },
+    });
+    assert.equal(undoCalls, 2);
+    assert.equal(hunk.hasUndo, false);
+    assert.equal(scene.text, '旧句一\n旧句二');
+    assert.equal(undoSlot.hidden, true);
+});
+
+test('Regression [W5B-R1-03]: Wave5b top-level IME composition guard prevents Escape during composition from closing Cmd+K or underlying peek/budget drawers', () => {
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    globalThis.document = { activeElement: null, addEventListener() {}, removeEventListener() {} };
+    globalThis.window = { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) };
+    try {
+        const view = {
+            draft: {
+                id: 'w-ime',
+                writing: {
+                    activeSceneId: 's1',
+                    scenes: [
+                        { id: 's1', title: '第一场', text: '一' },
+                        { id: 's2', title: '第二场', text: '二' },
+                    ],
+                },
+            },
+        };
+        const wave5b = createWave5b({
+            find,
+            api: { previewContext: async () => ({}) },
+            view,
+            getDirector: () => null,
+            getReview: () => null,
+            chooseScene: () => {},
+        });
+        wave5b.setWork(view.draft);
+        wave5b.peek.openPeek('s2');
+        wave5b.peek.openCmdK();
+        assert.equal(wave5b.peek.peekSceneId, 's2');
+        assert.equal(wave5b.peek.cmdkOpen, true);
+
+        let prevented = false;
+        const res1 = wave5b.handleKeydown({
+            key: 'Escape',
+            isComposing: true,
+            preventDefault() { prevented = true; },
+            stopPropagation() {},
+        });
+        assert.equal(res1, false);
+        assert.equal(prevented, false);
+        assert.equal(wave5b.peek.cmdkOpen, true, 'IME composing Escape MUST leave Cmd+K open');
+        assert.equal(wave5b.peek.peekSceneId, 's2', 'IME composing Escape MUST NOT fall through to close peek pane');
+
+        const res2 = wave5b.handleKeydown({
+            key: 'Escape',
+            isComposing: false,
+            keyCode: 229,
+            preventDefault() { prevented = true; },
+            stopPropagation() {},
+        });
+        assert.equal(res2, false);
+        assert.equal(wave5b.peek.cmdkOpen, true);
+        assert.equal(wave5b.peek.peekSceneId, 's2');
+        wave5b.dispose();
+    } finally {
+        globalThis.document = prevDoc;
+        globalThis.window = prevWin;
+    }
+});
+
+test('Regression [W5B-R1-04]: Hunk and Budget drawers preserve scrollTop & focus across re-renders and hunk closeDrawer re-queries detached opener', async () => {
+    const prevDoc = globalThis.document;
+    try {
+        // 1. Hunk controller scroll, focus, and detached opener recovery on closeDrawer
+        const hunkState = {
+            panel: { scrollTop: 180 },
+            activeBtn: { dataset: { hunkId: 'hunk-0', hunkDecision: 'keep' }, disabled: false, focused: 0, focus() { this.focused++; } },
+            openBtn: { dataset: { hunkAction: 'open-drawer' }, isConnected: true, focused: 0, focus() { this.focused++; } },
+        };
+        const slot = {
+            ...makeFakeElement(),
+            contains: el => el === hunkState.activeBtn,
+            querySelector: sel => {
+                if (sel === '.writing-hunk-panel') return hunkState.panel;
+                if (sel === '[data-hunk-id="hunk-0"][data-hunk-decision="keep"]') return hunkState.activeBtn;
+                if (sel === '[data-hunk-action="open-drawer"]') return hunkState.openBtn;
+                return null;
+            },
+        };
+        const undoSlot = makeFakeElement();
+        const hunk = createHunkController({
+            scope: 'review',
+            find: sel => (sel === '[data-hunk-slot="review"]' ? slot : undoSlot),
+            getCurrentScene: () => ({ id: 's1', text: '旧一\n旧二' }),
+            canApply: () => true,
+            onApply: () => true,
+            onUndo: () => {},
+        });
+        hunk.setCandidate({ sceneId: 's1', originalText: '旧一\n旧二', proposedText: '新一\n旧二' });
+
+        // Open drawer with an opener that becomes detached after innerHTML replacement
+        const detachedOpener = { dataset: { hunkScope: 'review', hunkAction: 'open-drawer' }, isConnected: false, focus() { throw new Error('must not focus detached opener'); } };
+        await hunk.handleClick({ target: { closest: () => detachedOpener } });
+        assert.equal(hunk.isDrawerOpen, true);
+
+        // Simulate scrolled drawer with focus on hunk-0 keep decision button -> click re-renders
+        hunkState.panel.scrollTop = 240;
+        globalThis.document = { activeElement: hunkState.activeBtn };
+        const freshPanel = { scrollTop: 0 };
+        const originalQuery = slot.querySelector;
+        slot.querySelector = sel => {
+            if (sel === '.writing-hunk-panel') return slot.innerHTML.includes('is-keep') ? freshPanel : hunkState.panel;
+            return originalQuery(sel);
+        };
+        await hunk.handleClick({
+            target: { closest: () => ({ dataset: { hunkScope: 'review', hunkId: 'hunk-0', hunkDecision: 'keep' } }) },
+        });
+        assert.equal(freshPanel.scrollTop, 240, 'hunk re-render MUST preserve drawer scrollTop');
+        assert.equal(hunkState.activeBtn.focused, 1, 'hunk re-render MUST restore focus to matching decision button');
+
+        // Close drawer -> opener was detached, so MUST re-query [data-hunk-action="open-drawer"] and focus it
+        hunk.closeDrawer({ restoreFocus: true });
+        assert.equal(hunk.isDrawerOpen, false);
+        assert.equal(hunkState.openBtn.focused, 1, 'closeDrawer MUST re-query and focus live open-drawer button');
+
+        // 2. Budget drawer scroll & focus preservation across loading=true -> loading=false
+        const bodyEl = { scrollTop: 310 };
+        const muteInput = { dataset: { budgetMute: 'voice' }, disabled: false, focused: 0, focus() { this.focused++; } };
+        const drawerHost = {
+            ...makeFakeElement(),
+            contains: el => el === muteInput,
+            querySelector: sel => {
+                if (sel === '.writing-budget-drawer-body') return bodyEl;
+                if (sel === '[data-budget-mute="voice"]') {
+                    return { ...muteInput, disabled: drawerHost.innerHTML.includes('data-budget-mute="voice" checked disabled'), focus: () => { muteInput.focused++; } };
+                }
+                return null;
+            },
+        };
+        const work = { id: 'w-b4', writing: { activeSceneId: 's1', scenes: [{ id: 's1', title: '场1', text: '正文' }] } };
+        const budget = createBudgetController({
+            find: sel => (sel === '[data-wave5b-budget-host]' ? drawerHost : makeFakeElement()),
+            api: {
+                previewContext: async () => ({
+                    planFingerprint: 'b'.repeat(64),
+                    budget: { usedTokens: 100, workingBudget: 1000, hardInputBudget: 2000, overBudget: false, clippedCount: 0 },
+                    availableMemoryPins: [],
+                    blocks: [],
+                    omittedSummary: { budget: { total: 0 }, nonBudget: { duplicateSource: 0, staleSource: 0, other: 0 }, totalUnique: 0 },
+                }),
+            },
+            view: { draft: work, dirty: false },
+            getSpec: () => ({ kind: 'direct', sceneId: 's1', content: '推进' }),
+        });
+        budget.setWork(work);
+        budget.open('director');
+        await budget.fetchPreview('director');
+
+        globalThis.document = { activeElement: muteInput };
+        bodyEl.scrollTop = 310;
+        budget.handleChange({ dataset: { budgetMute: 'voice' }, checked: true });
+        // During loading=true render, scrollTop stays 310 and pending focus is retained until loading completes
+        assert.equal(bodyEl.scrollTop, 310);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(bodyEl.scrollTop, 310, 'budget drawer MUST preserve scrollTop after async preview refresh');
+        assert.ok(muteInput.focused >= 1, 'budget drawer MUST restore focus to toggled control once loading finishes');
+    } finally {
+        globalThis.document = prevDoc;
+    }
+});
+
+test('Regression [W5B-R1-05]: Director previewSpec includes accumulated un-adopted steps & previousTurnId and budget forwards & matches previousTurnId', async () => {
+    const elements = new Map();
+    const find = sel => {
+        if (!elements.has(sel)) elements.set(sel, makeFakeElement());
+        return elements.get(sel);
+    };
+    find('[data-director-field="actor"]').value = '';
+    find('[data-director-field="words"]').value = '300';
+    find('[data-director-field="steps"]').value = '1';
+    find('[data-director-field="pause"]').checked = false;
+    find('[data-director-field="connection"]').value = 'conn-1';
+
+    const work = {
+        id: 'work-r105',
+        title: '雾港',
+        connectionId: 'conn-1',
+        contentRevision: 2,
+        characters: [],
+        writing: {
+            kind: 'original',
+            brief: '简述',
+            activeSceneId: 's1',
+            scenes: [{ id: 's1', title: '第一场', text: '旧正文。' }],
+        },
+    };
+    const view = { draft: work, connections: [{ id: 'conn-1', name: 'Stub' }], dirty: false, conflict: false, busy: '' };
+    const previewRequests = [];
+    const createdSpecs = [];
+    const fpStep2 = 'c'.repeat(64);
+    let stepIndex = 0;
+
+    let director;
+    const api = {
+        characters: async () => [],
+        previewContext: async (_workId, body) => {
+            previewRequests.push(body);
+            return {
+                planFingerprint: fpStep2,
+                budget: { usedTokens: 220, workingBudget: 2000, hardInputBudget: 4000, overBudget: false, clippedCount: 0 },
+                availableMemoryPins: [],
+                blocks: [],
+                omittedSummary: { budget: { total: 0 }, nonBudget: { duplicateSource: 0, staleSource: 0, other: 0 }, totalUnique: 0 },
+            };
+        },
+        createTask: (_draft, spec) => {
+            createdSpecs.push(spec);
+            stepIndex++;
+            return {
+                turn: { id: `turn-step-${stepIndex}`, writingWorldInfo: { turnIndex: stepIndex, state: {} }, finishReason: 'stop' },
+                truncated: false,
+                async run() { return `第${stepIndex}步生成的未采纳新稿。`; },
+                stop() {},
+            };
+        },
+    };
+    const budget = createBudgetController({
+        find,
+        api,
+        view,
+        getSpec: scope => (scope === 'director' ? director.previewSpec() : null),
+    });
+    director = createDirector({
+        find,
+        api,
+        view,
+        adopt: () => {},
+        replaceText: () => {},
+        showClock: () => {},
+        locked: () => '',
+        pendingChanged: () => {},
+        budget,
+    });
+    budget.setWork(work);
+    director.setWork(work);
+    await director.open();
+
+    // Run step 1 (leave un-adopted in ready phase)
+    await director.handleAction('step');
+    const step2PreviewSpec = director.previewSpec();
+    assert.equal(step2PreviewSpec.previousTurnId, 'turn-step-1', 'previewSpec MUST include previousTurnId from un-adopted step 1');
+    assert.match(step2PreviewSpec.content, /<接在正文后的新稿>[\s\S]*第1步生成的未采纳新稿。/, 'previewSpec MUST include accumulated un-adopted steps');
+
+    // Preview step 2 through budget controller -> forwards previousTurnId to API
+    await budget.fetchPreview('director');
+    assert.equal(previewRequests.length, 1);
+    assert.equal(previewRequests[0].writingTask.previousTurnId, 'turn-step-1');
+
+    // Mismatched previousTurnId MUST NOT attach expectedPlanFingerprint
+    const mismatchedAttach = budget.getTurnAttachment('director', { ...step2PreviewSpec, previousTurnId: 'turn-other' });
+    assert.equal(mismatchedAttach.expectedPlanFingerprint, undefined);
+
+    // Executing step 2 MUST attach matching expectedPlanFingerprint for 409 drift protection!
+    await director.handleAction('step');
+    assert.equal(createdSpecs.length, 2);
+    assert.equal(createdSpecs[1].previousTurnId, 'turn-step-1');
+    assert.equal(createdSpecs[1].expectedPlanFingerprint, fpStep2);
+});
+
+test('Regression [W5B-R1-06]: Changing overrides while preview fetch is in-flight immediately invalidates old planFingerprint', async () => {
+    const work = {
+        id: 'work-r106',
+        writing: {
+            activeSceneId: 's1',
+            scenes: [{ id: 's1', title: '场1', text: '正文' }],
+        },
+    };
+    const view = { draft: work, dirty: false };
+    const fp1 = '1'.repeat(64);
+    const fp2 = '2'.repeat(64);
+    let deferNext = false;
+    let resolveDeferred;
+
+    const budget = createBudgetController({
+        find: () => makeFakeElement(),
+        api: {
+            previewContext: () => {
+                if (!deferNext) {
+                    return Promise.resolve({
+                        planFingerprint: fp1,
+                        budget: { usedTokens: 100, workingBudget: 1000, hardInputBudget: 2000, overBudget: false, clippedCount: 0 },
+                        availableMemoryPins: [],
+                        blocks: [],
+                        omittedSummary: { budget: { total: 0 }, nonBudget: { duplicateSource: 0, staleSource: 0, other: 0 }, totalUnique: 0 },
+                    });
+                }
+                return new Promise(resolve => { resolveDeferred = resolve; });
+            },
+        },
+        view,
+        getSpec: () => ({ kind: 'direct', sceneId: 's1', content: '推进' }),
+    });
+    budget.setWork(work);
+    budget.open('director');
+    await budget.fetchPreview('director');
+
+    // Initial preview valid -> attaches fp1
+    const beforeAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's1', content: '推进' });
+    assert.equal(beforeAttach.expectedPlanFingerprint, fp1);
+
+    // Toggle override while next preview fetch stays in-flight
+    deferNext = true;
+    budget.handleChange({ dataset: { budgetMute: 'voice' }, checked: true });
+    assert.equal(budget.getPlanFingerprint('director'), '', 'old fingerprint MUST be invalidated synchronously when refresh starts');
+
+    // Closing drawer & sending while in-flight MUST attach new contextOverrides WITHOUT stale fp1!
+    budget.close({ restoreFocus: false });
+    const inFlightAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's1', content: '推进' });
+    assert.deepEqual(inFlightAttach.contextOverrides, { muteCategories: ['voice'] });
+    assert.equal(inFlightAttach.expectedPlanFingerprint, undefined, 'MUST NOT pair new contextOverrides with stale expectedPlanFingerprint');
+
+    // Once the in-flight refresh finishes, fresh fp2 becomes valid
+    resolveDeferred({
+        planFingerprint: fp2,
+        budget: { usedTokens: 80, workingBudget: 1000, hardInputBudget: 2000, overBudget: false, clippedCount: 0 },
+        availableMemoryPins: [],
+        blocks: [],
+        omittedSummary: { budget: { total: 0 }, nonBudget: { duplicateSource: 0, staleSource: 0, other: 0 }, totalUnique: 0 },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const afterAttach = budget.getTurnAttachment('director', { kind: 'direct', sceneId: 's1', content: '推进' });
+    assert.deepEqual(afterAttach.contextOverrides, { muteCategories: ['voice'] });
+    assert.equal(afterAttach.expectedPlanFingerprint, fp2);
 });

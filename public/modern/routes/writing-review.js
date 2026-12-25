@@ -81,6 +81,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             && !view.conflict
             && !staleReason(),
         ),
+        canUndo: () => !active() && !locked() && !view.conflict,
         onApply(text) {
             if (disputed() && !window.confirm('审稿意见尚未统一。确定由你裁定采纳这份修订吗？原文会先留版。')) {
                 return false;

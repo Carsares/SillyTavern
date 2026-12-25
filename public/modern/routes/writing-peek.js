@@ -257,6 +257,7 @@ export function createPeekController({ find, view, jumpToScene }) {
     }
 
     function handlePeekKeydown(event) {
+        if (event.isComposing || event.keyCode === 229) return false;
         if (peekSceneId && event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();

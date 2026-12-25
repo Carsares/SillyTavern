@@ -79,25 +79,50 @@ export function renderHunkPanel({
     return `<section class="writing-hunk-panel" data-hunk-panel="${escapeHtml(scope)}" aria-label="逐块裁决">${content}</section>`;
 }
 
-export function renderHunkUndoBar(scope, undo) {
+function escapeAttrValue(value) {
+    const str = String(value ?? '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(str);
+    return str.replace(/["\\]/g, '\\$&');
+}
+
+function captureHunkFocusSelector(host) {
+    if (typeof document === 'undefined' || !host?.contains) return '';
+    const active = document.activeElement;
+    if (!active || !host.contains(active)) return '';
+    const ds = active.dataset;
+    if (ds?.hunkId && ds?.hunkDecision) {
+        return `[data-hunk-id="${escapeAttrValue(ds.hunkId)}"][data-hunk-decision="${escapeAttrValue(ds.hunkDecision)}"]`;
+    }
+    if (ds?.hunkAction) {
+        return `[data-hunk-action="${escapeAttrValue(ds.hunkAction)}"]`;
+    }
+    if (ds?.hunkPanel) {
+        return `[data-hunk-panel="${escapeAttrValue(ds.hunkPanel)}"]`;
+    }
+    return '';
+}
+
+export function renderHunkUndoBar(scope, undo, { disabled = false, error = '' } = {}) {
     if (!undo) return '';
     return `
         <div class="writing-hunk-undo-bar" data-hunk-undo-bar="${escapeHtml(scope)}">
             <span class="writing-muted">已应用逐块采纳（${formatNumber(undo.acceptedCount)} / ${formatNumber(undo.totalCount)} 块）</span>
-            <button type="button" class="secondary-button compact-button" data-hunk-scope="${escapeHtml(scope)}" data-hunk-undo="${escapeHtml(scope)}">
+            <button type="button" class="secondary-button compact-button" data-hunk-scope="${escapeHtml(scope)}" data-hunk-undo="${escapeHtml(scope)}" ${disabled ? 'disabled' : ''}>
                 <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> 撤销本次逐块采纳
             </button>
+            ${error ? `<div class="writing-error" data-hunk-undo-error="${escapeHtml(scope)}" role="alert">${escapeHtml(error)}</div>` : ''}
         </div>`;
 }
 
 /** Stateful controller for independent hunk adjudication & 1-step atomic undo per scope (review | director). */
-export function createHunkController({ scope, find, getCurrentScene, canApply, onApply, onUndo }) {
+export function createHunkController({ scope, find, getCurrentScene, canApply, canUndo = () => true, onApply, onUndo }) {
     let plan = null;
     let decisions = {};
     let baselineHash = '';
     let baselinePromise = null;
     let candidateSceneId = '';
     let error = '';
+    let undoError = '';
     let undo = null;
     let drawerOpen = false;
     let drawerOpener = null;
@@ -113,15 +138,20 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         const scene = getCurrentScene?.();
         const valid = Boolean(undo && scene && scene.id === undo.sceneId && scene.text === undo.after);
         if (!valid) {
-            host.innerHTML = '';
-            host.hidden = true;
+            if (!host.hidden || host.innerHTML) {
+                host.innerHTML = '';
+                host.hidden = true;
+            }
             return;
         }
+        const nextHtml = renderHunkUndoBar(scope, undo, { disabled: !canUndo(), error: undoError });
         host.hidden = false;
-        host.innerHTML = renderHunkUndoBar(scope, undo);
+        if (host.innerHTML !== nextHtml) {
+            host.innerHTML = nextHtml;
+        }
     }
 
-    function render() {
+    function render({ preserveFocus = true } = {}) {
         const host = slot();
         if (host) {
             if (!plan || plan.identical || !plan.hunks.length) {
@@ -129,6 +159,10 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
                 host.innerHTML = '';
                 host.hidden = true;
             } else {
+                const prevPanelScroll = host.querySelector?.('.writing-hunk-panel')?.scrollTop ?? 0;
+                const prevDrawerBodyScroll = host.querySelector?.('.writing-hunk-drawer-body')?.scrollTop ?? 0;
+                const prevListScroll = host.querySelector?.('.writing-hunk-list')?.scrollTop ?? 0;
+                const focusSelector = preserveFocus ? captureHunkFocusSelector(host) : '';
                 const disabled = !canApply();
                 lastDisabled = disabled;
                 host.hidden = false;
@@ -140,6 +174,16 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
                     disabled,
                     drawerOpen,
                 });
+                const nextPanel = host.querySelector?.('.writing-hunk-panel');
+                if (nextPanel && prevPanelScroll > 0) nextPanel.scrollTop = prevPanelScroll;
+                const nextDrawerBody = host.querySelector?.('.writing-hunk-drawer-body');
+                if (nextDrawerBody && prevDrawerBodyScroll > 0) nextDrawerBody.scrollTop = prevDrawerBodyScroll;
+                const nextList = host.querySelector?.('.writing-hunk-list');
+                if (nextList && prevListScroll > 0) nextList.scrollTop = prevListScroll;
+                if (focusSelector) {
+                    const target = host.querySelector?.(focusSelector);
+                    if (target && !target.disabled) target.focus?.({ preventScroll: true });
+                }
             }
         }
         syncUndoVisibility();
@@ -168,7 +212,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
             baselineHash = '';
             baselinePromise = null;
             candidateSceneId = '';
-            render();
+            render({ preserveFocus: false });
             return;
         }
         plan = buildHunks(originalText, proposedText);
@@ -179,7 +223,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
             if (currentSeq === seq) baselineHash = hash;
             return hash;
         });
-        render();
+        render({ preserveFocus: false });
     }
 
     function clearCandidate() {
@@ -188,6 +232,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
 
     function resetAll() {
         undo = null;
+        undoError = '';
         clearCandidate();
     }
 
@@ -196,8 +241,13 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         const returnTo = drawerOpener;
         drawerOpen = false;
         drawerOpener = null;
-        render();
-        if (restoreFocus && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+        render({ preserveFocus: false });
+        if (restoreFocus) {
+            const target = returnTo?.isConnected
+                ? returnTo
+                : slot()?.querySelector?.('[data-hunk-action="open-drawer"]');
+            target?.focus?.({ preventScroll: true });
+        }
         return true;
     }
 
@@ -228,6 +278,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
             if (applied === false) return false;
             drawerOpen = false;
             drawerOpener = null;
+            undoError = '';
             undo = {
                 sceneId: scene.id,
                 before: beforeText,
@@ -245,16 +296,26 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         }
     }
 
-    function performUndo() {
+    async function performUndo() {
+        if (!canUndo()) return false;
         const scene = getCurrentScene?.();
         if (!undo || !scene || scene.id !== undo.sceneId || scene.text !== undo.after) {
             undo = null;
+            undoError = '';
             syncUndoVisibility();
             return false;
         }
-        const restoreText = undo.before;
+        const savedUndo = undo;
+        try {
+            await onUndo(savedUndo.before, savedUndo);
+        } catch (err) {
+            undoError = err?.message || '撤销逐块采纳失败。';
+            render();
+            return false;
+        }
         undo = null;
-        onUndo(restoreText);
+        undoError = '';
+        error = '';
         syncUndoVisibility();
         return true;
     }
@@ -268,7 +329,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         const btn = target?.closest?.('button');
         if (!btn) return false;
         if (btn.dataset.hunkUndo === scope) {
-            performUndo();
+            await performUndo();
             return true;
         }
         if (btn.dataset.hunkScope !== scope) return false;
@@ -297,7 +358,7 @@ export function createHunkController({ scope, find, getCurrentScene, canApply, o
         if (action === 'open-drawer' && plan) {
             drawerOpener = btn;
             drawerOpen = true;
-            render();
+            render({ preserveFocus: false });
             find(`[data-hunk-panel="${scope}"]`)?.focus?.({ preventScroll: true });
             return true;
         }
