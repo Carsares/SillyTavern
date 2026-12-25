@@ -269,6 +269,24 @@ test('多位审稿人仅首审携带 taste:true；repair/polish/定向返修/wor
     assert.deepEqual(repairCalls.map(c => c.kind), ['review', 'revise', 'review']);
     assert.ok(repairCalls.every(c => !Object.hasOwn(c, 'taste') && !c.content.includes(TASTE_REVIEW_APPENDIX)));
 
+    // R1-17: targeted single-issue repair MUST pass a real `issue` and NEVER inject taste
+    const targetedRepairCalls = [];
+    await runReview({
+        mode: 'repair',
+        text: TEXT,
+        context: CONTEXT,
+        settings: newReviewSettings(),
+        issue: { quote: QUOTE_A, evidence: '林舟只知道姓氏，不知全名', suggestion: '改为称呼「沈小姐」' },
+        taste: true,
+        generate: async req => {
+            targetedRepairCalls.push(req);
+            if (targetedRepairCalls.length === 1) return JSON.stringify({ replacement: '沈小姐，你来晚了。' });
+            return JSON.stringify({ status: 'pass', issues: [] });
+        },
+    });
+    assert.deepEqual(targetedRepairCalls.map(c => c.kind), ['revise', 'review']);
+    assert.ok(targetedRepairCalls.every(c => !Object.hasOwn(c, 'taste') && !c.content.includes(TASTE_REVIEW_APPENDIX)));
+
     // polish mode MUST NOT inject taste
     const polishCalls = [];
     await runReview({
@@ -542,4 +560,92 @@ test('R2 P2 回归：在作品 A 编辑含旧版 thread 条目后切到作品 B 
     assert.equal(workB.writing.research.facts.length, 1);
     assert.equal(workB.writing.research.facts[0].text, '作品 B 新条目');
     assert.equal(Object.hasOwn(workB.writing.research.facts[0], 'thread'), false);
+});
+
+test('R1-10: 口味标尺输入超限（4001 码点）时阻断切换/新建分支，防止静默丢弃未保存的非法文本', async t => {
+    const { createWritingRoute } = await import('../public/modern/routes/writing.js');
+    const previousWindow = globalThis.window;
+    const confirms = [];
+    globalThis.window = Object.assign(new EventTarget(), {
+        confirm(message) { confirms.push(message); return true; },
+    });
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const controls = new Map();
+    const find = selector => {
+        if (!controls.has(selector)) {
+            controls.set(selector, {
+                value: '',
+                dataset: {},
+                scrollTop: 0,
+                open: selector === '[data-taste="panel"]',
+                classList: { toggle() {} },
+                setAttribute() {},
+                focus() {},
+                scrollIntoView() {},
+                querySelectorAll: () => [],
+                addEventListener() {},
+                removeEventListener() {},
+                setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+            });
+        }
+        return controls.get(selector);
+    };
+
+    const work = {
+        id: 'w-taste-branch',
+        title: '分支保护测试',
+        connectionId: 'c1',
+        contentRevision: 2,
+        characters: [],
+        writing: {
+            version: 1,
+            activeSceneId: 's1',
+            scenes: [{ id: 's1', title: '第一场', text: '原稿正文。' }],
+            kind: 'original',
+            brief: '',
+            sources: { characterIds: [], worldbookIds: [] },
+        },
+    };
+    const toasts = [];
+    const route = createWritingRoute({
+        state: { loaded: true, route: 'writing', characters: [], worldbooks: [] },
+        pageHead: () => '',
+        showToast: (title, detail) => { toasts.push({ title, detail }); },
+        writing: {
+            works: async () => [],
+            connections: async () => [{ id: 'c1', name: '模型' }],
+            open: async () => work,
+            characters: async () => [],
+            save: async draft => ({ ...draft, contentRevision: draft.contentRevision + 1, baseline: 'saved' }),
+            createTask: () => ({ run: async () => '', turn: { id: 't' }, stop() {} }),
+        },
+    });
+    const root = { querySelector: find, contains: () => true };
+    route.render({ ownerDocument: { createElement: () => root }, replaceChildren() {} }, '');
+
+    const click = dataset => route.handleClick({ target: { closest: () => ({ dataset, hasAttribute: () => false }) } });
+    await click({ writingOpen: 'w-taste-branch' });
+
+    // Enter 4001 code points into taste panel
+    const overLimit = '甲'.repeat(TASTE_MAX_CHARS + 1);
+    const tasteField = find('[data-taste-field="text"]');
+    tasteField.dataset = { tasteField: 'text' };
+    tasteField.value = overLimit;
+    route.handleInput({ target: tasteField });
+
+    // Attempt to fork/switch branch -> MUST be blocked with toast & zero branch mutation!
+    await click({ timelineAction: 'fork' });
+    assert.equal(work.writing.timeline, undefined);
+    assert.equal(tasteField.value, overLimit);
+    assert.ok(toasts.some(t => t.detail.includes('个人口味标尺')));
+
+    // Fix input to valid -> branch fork now succeeds
+    tasteField.value = '合规口味标尺';
+    route.handleInput({ target: tasteField });
+    await click({ timelineAction: 'fork' });
+    assert.ok(work.writing.timeline?.branches?.length === 1 || find('[data-writing-branch]').textContent.includes('分支'));
 });

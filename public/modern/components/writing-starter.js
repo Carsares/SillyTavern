@@ -17,14 +17,14 @@ export function renderStarterCardSlot() {
         <section class="writing-starter-card" data-starter-card="panel" aria-label="一键起稿卡" hidden>
             <div class="writing-starter-card-head">
                 <button type="button" class="secondary-button" data-starter-card-action="open">
-                    <i class="fa-solid fa-sparkles" aria-hidden="true"></i> 生成起稿卡（3 组开头 + 节拍 + 口癖）
+                    <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 生成起稿卡（3 组开头 + 节拍 + 口癖）
                 </button>
             </div>
             <div class="writing-details" data-starter-card="body"></div>
         </section>`;
 }
 
-function renderPreviewBody({ preview, blockReason = '', error = '' }) {
+function renderPreviewBody({ preview, blockReason = '', notice = '', error = '' }) {
     const charsHtml = preview.characters.length
         ? `<ul class="writing-starter-card-list">${preview.characters.map(char => `
             <li>
@@ -56,10 +56,11 @@ function renderPreviewBody({ preview, blockReason = '', error = '' }) {
                 <strong>不发送的内容</strong>
                 <p class="writing-muted">${escapeHtml((preview.excluded || STARTER_EXCLUDED_ITEMS).join('、'))}</p>
             </div>
-            <details>
+            <details data-starter-card="frozen-details">
                 <summary>查看本次冻结发送文本</summary>
                 <pre class="writing-context-text" data-starter-card="frozen-content">${escapeHtml(preview.content)}</pre>
             </details>
+            ${notice ? `<p class="writing-muted" data-starter-card="status" role="status">${escapeHtml(notice)}</p>` : ''}
             ${blockReason ? `<p class="writing-director-hint is-warning" data-starter-card="block-reason" role="status">${escapeHtml(blockReason)}</p>` : ''}
             ${error ? `<div class="writing-error" data-starter-card="error" role="alert">${escapeHtml(error)}</div>` : ''}
             <div class="row-actions">
@@ -122,8 +123,8 @@ function renderResultBody({
         ${directorBusy ? '<p class="writing-director-hint is-warning" data-starter-card="beats-busy">导演正在运行，暂不可写入导演指令。</p>' : ''}
         ${pendingBeatConfirm ? `
             <div class="writing-starter-card-confirm" data-starter-card="beat-confirm" role="region" aria-label="确认写入导演指令">
-                ${pendingBeatConfirm.strictPov ? `<p class="writing-director-hint is-warning" data-starter-card="strict-beat-confirm" role="status">${escapeHtml(STARTER_STRICT_BEAT_WARNING)}</p>` : ''}
-                ${pendingBeatConfirm.hasExistingDirective ? '<p class="writing-muted">导演指令已有内容，请选择追加或替换：</p>' : ''}
+                ${(pendingBeatConfirm.strictPov || strictPov) ? `<p class="writing-director-hint is-warning" data-starter-card="strict-beat-confirm" role="status">${escapeHtml(STARTER_STRICT_BEAT_WARNING)}</p>` : ''}
+                ${pendingBeatConfirm.hasExistingDirective ? `<p class="writing-muted">${pendingBeatConfirm.directiveChanged ? '检测到导演指令已输入新内容，未自动覆盖，请选择追加或替换：' : '导演指令已有内容，请选择追加或替换：'}</p>` : ''}
                 <div class="row-actions">
                     ${pendingBeatConfirm.hasExistingDirective ? `
                         <button type="button" class="primary-button compact-button" data-starter-card-action="beat-confirm-append" ${directorBusy ? 'disabled' : ''}>追加</button>
@@ -199,7 +200,7 @@ function renderResultBody({
 
             <section class="writing-details writing-starter-card-section" data-starter-card="block-beats" aria-label="节拍建议">
                 <h4 class="writing-starter-card-heading">2. 节拍建议（${formatNumber(result.beats.length)} 条）</h4>
-                ${strictPov ? `<p class="writing-director-hint is-warning" data-starter-card="strict-beat">${escapeHtml(STARTER_STRICT_BEAT_WARNING)}</p>` : ''}
+                ${strictPov && !pendingBeatConfirm ? `<p class="writing-director-hint is-warning" data-starter-card="strict-beat">${escapeHtml(STARTER_STRICT_BEAT_WARNING)}</p>` : ''}
                 ${beatsHtml}
             </section>
 
@@ -213,7 +214,15 @@ function renderResultBody({
 }
 
 export function renderStarterCardBody(state) {
-    if (!state || state.phase === 'idle') return '';
+    if (!state) return '';
+    if (state.phase === 'idle') {
+        if (!state.error && !state.notice) return '';
+        return `
+            <div class="writing-starter-card-box" data-starter-card="idle-feedback">
+                ${state.notice ? `<p class="writing-muted" data-starter-card="status" role="status">${escapeHtml(state.notice)}</p>` : ''}
+                ${state.error ? `<div class="writing-error" data-starter-card="error" role="alert">${escapeHtml(state.error)}</div>` : ''}
+            </div>`;
+    }
     if (state.phase === 'loading-preview') {
         return `
             <div class="writing-starter-card-box">
@@ -230,7 +239,9 @@ export function renderStarterCardBody(state) {
         return `
             <div class="writing-starter-card-box" data-starter-card="progress">
                 <p class="writing-muted" data-starter-card="status" role="status">
-                    ${state.phase === 'unknown' ? '本次生成结果尚未确认，请点击「检查状态」，不会重复发送。' : state.stopping ? '正在停止起稿卡生成…' : '正在生成起稿卡…'}
+                    ${state.phase === 'unknown'
+                        ? (state.stopping ? '停止请求尚未确认，请点击「检查状态」，不会重复发送。' : '本次生成结果尚未确认，请点击「检查状态」，不会重复发送。')
+                        : state.stopping ? '正在停止起稿卡生成…' : '正在生成起稿卡…'}
                 </p>
                 ${state.error ? `<div class="writing-error" data-starter-card="error" role="alert">${escapeHtml(state.error)}</div>` : ''}
                 <div class="row-actions">

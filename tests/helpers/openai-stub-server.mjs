@@ -283,6 +283,21 @@ export async function startOpenAiStubServer(options = {}) {
             return;
         }
 
+        if (sc.mode === 'mid-stream-delay') {
+            const firstPart = sc.partialContent ?? content;
+            res.write(sseFrame(makeChunk({ id, model, delta: { content: firstPart } })));
+            sc.onPartialSent?.();
+            await sleepAbortable(sc.delayMs ?? 5000, res);
+            if (res.destroyed || res.writableEnded) return;
+            if (sc.tailContent) {
+                res.write(sseFrame(makeChunk({ id, model, delta: { content: sc.tailContent } })));
+            }
+            res.write(sseFrame(makeChunk({ id, model, delta: {}, finishReason: sc.finishReason ?? 'stop' })));
+            res.write('data: [DONE]\n\n');
+            res.end();
+            return;
+        }
+
         if (sc.mode === 'reasoning-then-text') {
             const thinkText = reasoning || '先检查当前视点与已知线索。';
             for (const part of chunkString(thinkText, sc.chunkSize ?? 10)) {

@@ -1,9 +1,14 @@
 .writing-workspace {
     container: writing / inline-size;
+    --writing-warning-text: #92400e;
     max-width: 1420px;
     margin-inline: auto;
     scroll-margin-top: calc(var(--modern-topbar-height, 66px) + 16px);
     overflow-wrap: anywhere;
+}
+
+[data-theme="dark"] .writing-workspace {
+    --writing-warning-text: #f5c26b;
 }
 
 .writing-workspace :is(input, textarea, select, label, details, .row-actions) {
@@ -725,7 +730,7 @@ html:has(.writing-editor) {
 }
 
 .writing-director-hint.is-warning {
-    color: var(--accent-strong);
+    color: var(--writing-warning-text, #92400e);
     font-weight: 680;
 }
 
@@ -1745,6 +1750,16 @@ html:has(.writing-editor) {
 }
 
 /* Wave 4C: Personal Taste Panel, Taste Report & One-Click Starter Card */
+[data-taste="panel"],
+[data-review="result"],
+[data-review="taste-report"],
+.writing-starter-card,
+.writing-starter-card-box,
+.writing-starter-card-section,
+.writing-starter-card-confirm {
+    scroll-margin-top: calc(var(--writing-head-visible, 72px) + 16px);
+}
+
 [data-taste="panel"] {
     min-width: 0;
     max-width: 100%;
@@ -1792,7 +1807,7 @@ html:has(.writing-editor) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
-    padding: 10px 12px;
+    padding: 10px;
     border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
     border-radius: var(--radius);
     background: var(--surface-muted);
@@ -1823,10 +1838,10 @@ html:has(.writing-editor) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
+    padding: 6px 0 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
     color: var(--text);
     min-width: 0;
     max-width: 100%;
@@ -1910,7 +1925,7 @@ html:has(.writing-editor) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
-    padding: 10px;
+    padding: 8px 10px;
     border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border));
     border-left: 3px solid var(--warning);
     border-radius: var(--radius);
@@ -1935,7 +1950,32 @@ html:has(.writing-editor) {
 }
 
 .writing-starter-card-box .writing-audit-issues li {
+    padding: 8px 10px;
+    background: var(--surface);
     min-width: 0;
     max-width: 100%;
     overflow-wrap: anywhere;
+}
+
+.writing-starter-card-confirm .row-actions {
+    gap: 5px;
+}
+
+.writing-starter-card-confirm .compact-button {
+    padding-inline: 8px;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+    .writing-starter-card button,
+    [data-taste="panel"] button {
+        min-height: 40px;
+    }
+
+    .writing-starter-card .checkbox-label,
+    [data-taste="panel"] .writing-check {
+        min-height: 40px;
+        align-items: center;
+    }
 }

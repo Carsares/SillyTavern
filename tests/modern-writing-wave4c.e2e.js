@@ -15,10 +15,10 @@ test.use({
 });
 
 const MATRIX_COMBOS = [
-    { prefix: 'desktop-light', width: 1280, height: 900, theme: 'light' },
-    { prefix: 'desktop-dark', width: 1280, height: 900, theme: 'dark' },
-    { prefix: 'mobile-light', width: 390, height: 844, theme: 'light' },
-    { prefix: 'mobile-dark', width: 390, height: 844, theme: 'dark' },
+    { prefix: 'desktop-light', width: 1280, height: 900, theme: 'light', isMobile: false },
+    { prefix: 'desktop-dark', width: 1280, height: 900, theme: 'dark', isMobile: false },
+    { prefix: 'mobile-light', width: 390, height: 844, theme: 'light', isMobile: true },
+    { prefix: 'mobile-dark', width: 390, height: 844, theme: 'dark', isMobile: true },
 ];
 
 const AGENT_API = '/api/conversation/v1';
@@ -72,9 +72,15 @@ async function importCharacterPng(client, filename, buffer) {
     return `${res.data.file_name}.png`;
 }
 
-async function assertNoOverflowAndVisible(page, label, selectors = []) {
+async function assertNoOverflowAndVisible(page, label, selectors = [], { checkTopNotClipped = [] } = {}) {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow, `${label}: horizontal overflow`).toBeLessThanOrEqual(0);
+    const stickyBottom = await page.evaluate(() => {
+        const bottoms = [document.querySelector('.topbar'), document.querySelector('.writing-editor-head')]
+            .filter(Boolean)
+            .map(el => el.getBoundingClientRect().bottom);
+        return bottoms.length ? Math.max(...bottoms) : 0;
+    });
     for (const sel of selectors) {
         const loc = page.locator(sel).first();
         await expect(loc, `${label}: ${sel} should be visible`).toBeVisible();
@@ -84,6 +90,26 @@ async function assertNoOverflowAndVisible(page, label, selectors = []) {
         expect(box.x, `${label}: ${sel} clipped on left`).toBeGreaterThanOrEqual(-1);
         expect(box.x + box.width, `${label}: ${sel} clipped on right`).toBeLessThanOrEqual(vw + 1);
     }
+    for (const sel of checkTopNotClipped) {
+        const loc = page.locator(sel).first();
+        await expect(loc, `${label}: ${sel} should be visible`).toBeVisible();
+        const rectTop = await loc.evaluate(el => el.getBoundingClientRect().top);
+        expect(rectTop, `${label}: ${sel} top (${rectTop}) clipped under sticky header (${stickyBottom})`).toBeGreaterThanOrEqual(stickyBottom - 1);
+    }
+}
+
+async function scrollBelowStickyHeader(page, locator, padding = 12) {
+    await locator.evaluate((el, pad) => {
+        const stickyBottom = Math.max(
+            0,
+            ...[document.querySelector('.topbar'), document.querySelector('.writing-editor-head')]
+                .filter(Boolean)
+                .map(node => node.getBoundingClientRect().bottom),
+        );
+        const rect = el.getBoundingClientRect();
+        const targetY = window.scrollY + rect.top - stickyBottom - pad;
+        window.scrollTo({ top: Math.max(0, targetY), behavior: 'instant' });
+    }, padding);
 }
 
 async function saveShot(page, comboPrefix, name) {
@@ -104,8 +130,14 @@ async function saveWorkAndWait(page) {
 }
 
 for (const combo of MATRIX_COMBOS) {
-    test(`Wave 4C L3 E2E [${combo.prefix}] (${combo.width}x${combo.height}, ${combo.theme})`, async ({ page }) => {
-        await page.setViewportSize({ width: combo.width, height: combo.height });
+    test(`Wave 4C L3 E2E [${combo.prefix}] (${combo.width}x${combo.height}, ${combo.theme})`, async ({ browser }) => {
+        const context = await browser.newContext({
+            viewport: { width: combo.width, height: combo.height },
+            hasTouch: combo.isMobile,
+            isMobile: combo.isMobile,
+            serviceWorkers: 'block',
+        });
+        const page = await context.newPage();
 
         const stub = await startOpenAiStubServer({ models: ['stub-gpt'] });
         const srv = await startIsolatedServer({ configOverrides: { enableExtensions: true } });
@@ -195,6 +227,14 @@ for (const combo of MATRIX_COMBOS) {
             await page.locator('[data-writing-tab="director"]').click();
             const starterPanel = page.locator('[data-starter-card="panel"]');
             await expect(starterPanel).toBeVisible();
+            const openIcon = starterPanel.locator('[data-starter-card-action="open"] i.fa-wand-magic-sparkles');
+            await expect(openIcon).toBeVisible();
+            const iconGlyph = await openIcon.evaluate(el => getComputedStyle(el, '::before').content);
+            expect(iconGlyph && iconGlyph !== 'none' && iconGlyph !== '""', 'fa-wand-magic-sparkles glyph must render').toBe(true);
+            if (combo.isMobile) {
+                const openBtnBox = await starterPanel.locator('[data-starter-card-action="open"]').boundingBox();
+                expect(openBtnBox.height, `${combo.prefix}: mobile starter trigger touch height`).toBeGreaterThanOrEqual(40);
+            }
             await starterPanel.locator('[data-starter-card-action="open"]').click();
 
             const previewBox = starterPanel.locator('[data-starter-card="preview"]');
@@ -204,11 +244,15 @@ for (const combo of MATRIX_COMBOS) {
             await expect(previewBox).toContainText('Wave4C Loopback Stub');
             await expect(previewBox).toContainText('不发送的内容');
 
-            await previewBox.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+            await scrollBelowStickyHeader(page, starterPanel);
             await assertNoOverflowAndVisible(page, `${combo.prefix}-03-starter-preview`, [
+                '[data-starter-card="panel"]',
+                '[data-starter-card-action="open"]',
                 '[data-starter-card="preview"]',
                 '[data-starter-card-action="confirm"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-starter-card="panel"]', '[data-starter-card="preview"]'],
+            });
             await saveShot(page, combo.prefix, '03-starter-preview');
 
             // Cancel preview -> 0 model calls
@@ -251,11 +295,13 @@ for (const combo of MATRIX_COMBOS) {
             expect(await page.evaluate(() => window.__xss)).toBeUndefined();
             expect(await resultBox.locator('img').count()).toBe(0);
 
-            await resultBox.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+            await scrollBelowStickyHeader(page, starterPanel);
             await assertNoOverflowAndVisible(page, `${combo.prefix}-04-starter-result`, [
                 '[data-starter-card="result"]',
                 '[data-starter-card="quirk-note"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-starter-card="panel"]', '[data-starter-card="result"]'],
+            });
             await saveShot(page, combo.prefix, '04-starter-result');
 
             // Adopt Hook 1 on empty Scene 1 -> fills manuscript & keeps panel visible
@@ -278,12 +324,23 @@ for (const combo of MATRIX_COMBOS) {
             await expect(hookChoice).toBeVisible();
             await expect(hookChoice).toContainText('替换首场');
             await expect(hookChoice).toContainText('追加到首场');
-            await hookChoice.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+            await scrollBelowStickyHeader(page, resultBox.locator('[data-starter-card-hook-item="1"]'));
             await assertNoOverflowAndVisible(page, `${combo.prefix}-05-starter-nonempty-choice`, [
                 '[data-starter-card="hook-choice"]',
                 '[data-starter-card-action="hook-replace"]',
                 '[data-starter-card-action="hook-append"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-starter-card="hook-choice"]'],
+            });
+            if (!combo.isMobile) {
+                const [b1, b2, b3] = await Promise.all([
+                    hookChoice.locator('[data-starter-card-action="hook-replace"]').boundingBox(),
+                    hookChoice.locator('[data-starter-card-action="hook-append"]').boundingBox(),
+                    hookChoice.locator('[data-starter-card-action="hook-cancel"]').boundingBox(),
+                ]);
+                expect(Math.abs(b1.y - b2.y), `${combo.prefix}: desktop hook buttons aligned on one row`).toBeLessThanOrEqual(2);
+                expect(Math.abs(b1.y - b3.y), `${combo.prefix}: desktop hook cancel aligned on one row`).toBeLessThanOrEqual(2);
+            }
             await saveShot(page, combo.prefix, '05-starter-nonempty-choice');
             await hookChoice.locator('[data-starter-card-action="hook-cancel"]').click();
 
@@ -298,10 +355,14 @@ for (const combo of MATRIX_COMBOS) {
             const beatConfirm = resultBox.locator('[data-starter-card="beat-confirm"]');
             await expect(beatConfirm).toBeVisible();
             await expect(beatConfirm).toContainText('导演指令会发给当前视点角色，请先删去幕后秘密');
-            await beatConfirm.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+            // R1-15: no duplicate static warning directly above beat-confirm
+            await expect(resultBox.locator('[data-starter-card="strict-beat"]')).toHaveCount(0);
+            await scrollBelowStickyHeader(page, resultBox.locator('[data-starter-card="block-beats"]'));
             await assertNoOverflowAndVisible(page, `${combo.prefix}-06-starter-strict-warning`, [
                 '[data-starter-card="beat-confirm"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-starter-card="block-beats"]', '[data-starter-card="beat-confirm"]'],
+            });
             await saveShot(page, combo.prefix, '06-starter-strict-warning');
 
             await beatConfirm.locator('[data-starter-card-action="beat-confirm-replace"]').click();
@@ -333,12 +394,18 @@ for (const combo of MATRIX_COMBOS) {
             await expect(tastePanel.locator('[data-taste-field="enabled"]')).not.toBeChecked();
             expect(stub.requests.length).toBe(reqCountBeforeTaste);
 
-            await tastePanel.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+            await scrollBelowStickyHeader(page, tastePanel);
             await assertNoOverflowAndVisible(page, `${combo.prefix}-01-taste-panel`, [
                 '[data-taste="panel"]',
                 '[data-taste-field="text"]',
                 '[data-taste-field="enabled"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-taste="panel"]'],
+            });
+            if (combo.isMobile) {
+                const loadBtnBox = await tastePanel.locator('[data-taste-action="load-default"]').boundingBox();
+                expect(loadBtnBox.height, `${combo.prefix}: mobile taste button touch height`).toBeGreaterThanOrEqual(40);
+            }
             await saveShot(page, combo.prefix, '01-taste-panel');
 
             // Enable taste & save
@@ -388,11 +455,13 @@ for (const combo of MATRIX_COMBOS) {
             // Hard issue still has its own fix button
             expect(await page.locator('[data-review="report"] [data-review-action="fix"]').count()).toBe(1);
 
-            await page.locator('[data-review="result"]').evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+            await scrollBelowStickyHeader(page, page.locator('[data-review="result"]'));
             await assertNoOverflowAndVisible(page, `${combo.prefix}-02-review-with-taste`, [
                 '[data-review="result"]',
                 '[data-review="taste-report"]',
-            ]);
+            ], {
+                checkTopNotClipped: ['[data-review="result"]'],
+            });
             await saveShot(page, combo.prefix, '02-review-with-taste');
 
             // Verify Version History restore works (created automatically when hook was adopted)
@@ -404,13 +473,24 @@ for (const combo of MATRIX_COMBOS) {
             await page.locator('[data-review-action="restore"]').click();
             await expect(page.locator('[data-writing-field="text"]')).toHaveValue('');
 
-            // Verify branch switch and work-list switch cancel preview cleanly with 0 new model requests
+            // R1-4: Verify genuine branch create/switch resets starter preview cleanly with 0 outbound requests
             const reqCountBeforeSwitches = stub.requests.length;
             await page.locator('[data-writing-tab="director"]').click();
             await page.locator('[data-starter-card-action="open"]').click();
             await expect(page.locator('[data-starter-card="preview"]')).toBeVisible();
 
-            // Accept confirm dialog when switching back to list with pending changes/preview
+            await page.locator('[data-writing-tab="timeline"]').click();
+            await page.locator('[data-timeline-field="name"]').fill('实测新分支');
+            page.once('dialog', dialog => dialog.accept());
+            await page.locator('[data-timeline-action="fork"]').click();
+            await expect(page.locator('[data-writing-branch]')).toContainText('实测新分支');
+            await page.locator('[data-writing-tab="director"]').click();
+            await expect(page.locator('[data-starter-card="preview"]')).toHaveCount(0);
+            expect(stub.requests.length).toBe(reqCountBeforeSwitches);
+
+            // Also verify work-list switch (`back`) cancels preview cleanly with 0 outbound requests
+            await page.locator('[data-starter-card-action="open"]').click();
+            await expect(page.locator('[data-starter-card="preview"]')).toBeVisible();
             page.once('dialog', dialog => dialog.accept());
             await page.locator('[data-writing-action="back"]').click();
             await expect(page.getByRole('heading', { name: '创作工作台' })).toBeVisible();
@@ -421,6 +501,7 @@ for (const combo of MATRIX_COMBOS) {
             expect(consoleErrors, `${combo.prefix}: console.error`).toEqual([]);
             expect(nonLoopbackRequests, `${combo.prefix}: non-loopback requests`).toEqual([]);
         } finally {
+            await context.close();
             await srv.close();
             await stub.close();
         }

@@ -90,11 +90,16 @@ export function createStarterCard({
             return '作品内容已在预览后变动，请重新预览后再发送。';
         }
         const liveConnId = resolveWritingConnection({ settings: work, kind: 'starter' });
-        if (!preview.connection.valid || !liveConnId || !view.connections.some(item => item.id === liveConnId)) {
+        const liveConn = liveConnId ? view.connections.find(item => item.id === liveConnId) : null;
+        if (!preview.connection.valid || !liveConnId || !liveConn) {
             return '请选择有效的模型连接（不会静默切换服务商）。';
         }
         if (liveConnId !== preview.connection.connectionId) {
             return '模型连接已在预览后变动，请重新预览后再发送。';
+        }
+        if (!Object.hasOwn(previewFrozen.connectionRevision || {}, liveConnId)
+            || previewFrozen.connectionRevision[liveConnId] !== liveConn.revision) {
+            return '模型连接列表或配置已在预览后更新，请重新预览后再发送。';
         }
         return '';
     }
@@ -105,6 +110,47 @@ export function createStarterCard({
         if (voiceState.legacy) return '当前作品包含旧版文风扩展，无法自动合并角色口癖。';
         if (voiceHasInvalidInput()) return '文风卡存在超长或非法输入，请先修正后再合并角色口癖。';
         return '';
+    }
+
+    function captureFocusSelector(host) {
+        const activeEl = host?.ownerDocument?.activeElement;
+        if (!activeEl || typeof host.contains !== 'function' || !host.contains(activeEl)) return '';
+        if (activeEl.dataset?.starterCardBeat !== undefined) {
+            return `[data-starter-card-beat="${activeEl.dataset.starterCardBeat}"]`;
+        }
+        if (activeEl.dataset?.starterCardQuirk !== undefined) {
+            return `[data-starter-card-quirk="${activeEl.dataset.starterCardQuirk}"]`;
+        }
+        if (activeEl.dataset?.starterCardAction) {
+            const hook = activeEl.dataset.starterCardHook !== undefined
+                ? `[data-starter-card-hook="${activeEl.dataset.starterCardHook}"]`
+                : '';
+            return `[data-starter-card-action="${activeEl.dataset.starterCardAction}"]${hook}`;
+        }
+        return '';
+    }
+
+    function captureOpenDetails(host) {
+        if (typeof host?.querySelectorAll !== 'function') return [];
+        const opened = [];
+        const nodes = Array.from(host.querySelectorAll('details'));
+        nodes.forEach((node, index) => {
+            if (node?.open) {
+                opened.push(node.dataset?.starterCard ? { key: node.dataset.starterCard } : { index });
+            }
+        });
+        return opened;
+    }
+
+    function restoreOpenDetails(host, opened) {
+        if (!opened.length || typeof host?.querySelectorAll !== 'function') return;
+        const nodes = Array.from(host.querySelectorAll('details'));
+        for (const item of opened) {
+            const target = item.key
+                ? nodes.find(node => node?.dataset?.starterCard === item.key)
+                : nodes[item.index];
+            if (target) target.open = true;
+        }
     }
 
     function render() {
@@ -119,6 +165,9 @@ export function createStarterCard({
         }
         const openBtn = find('[data-starter-card-action="open"]');
         if (openBtn) openBtn.disabled = isActive() || phase === 'loading-preview';
+
+        const focusSelector = captureFocusSelector(host);
+        const openDetails = captureOpenDetails(host);
 
         const liveChars = Array.isArray(work?.characters) && work.characters.length
             ? work.characters
@@ -144,14 +193,22 @@ export function createStarterCard({
             quirkBlockReason: phase === 'ready' ? quirkBlockReason() : '',
             quirkPreview,
         });
+
+        restoreOpenDetails(host, openDetails);
+        if (focusSelector && typeof host.querySelector === 'function') {
+            host.querySelector(focusSelector)?.focus?.({ preventScroll: true });
+        }
     }
 
     function resetState({ clearGreeting = false } = {}) {
         previewGen += 1;
         runGen += 1;
         if (task) {
-            task.stop();
+            const staleTask = task;
+            const wasUnknown = phase === 'unknown';
             task = null;
+            staleTask.stop();
+            if (wasUnknown) staleTask.run().catch(() => {});
         }
         phase = 'idle';
         preview = null;
@@ -242,7 +299,7 @@ export function createStarterCard({
             stateChanged();
         } catch (err) {
             if (gen !== previewGen || work !== target) return;
-            phase = 'idle';
+            phase = result && resultMeta ? 'ready' : 'idle';
             error = writingProblem(err).message;
             render();
             stateChanged();
@@ -258,6 +315,16 @@ export function createStarterCard({
         try {
             const text = await task.run();
             if (currentGen !== runGen) return;
+            if (stopping) {
+                task = null;
+                stopping = false;
+                phase = preview ? 'preview' : 'idle';
+                notice = '已停止生成起稿卡，正文没有改动。';
+                error = '';
+                render();
+                stateChanged();
+                return;
+            }
             const turn = task.turn;
             if (task.truncated || turn?.finishReason === 'length') {
                 throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
@@ -288,19 +355,19 @@ export function createStarterCard({
             stateChanged();
         } catch (err) {
             if (currentGen !== runGen) return;
-            if (err?.stopped || stopping) {
+            if (err?.unresolved) {
+                phase = 'unknown';
+                error = `${writingProblem(err).message} ${stopping ? '停止请求尚未确认，请点击「检查状态」，不会重复生成。' : '本次结果尚未确认，请点击「检查状态」，不会重复生成。'}`;
+                render();
+                stateChanged();
+                return;
+            }
+            if (err?.stopped) {
                 task = null;
                 stopping = false;
                 phase = preview ? 'preview' : 'idle';
                 notice = '已停止生成起稿卡，正文没有改动。';
                 error = '';
-                render();
-                stateChanged();
-                return;
-            }
-            if (err?.unresolved) {
-                phase = 'unknown';
-                error = `${writingProblem(err).message} 本次结果尚未确认，请点击「检查状态」，不会重复生成。`;
                 render();
                 stateChanged();
                 return;
@@ -362,7 +429,15 @@ export function createStarterCard({
         if (!scene) return;
         const before = scene.text;
         const after = applyHookToSceneText(before, result.hooks[index].opening, mode);
-        replaceText(after, '起稿卡采纳开头前');
+        try {
+            replaceText(after, '起稿卡采纳开头前');
+        } catch (err) {
+            error = writingProblem(err).message;
+            notice = '';
+            render();
+            stateChanged();
+            return;
+        }
         hookUndo = { sceneId: scene.id, before, after };
         pendingHookChoice = null;
         notice = mode === 'append'
@@ -389,7 +464,15 @@ export function createStarterCard({
     function undoHook() {
         if (!canUndoHook()) return;
         const { before } = hookUndo;
-        replaceText(before, '撤销起稿卡开头前');
+        try {
+            replaceText(before, '撤销起稿卡开头前');
+        } catch (err) {
+            error = writingProblem(err).message;
+            notice = '';
+            render();
+            stateChanged();
+            return;
+        }
         hookUndo = null;
         notice = '已撤销采纳的开头，撤销前的正文已自动留版。';
         error = '';
@@ -408,6 +491,18 @@ export function createStarterCard({
         if (!beats.length) return;
         const directiveEl = find('[data-director-field="directive"]');
         if (!directiveEl) return;
+        const liveHasDirective = Boolean(directiveEl.value?.trim());
+        if (pendingBeatConfirm && !pendingBeatConfirm.hasExistingDirective && liveHasDirective) {
+            pendingBeatConfirm = {
+                ...pendingBeatConfirm,
+                hasExistingDirective: true,
+                directiveChanged: true,
+            };
+            error = '';
+            render();
+            stateChanged();
+            return;
+        }
         directiveEl.value = applyBeatsToDirective(directiveEl.value, beats, mode);
         pendingBeatConfirm = null;
         notice = mode === 'replace' ? '已替换导演指令（可继续编辑后推进）。' : '已追加节拍到导演指令（可继续编辑后推进）。';

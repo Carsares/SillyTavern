@@ -162,24 +162,90 @@ function parsePlainObject(slice) {
     return parsed;
 }
 
+function startsJsonObject(text, pos) {
+    for (let i = pos + 1; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+        return ch === '"' || ch === '}';
+    }
+    return false;
+}
+
 /**
- * Scans text for balanced `{...}` segments that parse as plain JSON objects.
+ * Scans text in O(n) for balanced `{...}` segments that parse as plain JSON objects.
  * @param {string} text
  * @returns {Array<{ value: Record<string, unknown>, json: string, start: number, end: number }>}
  */
 function scanJsonObjects(text) {
     const found = [];
+    const openStack = [];
+    /** @type {Array<{ start: number, end: number }>} */
+    let pendingPairs = [];
+    let inString = false;
+    let escaped = false;
+    const failedBudgetMax = Math.max(text.length * 4, 262144);
+    let failedBudgetUsed = 0;
+
+    function flushPendingPairs() {
+        if (!pendingPairs.length) return;
+        pendingPairs.sort((a, b) => a.start - b.start || b.end - a.end);
+        let coveredUntil = -1;
+        for (const pair of pendingPairs) {
+            if (pair.end <= coveredUntil || pair.start < coveredUntil) continue;
+            if (failedBudgetUsed > failedBudgetMax) break;
+            const slice = text.slice(pair.start, pair.end);
+            const value = parsePlainObject(slice);
+            if (value !== null) {
+                found.push({ value, json: slice, start: pair.start, end: pair.end });
+                coveredUntil = pair.end;
+            } else {
+                failedBudgetUsed += slice.length;
+            }
+        }
+        pendingPairs = [];
+    }
+
     for (let i = 0; i < text.length; i++) {
-        if (text[i] !== '{') continue;
-        const end = findBalancedEnd(text, i);
-        if (end < 0) continue;
-        const slice = text.slice(i, end + 1);
-        const value = parsePlainObject(slice);
-        if (value !== null) {
-            found.push({ value, json: slice, start: i, end: end + 1 });
-            i = end;
+        const ch = text[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"' || ch === '\n' || ch === '\r') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            if (openStack.length > 0) inString = true;
+            continue;
+        }
+        if (ch === '{') {
+            if (openStack.length > 0 || startsJsonObject(text, i)) {
+                openStack.push(i);
+            }
+            continue;
+        }
+        if (ch === '}' && openStack.length > 0) {
+            const start = openStack.pop();
+            const end = i + 1;
+            if (openStack.length === 0) {
+                const slice = text.slice(start, end);
+                const value = parsePlainObject(slice);
+                if (value !== null) {
+                    found.push({ value, json: slice, start, end });
+                    pendingPairs = [];
+                } else {
+                    failedBudgetUsed += slice.length;
+                    flushPendingPairs();
+                }
+            } else if (startsJsonObject(text, start)) {
+                pendingPairs.push({ start, end });
+            }
         }
     }
+    flushPendingPairs();
     return found;
 }
 

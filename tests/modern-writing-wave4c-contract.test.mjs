@@ -21,7 +21,9 @@ import { WRITING_TASK_TIERS, WRITING_TIER_LABELS } from '../public/shared/conver
 import { write as writeCard } from '../src/character-card-parser.js';
 import { createConversationServices } from '../src/conversation/composition/index.js';
 import { prepareWritingTask } from '../src/conversation/runtime/writing.js';
+import { writingContext } from '../src/conversation/runtime/writing-context.js';
 import { verifyStarter } from '../src/conversation/runtime/writing-starter.js';
+import { extractSingleJsonObject } from '../public/shared/conversation/writing-json.js';
 import { exportWriting, importWriting } from '../src/conversation/workspace/bundle.js';
 import { rebindWriting } from '../src/conversation/workspace/rebind.js';
 import { checkWriting } from '../src/conversation/workspace/validation.js';
@@ -390,8 +392,8 @@ test('prepareWritingTask: taste 409/注入/隔离与 starter 首场校验、无 
         resources: [...castList, conn],
     });
 
-    // taste: true when missing or disabled -> 409
-    for (const patch of [{}, { taste: { enabled: false, text: '已停用' } }]) {
+    // taste: true when missing, disabled, or legacy-invalid -> 409 (R1-17)
+    for (const patch of [{}, { taste: { enabled: false, text: '已停用' } }, { taste: { legacy: true } }, { taste: { tone: ['冷'] } }]) {
         assert.throws(
             () => prepareWritingTask({}, snapOf(patch), {
                 type: 'auxiliary', content: '审稿', writingTask: { kind: 'review', sceneId: 's1', taste: true },
@@ -633,4 +635,103 @@ test('verifyStarter: 总 quirks 上限 12 条（每角色最多 3 条）', () =>
     }), cards);
     assert.equal(res.quirks.length, 12);
     assert.equal(res.rejected.quirks, 3);
+});
+
+test('R1-9: 64000 个未闭合 { 线性时间失败 (<200ms) 且合法嵌套/前导噪声 JSON 仍正常提取', () => {
+    const adversarial1 = '{'.repeat(64000);
+    const t0 = performance.now();
+    assert.throws(
+        () => verifyStarter(adversarial1, []),
+        error => error.status === 502 && error.code === 'starter-invalid',
+    );
+    const elapsed1 = performance.now() - t0;
+    assert.ok(elapsed1 < 200, `Expected <200ms for 64k unclosed '{', got ${elapsed1.toFixed(1)}ms`);
+
+    const adversarial2 = '{"a":'.repeat(12000);
+    const t1 = performance.now();
+    assert.throws(
+        () => verifyStarter(adversarial2, []),
+        error => error.status === 502 && error.code === 'starter-invalid',
+    );
+    const elapsed2 = performance.now() - t1;
+    assert.ok(elapsed2 < 200, `Expected <200ms for 12k unclosed '{"a":', got ${elapsed2.toFixed(1)}ms`);
+
+    // Trailing valid JSON after unclosed braces still extracts in O(n)
+    const t2 = performance.now();
+    const extracted = extractSingleJsonObject(`${'{"a":'.repeat(10000)}{"ok":true}`);
+    const elapsed3 = performance.now() - t2;
+    assert.deepEqual(extracted, { ok: true });
+    assert.ok(elapsed3 < 200, `Expected <200ms for noisy prefix + valid JSON, got ${elapsed3.toFixed(1)}ms`);
+});
+
+test('R1-11: writingContext 在 omitted 超过 256 条时仍保留 writing:taste 裁剪项且总数 <= 256', () => {
+    const omitted300 = Array.from({ length: 300 }, (_, idx) => ({ id: `world:entry-${idx}`, reason: 'budget' }));
+    omitted300.push({ id: 'writing:taste', reason: 'budget' });
+
+    const ctx = writingContext(
+        {
+            mode: 'chat',
+            messages: [{ role: 'user', content: '审稿' }],
+            blocks: [{ id: 'draft' }],
+            estimatedTokens: 1200,
+            budget: { workingBudget: 2400, hardInputBudget: 4096, safetyTokens: 256 },
+            omitted: omitted300,
+        },
+        'review',
+        [],
+        {},
+        { included: 0, omitted: 0 },
+    );
+    assert.ok(ctx.omitted.length <= 256);
+    assert.equal(ctx.truncated, true);
+    assert.equal(ctx.omitted.some(item => item.source === 'taste' && item.reason === 'budget'), true);
+    assert.equal(ctx.omittedSummary.budget.world, 300);
+    assert.equal(ctx.omittedSummary.budget.other, 1);
+    assert.equal(ctx.omittedSummary.budget.total, 301);
+});
+
+test('R1-17: verifyStarter 偏移映射正确处理 UTF-16 代理对（Emoji/CJK Ext-B）与字段内重复子串', () => {
+    const cards = [
+        {
+            ref: 'A1',
+            actorId: 'actor-unicode',
+            fields: {
+                description: '🌫\n   雾中𠀀\t行客手持旧底片；先问日期\n  再查存根；后来又问：先问日期   再查存根。',
+                personality: '',
+                scenario: '',
+            },
+        },
+    ];
+    const res = verifyStarter(JSON.stringify({
+        hooks: [{ angle: '雨雾切入', opening: '🌫 雾气漫过门槛。', question: '来客是谁？' }],
+        beats: ['核对存根'],
+        quirks: [
+            // Quote starting & ending with UTF-16 surrogate pairs + collapsed whitespace
+            { actorId: 'A1', rule: '雾中行客意象', quote: '🌫 雾中𠀀' },
+            // First occurrence of repeated substring (preserves \n  )
+            { actorId: 'A1', rule: '先问日期首次', quote: '先问日期 再查存根' },
+            // Disambiguated second occurrence of repeated substring (preserves 3 spaces + 。)
+            { actorId: 'A1', rule: '先问日期再次', quote: '先问日期 再查存根。' },
+        ],
+    }), cards);
+
+    assert.equal(res.quirks.length, 3);
+    assert.deepEqual(res.quirks[0], {
+        actorId: 'actor-unicode',
+        rule: '雾中行客意象',
+        quote: '🌫\n   雾中𠀀',
+        field: 'description',
+    });
+    assert.deepEqual(res.quirks[1], {
+        actorId: 'actor-unicode',
+        rule: '先问日期首次',
+        quote: '先问日期\n  再查存根',
+        field: 'description',
+    });
+    assert.deepEqual(res.quirks[2], {
+        actorId: 'actor-unicode',
+        rule: '先问日期再次',
+        quote: '先问日期   再查存根。',
+        field: 'description',
+    });
 });

@@ -131,6 +131,10 @@ function createWorkspace(ctx, ownerDocument) {
         locked: () => Boolean(taskReason('timeline')),
         canSwitch() {
             if (taskBlocks('切换分支', 'active')) return false;
+            if (voice.hasInvalidInput() || taste.hasInvalidInput()) {
+                ctx.showToast?.('请先修正超长或非法输入', taskReason(''));
+                return false;
+            }
             return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending || matrix.pending || starterCard.pending)
                 || window.confirm('切换将清除未确认的记忆、考据表单与建议、素材调整和临时生成结果，确定继续吗？');
         },

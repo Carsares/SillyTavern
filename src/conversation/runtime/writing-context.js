@@ -66,6 +66,14 @@ export function writingContext(plan, kind, skills, connection, memoryStats) {
         if (!reserved) remaining -= content.length;
         messages.push({ role: message.role, source: category, content, ...(block.clipped ? { clipped: true } : {}) });
     }
+    const mappedOmitted = plan.omitted.map(item => ({ source: source(item.id), reason: item.reason }));
+    let omitted = mappedOmitted.slice(0, MAX_ITEMS);
+    if (mappedOmitted.length > MAX_ITEMS && !omitted.some(item => item.source === 'taste')) {
+        const tasteOmission = mappedOmitted.slice(MAX_ITEMS).find(item => item.source === 'taste');
+        if (tasteOmission) {
+            omitted = [...omitted.slice(0, MAX_ITEMS - 1), tasteOmission];
+        }
+    }
     const { workingBudget, hardInputBudget, safetyTokens } = plan.budget;
     return {
         version: 1, kind, mode: plan.mode, messages,
@@ -74,7 +82,7 @@ export function writingContext(plan, kind, skills, connection, memoryStats) {
         budget: { workingBudget, hardInputBudget, safetyTokens },
         calibration: writingCalibration(plan.tokenCount?.method),
         memoryStats, omittedSummary: summarizeOmissions(plan.omitted),
-        omitted: plan.omitted.slice(0, MAX_ITEMS).map(item => ({ source: source(item.id), reason: item.reason })),
+        omitted,
         truncated,
     };
 }

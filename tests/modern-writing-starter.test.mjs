@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createWritingActions } from '../public/modern/actions/writing.js';
 import {
     STARTER_PREVIEW_MAX_CHARS,
     STARTER_STRICT_BEAT_WARNING,
@@ -10,7 +11,8 @@ import {
     isStarterCardVisible,
     planQuirkMerge,
 } from '../public/modern/actions/writing-starter.js';
-import { renderStarterCardBody } from '../public/modern/components/writing-starter.js';
+import { createWritingTask } from '../public/modern/actions/writing-task.js';
+import { renderStarterCardBody, renderStarterCardSlot } from '../public/modern/components/writing-starter.js';
 import { createStarterCard } from '../public/modern/routes/writing-starter.js';
 
 function makeWork({
@@ -501,4 +503,559 @@ test('口癖采纳：G10超400码点拒绝不截断、G11旧版文风与无效�
     assert.equal(xssHtml.includes('<img'), false);
     assert.equal(xssHtml.includes('<script>'), false);
     assert.ok(xssHtml.includes('&lt;img src=x onerror=1&gt;'));
+});
+
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+}
+
+test('R1-1: stop() 期间遇到 unresolved 错误保留 task 与 stopping，进入 unknown 且「检查状态」复用同一 task（running 与 unknown 起点）', async () => {
+    // Case A: starting from 'running'
+    {
+        const work = makeWork();
+        const runDef1 = deferred();
+        let stopCalls = 0;
+        let runCalls = 0;
+        const fix = makeStarterFixture({
+            work,
+            taskFactory: () => ({
+                turn: { id: 'turn-1', status: 'running' },
+                stop: () => { stopCalls++; },
+                run: () => {
+                    runCalls++;
+                    if (runCalls === 1) return runDef1.promise;
+                    return Promise.reject(Object.assign(new Error('已停止生成。'), { stopped: true }));
+                },
+            }),
+        });
+
+        await fix.controller.handleAction('open');
+        const confirmPromise = fix.controller.handleAction('confirm');
+        assert.equal(fix.controller.phase, 'running');
+        assert.equal(fix.taskCalls.length, 1);
+
+        // User clicks stop while running, then /stop network call fails with unresolved: true
+        await fix.controller.handleAction('stop');
+        assert.equal(stopCalls, 1);
+        runDef1.reject(Object.assign(new Error('停止请求网络中断'), { unresolved: true }));
+        await confirmPromise;
+
+        assert.equal(fix.controller.phase, 'unknown');
+        assert.equal(fix.taskCalls.length, 1);
+        assert.ok(fix.body.innerHTML.includes('检查状态'));
+        assert.ok(fix.body.innerHTML.includes('停止请求尚未确认'));
+
+        // Resume reuses the exact same task and confirms stopped -> returns to preview with notice
+        await fix.controller.handleAction('resume');
+        assert.equal(fix.taskCalls.length, 1);
+        assert.equal(runCalls, 2);
+        assert.equal(fix.controller.phase, 'preview');
+        assert.ok(fix.body.innerHTML.includes('已停止生成起稿卡'));
+    }
+
+    // Case B: starting from 'unknown'
+    {
+        const work = makeWork();
+        let stopCalls = 0;
+        let runCalls = 0;
+        const runDef2 = deferred();
+        const fix = makeStarterFixture({
+            work,
+            taskFactory: () => ({
+                turn: { id: 'turn-2', status: 'running' },
+                stop: () => { stopCalls++; },
+                run: () => {
+                    runCalls++;
+                    if (runCalls === 1) return Promise.reject(Object.assign(new Error('网络中断'), { unresolved: true }));
+                    if (runCalls === 2) return runDef2.promise;
+                    return Promise.reject(Object.assign(new Error('已停止生成。'), { stopped: true }));
+                },
+            }),
+        });
+
+        await fix.controller.handleAction('open');
+        await fix.controller.handleAction('confirm');
+        assert.equal(fix.controller.phase, 'unknown');
+        assert.equal(fix.taskCalls.length, 1);
+
+        // Stop from unknown -> triggers run() to send /stop, which rejects with unresolved: true
+        await fix.controller.handleAction('stop');
+        assert.equal(stopCalls, 1);
+        assert.equal(runCalls, 2);
+        runDef2.reject(Object.assign(new Error('停止确认超时'), { unresolved: true }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        assert.equal(fix.controller.phase, 'unknown');
+        assert.equal(fix.taskCalls.length, 1);
+        assert.ok(fix.body.innerHTML.includes('检查状态'));
+
+        // Resume reuses the exact same task (zero 2nd createTask call)
+        await fix.controller.handleAction('resume');
+        assert.equal(fix.taskCalls.length, 1);
+        assert.equal(runCalls, 3);
+        assert.equal(fix.controller.phase, 'preview');
+        assert.ok(fix.body.innerHTML.includes('已停止生成起稿卡'));
+    }
+});
+
+test('R1-2: starterSnapshot 失败在 idle 展示错误、在 ready 保留已付费结果并展示错误；preview 阶段展示 notice', async () => {
+    const work = makeWork();
+    let failSnapshot = true;
+    const verifiedResult = {
+        version: 1,
+        hooks: [{ angle: '切入', opening: '珍贵的已生成开头。', question: '悬念？' }],
+        beats: ['珍贵节拍'],
+        quirks: [{ actorId: 'char-a', rule: '先问日期', quote: '遇到可疑来客总先问存根日期', field: 'personality' }],
+        rejected: { hooks: 0, beats: 0, quirks: 0 },
+    };
+
+    const panel = { hidden: true };
+    const body = { innerHTML: '' };
+    const openBtn = { disabled: false };
+    const directive = { value: '' };
+    const view = {
+        draft: work,
+        connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+        dirty: false,
+        busy: '',
+        conflict: false,
+    };
+
+    const controller = createStarterCard({
+        find: sel => {
+            if (sel === '[data-starter-card="panel"]') return panel;
+            if (sel === '[data-starter-card="body"]') return body;
+            if (sel === '[data-starter-card-action="open"]') return openBtn;
+            if (sel === '[data-director-field="directive"]') return directive;
+            return null;
+        },
+        api: {
+            starterSnapshot: async () => {
+                if (failSnapshot) throw new Error('快照读取失败');
+                return {
+                    work,
+                    characters: [{ id: 'char-a', name: '林舟', description: '描述', personality: '遇到可疑来客总先问存根日期', scenario: '' }],
+                };
+            },
+            createTask: () => ({
+                turn: { starterResult: verifiedResult },
+                run: async () => JSON.stringify(verifiedResult),
+                stop: () => {},
+            }),
+        },
+        view,
+        replaceText: () => {},
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    // 1. Fail from idle -> error MUST be rendered visibly in DOM
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'idle');
+    assert.ok(body.innerHTML.includes('data-starter-card="error"'));
+    assert.ok(body.innerHTML.includes('快照读取失败'));
+
+    // 2. Succeed -> generate -> enter ready
+    failSnapshot = false;
+    await controller.handleAction('open');
+    await controller.handleAction('confirm');
+    assert.equal(controller.phase, 'ready');
+    assert.ok(body.innerHTML.includes('珍贵的已生成开头。'));
+
+    // 3. Fail during 「重新预览」 from ready -> restores phase='ready', preserves result AND renders error
+    failSnapshot = true;
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'ready');
+    assert.ok(body.innerHTML.includes('快照读取失败'));
+    assert.ok(body.innerHTML.includes('珍贵的已生成开头。'));
+    assert.ok(body.innerHTML.includes('珍贵节拍'));
+    assert.ok(body.innerHTML.includes('先问日期'));
+
+    // 4. Preview phase renders notice cleanly
+    const previewHtml = renderStarterCardBody({
+        phase: 'preview',
+        preview: buildStarterPreview(work, { characters: [], connections: view.connections }),
+        notice: '已停止生成起稿卡，正文没有改动。',
+    });
+    assert.ok(previewHtml.includes('已停止生成起稿卡，正文没有改动。'));
+    assert.ok(previewHtml.includes('data-starter-card="status"'));
+});
+
+test('R1-4: 竞态与陈旧响应保护（starterSnapshot/task.run 期间 setWork 与 dispose），以及采纳上下文失效与预览后变动阻断发送', async () => {
+    const work1 = makeWork({ id: 'work-1', title: '作品一' });
+    const work2 = makeWork({ id: 'work-2', title: '作品二' });
+
+    // 1. setWork() & dispose() while api.starterSnapshot() is pending
+    for (const action of ['setWork-resolve', 'setWork-reject', 'dispose-resolve', 'dispose-reject']) {
+        const snapDef = deferred();
+        const body = { innerHTML: '' };
+        const panel = { hidden: true };
+        const controller = createStarterCard({
+            find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+            api: { starterSnapshot: () => snapDef.promise, createTask: () => assert.fail('unexpected') },
+            view: { draft: work1, connections: [{ id: 'conn-primary', name: '主', revision: 1 }], dirty: false, busy: '', conflict: false },
+            replaceText: () => {},
+            changed: () => {},
+        });
+        controller.setWork(work1);
+        const openP = controller.handleAction('open');
+        assert.equal(controller.phase, 'loading-preview');
+        if (action.startsWith('setWork')) controller.setWork(work2);
+        else controller.dispose();
+        assert.equal(controller.phase, 'idle');
+        if (action.endsWith('resolve')) snapDef.resolve({ work: work1, characters: [] });
+        else snapDef.reject(new Error('迟到错误'));
+        await openP;
+        assert.equal(controller.phase, 'idle', action);
+        assert.equal(body.innerHTML, '', action);
+    }
+
+    // 2. setWork() & dispose() while task.run() is pending
+    for (const action of ['setWork-resolve', 'setWork-reject', 'dispose-resolve', 'dispose-reject']) {
+        const runDef = deferred();
+        let stopped = 0;
+        const fix = makeStarterFixture({
+            work: work1,
+            taskFactory: () => ({
+                turn: { starterResult: { version: 1, hooks: [{ angle: 'A', opening: '迟到开头', question: 'Q' }], beats: [], quirks: [], rejected: { hooks: 0, beats: 0, quirks: 0 } } },
+                stop: () => { stopped++; },
+                run: () => runDef.promise,
+            }),
+        });
+        await fix.controller.handleAction('open');
+        const confirmP = fix.controller.handleAction('confirm');
+        assert.equal(fix.controller.phase, 'running');
+        if (action.startsWith('setWork')) fix.controller.setWork(work2);
+        else fix.controller.dispose();
+        assert.equal(stopped, 1, action);
+        assert.equal(fix.controller.phase, 'idle', action);
+        if (action.endsWith('resolve')) runDef.resolve('{}');
+        else runDef.reject(new Error('迟到任务错'));
+        await confirmP;
+        assert.equal(fix.controller.phase, 'idle', action);
+        assert.equal(fix.body.innerHTML, '', action);
+    }
+
+    // 3. Preview drift blocks confirmSend when title/brief/text/scene/revision changes after opening preview
+    const driftWork = makeWork({ scene1Text: '', brief: '原始简述', contentRevision: 0 });
+    const driftFix = makeStarterFixture({
+        work: driftWork,
+        taskFactory: () => ({
+            turn: { starterResult: { version: 1, hooks: [{ angle: 'A', opening: '开头', question: 'Q' }], beats: ['节拍'], quirks: [{ actorId: 'char-a', rule: '规则', quote: '遇到可疑来客总先问存根日期', field: 'personality' }], rejected: { hooks: 0, beats: 0, quirks: 0 } } },
+            run: async () => '{}',
+            stop: () => {},
+        }),
+    });
+    await driftFix.controller.handleAction('open');
+    driftWork.title = '改动后的标题';
+    driftFix.controller.refresh();
+    await driftFix.controller.handleAction('confirm');
+    assert.equal(driftFix.taskCalls.length, 0);
+    assert.ok(driftFix.body.innerHTML.includes('作品内容已在预览后变动'));
+    driftWork.title = '雨夜照相馆';
+    driftWork.writing.brief = '改动后的简述';
+    driftFix.controller.refresh();
+    await driftFix.controller.handleAction('confirm');
+    assert.equal(driftFix.taskCalls.length, 0);
+
+    // 4. Adoption rejected cleanly when scene ID, branch ID, or character bindings change
+    driftWork.writing.brief = '原始简述';
+    driftFix.controller.refresh();
+    await driftFix.controller.handleAction('confirm');
+    assert.equal(driftFix.controller.phase, 'ready');
+    driftFix.controller.handleChange({ dataset: { starterCardBeat: '0' }, checked: true });
+    driftFix.controller.handleChange({ dataset: { starterCardQuirk: '0' }, checked: true });
+
+    // Scene ID changed
+    driftWork.writing.scenes.push({ id: 's2', title: '第二场', text: '' });
+    driftWork.writing.activeSceneId = 's2';
+    driftFix.controller.refresh();
+    assert.ok(driftFix.body.innerHTML.includes('此起稿卡已不可采纳'));
+    await driftFix.controller.handleAction('adopt-hook', { dataset: { starterCardHook: '0' } });
+    await driftFix.controller.handleAction('adopt-beats');
+    await driftFix.controller.handleAction('adopt-quirks');
+    assert.equal(driftFix.replaced.length, 0);
+    assert.equal(driftFix.directive.value, '');
+
+    // Branch ID changed
+    driftWork.writing.activeSceneId = 's1';
+    driftWork.writing.timeline = { id: 'branch-alt', name: '支线', branches: [], checkpoints: [] };
+    driftFix.controller.refresh();
+    assert.ok(driftFix.body.innerHTML.includes('此起稿卡已不可采纳'));
+    await driftFix.controller.handleAction('adopt-hook', { dataset: { starterCardHook: '0' } });
+    assert.equal(driftFix.replaced.length, 0);
+
+    // Character bindings changed
+    delete driftWork.writing.timeline;
+    driftWork.writing.sources.characterIds = ['other.png'];
+    driftFix.controller.refresh();
+    assert.ok(driftFix.body.innerHTML.includes('此起稿卡已不可采纳'));
+    await driftFix.controller.handleAction('adopt-hook', { dataset: { starterCardHook: '0' } });
+    assert.equal(driftFix.replaced.length, 0);
+});
+
+test('R1-5: 严格视角下空指令打开确认框后用户新输入指令，点击确认不静默覆盖并转为显式追加/替换选择', async () => {
+    const work = makeWork({ strict: true });
+    const fix = makeStarterFixture({
+        work,
+        taskFactory: () => ({
+            turn: {
+                starterResult: {
+                    version: 1,
+                    hooks: [{ angle: 'A', opening: '开头。', question: 'Q' }],
+                    beats: ['节拍一：递上旧存根'],
+                    quirks: [],
+                    rejected: { hooks: 0, beats: 0, quirks: 0 },
+                },
+            },
+            run: async () => '{}',
+            stop: () => {},
+        }),
+    });
+
+    await fix.controller.handleAction('open');
+    await fix.controller.handleAction('confirm');
+    fix.controller.handleChange({ dataset: { starterCardBeat: '0' }, checked: true });
+
+    // Open confirmation dialog while directive is empty
+    assert.equal(fix.directive.value, '');
+    await fix.controller.handleAction('adopt-beats');
+    assert.ok(fix.body.innerHTML.includes('beat-confirm-replace'));
+    assert.equal(fix.body.innerHTML.includes('beat-confirm-append'), false);
+    // R1-15: static strict-beat warning is hidden while confirmation dialog is open (no duplicate back-to-back warning)
+    assert.equal(fix.body.innerHTML.includes('data-starter-card="strict-beat"'), false);
+    assert.ok(fix.body.innerHTML.includes('data-starter-card="strict-beat-confirm"'));
+
+    // User types new directive text before clicking confirm
+    fix.directive.value = '用户刚手打的导演指令';
+    await fix.controller.handleAction('beat-confirm-replace');
+
+    // Must NOT overwrite! Switches UI to explicit append vs replace preserving user text
+    assert.equal(fix.directive.value, '用户刚手打的导演指令');
+    assert.ok(fix.body.innerHTML.includes('beat-confirm-append'));
+    assert.ok(fix.body.innerHTML.includes('beat-confirm-replace'));
+    assert.ok(fix.body.innerHTML.includes('未自动覆盖'));
+
+    // User explicitly chooses append -> preserves typed text + appends beat
+    await fix.controller.handleAction('beat-confirm-append');
+    assert.equal(fix.directive.value, '用户刚手打的导演指令\n节拍一：递上旧存根');
+});
+
+test('R1-6: 空连接列表晚加载与 connectionRevision 变化均阻断发送，使用真实 createTask 与 freezeWritingRun 验证', async () => {
+    const work = makeWork({ connectionId: 'conn-primary' });
+    const sentUrls = [];
+    const realActions = createWritingActions({
+        apiFetch: async (url, opts) => {
+            sentUrls.push({ url, method: opts?.method || 'GET', body: opts?.body });
+            if (url.endsWith('/turns')) return { turnId: 'turn-real', status: 'queued' };
+            if (url.includes('/turns/turn-real')) {
+                return {
+                    id: 'turn-real',
+                    status: 'completed',
+                    content: '{}',
+                    starterResult: {
+                        version: 1,
+                        hooks: [{ angle: 'A', opening: '开头。', question: 'Q' }],
+                        beats: [],
+                        quirks: [],
+                        rejected: { hooks: 0, beats: 0, quirks: 0 },
+                    },
+                };
+            }
+            return {
+                conversation: { id: work.id, title: work.title, contentRevision: work.contentRevision, settings: { writing: work.writing, connectionId: work.connectionId } },
+                resources: [],
+            };
+        },
+    });
+    work.baseline = JSON.stringify({ title: work.title, settings: { writing: work.writing } });
+
+    const body = { innerHTML: '' };
+    const panel = { hidden: true };
+    const view = { draft: work, connections: [], dirty: false, busy: '', conflict: false };
+    const controller = createStarterCard({
+        find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+        api: {
+            starterSnapshot: async () => ({ work, characters: [] }),
+            createTask: (draft, spec, frozen) => realActions.createTask(draft, spec, frozen),
+        },
+        view,
+        replaceText: () => {},
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    // 1. Connections initially empty when preview opens, then load late -> confirm MUST stay blocked until re-opened
+    await controller.handleAction('open');
+    assert.equal(controller.phase, 'preview');
+    view.connections = [{ id: 'conn-primary', name: '主力连接', revision: 1 }];
+    controller.refresh();
+    await controller.handleAction('confirm');
+    assert.equal(sentUrls.length, 0);
+    assert.ok(body.innerHTML.includes('请重新预览后再发送'));
+
+    // 2. Re-open preview with connections loaded, then bump connection revision 1 -> 2 -> confirm MUST block!
+    await controller.handleAction('open');
+    view.connections = [{ id: 'conn-primary', name: '主力连接', revision: 2 }];
+    controller.refresh();
+    await controller.handleAction('confirm');
+    assert.equal(sentUrls.length, 0);
+    assert.ok(body.innerHTML.includes('请重新预览后再发送'));
+});
+
+test('R1-7: replaceText 抛错（如超 15 MiB）时捕获并展示错误，正文不变且不出现撤销按钮', async () => {
+    const work = makeWork({ scene1Text: '' });
+    let shouldThrow = true;
+    const panel = { hidden: true };
+    const body = { innerHTML: '' };
+    const view = {
+        draft: work,
+        connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+        dirty: false,
+        busy: '',
+        conflict: false,
+    };
+    const controller = createStarterCard({
+        find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? body : null),
+        api: {
+            starterSnapshot: async () => ({ work, characters: [] }),
+            createTask: () => ({
+                turn: {
+                    starterResult: {
+                        version: 1,
+                        hooks: [{ angle: 'A', opening: '超长开头测试。', question: 'Q' }],
+                        beats: [],
+                        quirks: [],
+                        rejected: { hooks: 0, beats: 0, quirks: 0 },
+                    },
+                },
+                run: async () => '{}',
+                stop: () => {},
+            }),
+        },
+        view,
+        replaceText: () => {
+            if (shouldThrow) throw new Error('作品正文超出 15 MiB 大小限制。');
+        },
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    await controller.handleAction('open');
+    await controller.handleAction('confirm');
+    await controller.handleAction('adopt-hook', { dataset: { starterCardHook: '0' } });
+
+    assert.equal(work.writing.scenes[0].text, '');
+    assert.ok(body.innerHTML.includes('超出 15 MiB'));
+    assert.equal(body.innerHTML.includes('undo-hook'), false);
+    assert.equal(body.innerHTML.includes('撤销采纳'), false);
+});
+
+test('R1-8: 在 unknown 阶段离开/关闭时向服务器补发一次 /stop，且绝不发起新的 turns POST', async () => {
+    const work = makeWork();
+    const requests = [];
+    let pollCalls = 0;
+
+    const fix = makeStarterFixture({
+        work,
+        taskFactory: (draft, spec) => createWritingTask({
+            readSnapshot: async () => ({ conversation: { contentRevision: 0, activeTurnId: null }, settings: {} }),
+            isCurrent: () => true,
+            request: async (url, body) => {
+                requests.push({ url, method: body ? 'POST' : 'GET' });
+                if (url.endsWith('/turns')) return { turnId: 'turn-unk-1', status: 'queued' };
+                if (url.endsWith('/turns/turn-unk-1/stop')) return { id: 'turn-unk-1', status: 'stopped', content: '' };
+                pollCalls++;
+                if (pollCalls === 1) throw new Error('临时网络中断');
+                return { id: 'turn-unk-1', status: 'running', content: '' };
+            },
+        }, draft.id, spec, { pollMs: 1 }),
+    });
+
+    await fix.controller.handleAction('open');
+    await fix.controller.handleAction('confirm');
+    assert.equal(fix.controller.phase, 'unknown');
+    assert.equal(requests.filter(r => r.url.endsWith('/turns')).length, 1);
+
+    // Leave / close while in unknown phase -> triggers /stop once and ZERO new /turns POST
+    await fix.controller.handleAction('close');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(requests.filter(r => r.url.endsWith('/stop')).length, 1);
+    assert.equal(requests.filter(r => r.url.endsWith('/turns')).length, 1);
+});
+
+test('R1-13 & R1-14: 触发图标为 fa-wand-magic-sparkles；勾选节拍/口癖保留焦点，刷新保留已展开的 details 状态', async () => {
+    assert.ok(renderStarterCardSlot().includes('fa-wand-magic-sparkles'));
+    assert.equal(renderStarterCardSlot().includes('fa-sparkles'), false);
+
+    const work = makeWork();
+    const focused = [];
+    const fakeDoc = { activeElement: null };
+    const beatCheckbox0 = { dataset: { starterCardBeat: '0' }, focus: () => { focused.push('beat-0'); fakeDoc.activeElement = beatCheckbox0; } };
+    const quirkCheckbox0 = { dataset: { starterCardQuirk: '0' }, focus: () => { focused.push('quirk-0'); fakeDoc.activeElement = quirkCheckbox0; } };
+    const frozenDetails = { dataset: { starterCard: 'frozen-details' }, open: false };
+
+    const host = {
+        innerHTML: '',
+        ownerDocument: fakeDoc,
+        contains: el => el === beatCheckbox0 || el === quirkCheckbox0,
+        querySelector: sel => {
+            if (sel === '[data-starter-card-beat="0"]') return beatCheckbox0;
+            if (sel === '[data-starter-card-quirk="0"]') return quirkCheckbox0;
+            return null;
+        },
+        querySelectorAll: sel => (sel === 'details' ? [frozenDetails] : []),
+    };
+
+    const panel = { hidden: true };
+    const view = {
+        draft: work,
+        connections: [{ id: 'conn-primary', name: '主力连接', revision: 1 }],
+        dirty: false,
+        busy: '',
+        conflict: false,
+    };
+    const controller = createStarterCard({
+        find: sel => (sel === '[data-starter-card="panel"]' ? panel : sel === '[data-starter-card="body"]' ? host : null),
+        api: {
+            starterSnapshot: async () => ({ work, characters: [{ id: 'char-a', name: '林舟', description: 'd', personality: '遇到可疑来客总先问存根日期', scenario: '' }] }),
+            createTask: () => ({
+                turn: {
+                    starterResult: {
+                        version: 1,
+                        hooks: [{ angle: 'A', opening: '开头。', question: 'Q' }],
+                        beats: ['节拍一'],
+                        quirks: [{ actorId: 'char-a', rule: '规则一', quote: '遇到可疑来客总先问存根日期', field: 'personality' }],
+                        rejected: { hooks: 0, beats: 0, quirks: 0 },
+                    },
+                },
+                run: async () => '{}',
+                stop: () => {},
+            }),
+        },
+        view,
+        replaceText: () => {},
+        changed: () => {},
+    });
+    controller.setWork(work);
+
+    // Preview phase: expand frozen-details -> refresh -> stays open!
+    await controller.handleAction('open');
+    frozenDetails.open = true;
+    controller.refresh();
+    assert.equal(frozenDetails.open, true);
+
+    // Ready phase: focus beat checkbox -> toggle -> focus restored onto beat checkbox
+    await controller.handleAction('confirm');
+    fakeDoc.activeElement = beatCheckbox0;
+    controller.handleChange({ dataset: { starterCardBeat: '0' }, checked: true });
+    assert.equal(focused.at(-1), 'beat-0');
+
+    // Focus quirk checkbox -> toggle -> focus restored onto quirk checkbox
+    fakeDoc.activeElement = quirkCheckbox0;
+    controller.handleChange({ dataset: { starterCardQuirk: '0' }, checked: true });
+    assert.equal(focused.at(-1), 'quirk-0');
 });

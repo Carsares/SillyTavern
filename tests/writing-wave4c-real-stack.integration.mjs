@@ -419,6 +419,25 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
                 assert.equal(res.wireText.includes(SECRET_API_KEY), false);
             }
 
+            // R1-17: actor-targeted tasks WITH real actorId exercise strict-POV isolation (no worldbook, no other-actor private facts, no taste)
+            for (const kind of ['direct', 'compose', 'rewrite', 'review', 'revise']) {
+                const reply = kind === 'review' ? '{"status":"pass","issues":[]}' : '角色视角正文。';
+                const res = await runTurn({
+                    kind,
+                    sceneId: scene2Id,
+                    actorId: actorAId,
+                    content: `执行角色定向 ${kind} (strict=${strict}, actor=A)`,
+                    scenario: { mode: 'normal-sse', content: reply },
+                });
+                assert.equal(res.turn.status, 'completed', `actor ${kind} strict=${strict} failed: ${JSON.stringify(res.turn.error)}`);
+                assert.equal(res.wireText.includes(TASTE_SENTINEL), false, `actor ${kind} (strict=${strict}) leaked taste`);
+                assert.equal(res.wireText.includes(SECRET_API_KEY), false);
+                if (strict) {
+                    assert.equal(res.wireText.includes(WB_SENTINEL), false, `actor ${kind} strict=true leaked worldbook`);
+                    assert.equal(res.wireText.includes(FACT_PRIV_SENTINEL), false, `actor ${kind} strict=true leaked other actor's private fact`);
+                }
+            }
+
             // review with taste: true (narrator) -> MUST include TASTE_SENTINEL & writingContext source: 'taste'
             const reviewWithTaste = await runTurn({
                 kind: 'review',
@@ -670,29 +689,53 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         assert.equal(sseJson.includes(MES_EXAMPLE_SENTINEL), false, 'SSE stream leaked MES_EXAMPLE_SENTINEL');
     });
 
-    test('5. starter 失败路径（length 截断 / 非 JSON / 中止 / 超时）：仅 1 次请求、场景正文不变、零未校验文本落盘', async () => {
+    test('5. starter 失败路径（length 截断 / 非 JSON / 中止 / 超时 / 流中途止）：仅 1 次请求、场景正文不变、全路径 SSE 与落盘零未校验文本泄露', async () => {
         await setActiveScene(scene1Id);
         const beforeText = (await getWritingSnapshot()).conversation.settings.writing.scenes[0].text;
+        const MID_STREAM_SENTINEL = 'MID_STREAM_PARTIAL_UNVERIFIED_7777';
 
-        // 5a. finishReason: 'length' -> failed without parsing partial JSON
+        async function getEventSeq() {
+            const evs = await server.client.eventsUntil(`${AGENT_API}/conversations/${workId}/events`, () => true).catch(() => []);
+            return evs.at(-1)?.seq ?? 0;
+        }
+
+        async function assertZeroSseLeak(turnId, afterSeq, terminalTypes, sentinel) {
+            const events = await server.client.eventsUntil(
+                `${AGENT_API}/conversations/${workId}/events?after=${afterSeq}`,
+                event => event.turnId === turnId && terminalTypes.includes(event.type),
+            );
+            const forTurn = events.filter(e => e.turnId === turnId);
+            assert.equal(forTurn.some(e => e.type === 'text.delta'), false, `SSE leaked text.delta for ${turnId}`);
+            assert.equal(JSON.stringify(forTurn).includes(sentinel), false, `SSE leaked sentinel ${sentinel} for ${turnId}`);
+        }
+
+        // 5a. R1-12: finishReason: 'length' with COMPLETE syntactically valid JSON MUST STILL fail with 达到长度上限
+        const seq5a = await getEventSeq();
         const truncRun = await runTurn({
             kind: 'starter',
             sceneId: scene1Id,
             content: '生成起稿卡（截断测试）',
             scenario: {
                 mode: 'length-truncated',
-                content: `{"hooks":[{"angle":"角","opening":"${TRUNCATED_SENTINEL}","question":"q"}],"beats":[]`,
+                content: JSON.stringify({
+                    hooks: [{ angle: '长度截断角', opening: `完整语法的开篇 ${TRUNCATED_SENTINEL}`, question: '为何截断？' }],
+                    beats: ['节拍一'],
+                    quirks: [],
+                }),
             },
         });
         assert.equal(truncRun.requestCount, 1);
         assert.equal(truncRun.turn.status, 'failed');
         assert.equal(truncRun.turn.error?.code, 'starter-invalid');
+        assert.match(truncRun.turn.error?.message ?? '', /达到长度上限/);
         assert.equal(truncRun.turn.content, '');
         assert.equal(truncRun.turn.starterResult, undefined);
         const truncGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(truncRun.turn.id)}`);
         assert.equal(truncGet.text.includes(TRUNCATED_SENTINEL), false);
+        await assertZeroSseLeak(truncRun.turn.id, seq5a, ['turn.failed'], TRUNCATED_SENTINEL);
 
-        // 5b. Non-JSON output -> failed
+        // 5b. Non-JSON output -> failed, zero SSE/content leak
+        const seq5b = await getEventSeq();
         const badJsonRun = await runTurn({
             kind: 'starter',
             sceneId: scene1Id,
@@ -709,8 +752,10 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         assert.equal(badJsonRun.turn.starterResult, undefined);
         const badJsonGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(badJsonRun.turn.id)}`);
         assert.equal(badJsonGet.text.includes(TRUNCATED_SENTINEL), false);
+        await assertZeroSseLeak(badJsonRun.turn.id, seq5b, ['turn.failed'], TRUNCATED_SENTINEL);
 
-        // 5c. Aborted via POST /turns/:id/stop while delayed
+        // 5c. Aborted via POST /turns/:id/stop while delayed, zero SSE/content leak
+        const seq5c = await getEventSeq();
         stub.clearQueue();
         stub.clearRequests();
         stub.enqueue({ mode: 'delay', delayMs: 5000, nextMode: 'normal-sse', content: TRUNCATED_SENTINEL });
@@ -733,8 +778,12 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         assert.equal(abortedTurn.content, '');
         assert.equal(abortedTurn.starterResult, undefined);
         assert.ok(stub.requests.length <= 1);
+        const abortGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(abortedTurn.id)}`);
+        assert.equal(abortGet.text.includes(TRUNCATED_SENTINEL), false);
+        await assertZeroSseLeak(abortedTurn.id, seq5c, ['turn.stopped'], TRUNCATED_SENTINEL);
 
-        // 5d. Timeout via short connection timeoutMs
+        // 5d. Timeout via short connection timeoutMs, zero SSE/content leak
+        const seq5d = await getEventSeq();
         const shortTimeoutConn = await server.client.post(`${AGENT_API}/resources`, {
             schemaVersion: SCHEMA_VERSION,
             kind: 'connection',
@@ -767,8 +816,47 @@ describe('Wave 4C L1 Real-Stack Integration Suite (Zero External Network)', () =
         assert.equal(timeoutRun.turn.status, 'failed');
         assert.equal(timeoutRun.turn.content, '');
         assert.equal(timeoutRun.turn.starterResult, undefined);
+        const timeoutGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(timeoutRun.turn.id)}`);
+        assert.equal(timeoutGet.text.includes(TRUNCATED_SENTINEL), false);
+        await assertZeroSseLeak(timeoutRun.turn.id, seq5d, ['turn.failed'], TRUNCATED_SENTINEL);
 
-        // Scene text untouched across all 4 failures
+        // 5e. R1-3: Mid-stream abort AFTER stub already streamed a partial text.delta containing MID_STREAM_SENTINEL
+        const seq5e = await getEventSeq();
+        stub.clearQueue();
+        stub.clearRequests();
+        let notifyPartial;
+        const partialSent = new Promise(resolve => { notifyPartial = resolve; });
+        stub.enqueue({
+            mode: 'mid-stream-delay',
+            partialContent: `{"hooks":[{"angle":"流中","opening":"${MID_STREAM_SENTINEL}`,
+            delayMs: 5000,
+            onPartialSent: notifyPartial,
+        });
+        const midStart = await server.client.post(`${AGENT_API}/conversations/${workId}/turns`, {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            clientRequestId: randomUUID(),
+            expectedContentRevision: currentRevision,
+            content: '生成起稿卡（流中途止测试）',
+            writingTask: { kind: 'starter', sceneId: scene1Id },
+        });
+        assert.equal(midStart.status, 202);
+        await partialSent;
+        // Wait briefly so runtime consumes the partial SSE chunk before client requests /stop
+        await new Promise(resolve => setTimeout(resolve, 120));
+        const midStopRes = await server.client.post(`${AGENT_API}/turns/${encodeURIComponent(midStart.data.turnId)}/stop`, {
+            schemaVersion: SCHEMA_VERSION,
+        });
+        assert.equal(midStopRes.status, 200);
+        const midStoppedTurn = await pollTurn(server.client, midStart.data.turnId);
+        assert.equal(midStoppedTurn.status, 'stopped');
+        assert.equal(midStoppedTurn.content, '');
+        assert.equal(midStoppedTurn.starterResult, undefined);
+        const midGet = await server.client.get(`${AGENT_API}/turns/${encodeURIComponent(midStoppedTurn.id)}`);
+        assert.equal(midGet.text.includes(MID_STREAM_SENTINEL), false);
+        await assertZeroSseLeak(midStoppedTurn.id, seq5e, ['turn.stopped'], MID_STREAM_SENTINEL);
+
+        // Scene text untouched across all 5 failure/abort paths
         const afterText = (await getWritingSnapshot()).conversation.settings.writing.scenes[0].text;
         assert.equal(afterText, beforeText);
     });
