@@ -1,3 +1,4 @@
+import { memoryFreshness } from '../../shared/conversation/writing-memory.js';
 import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { writingProblem } from '../actions/writing.js';
 import { compareBranches } from '../actions/writing-branch-diff.js';
@@ -40,7 +41,13 @@ export function createTimeline({ find, view, api, changed, refresh, locked, swit
         const ids = memory?.visibleTo;
         const names = view.draft.characters || [];
         const scope = ids === null ? '公开' : ids?.length ? ids.map(id => names.find(item => item.id === id)?.name || id).join('、') : '仅作者与叙述';
-        const saved = !memory ? '尚未确认记忆' : `${memory.sourceText === scene.text ? '已确认' : '已过期，后续场景不使用'} · ${scope}`;
+        const freshness = memoryFreshness(memory, scene.text);
+        const stateLabel = freshness === 'fresh'
+            ? '已确认'
+            : freshness === 'minor-edit'
+                ? '已确认（微调未失效）'
+                : '已过期，后续场景不使用';
+        const saved = !memory ? '尚未确认记忆' : `${stateLabel} · ${scope}`;
         const stale = proposal && (proposal.text !== scene.text || proposal.revision !== view.draft.contentRevision);
         part('status').textContent = saved + (stale ? ' · 摘要依据已变，请放弃后重新生成' : pending ? ' · 候选待确认' : '');
         button('confirm').disabled = Boolean(task || stale);

@@ -4,7 +4,7 @@ import { newScene, newWork, writingProblem } from '../actions/writing.js';
 import { latestEffectiveProgress } from '../actions/writing-chapter.js';
 import { checkSceneSize, keepLegacyExtensions } from '../actions/writing-timeline.js';
 import { recordVersion } from '../actions/writing-versions.js';
-import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList } from '../components/writing.js';
+import { renderConflict, renderConnections, renderEditor, renderNewWork, renderScenes, renderWorks, renderWritingList, syncWritingSizeWarning } from '../components/writing.js';
 import { renderPreview } from '../components/writing-sources.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
 import { createContextHistory } from './writing-context.js';
@@ -439,6 +439,7 @@ function createWorkspace(ctx, ownerDocument) {
             status.textContent = busy === 'save' ? progress.save : dirty ? '有未保存的修改' : `已保存 · v${draft.contentRevision}`;
             status.classList.toggle('is-dirty', dirty);
             button('save').disabled = Boolean(busy || conflict || !dirty);
+            syncWritingSizeWarning(find('[data-writing-size-warning]'), draft.writing);
         } else if (draft) {
             button('preview').disabled = Boolean(busy);
             button('create').disabled = Boolean(busy);
@@ -544,10 +545,7 @@ function createWorkspace(ctx, ownerDocument) {
         view.preview = null;
         if (!view.conflict) view.error = '';
         if (refresh) updateFeedback();
-        else {
-            timeline.status();
-            director.refresh();
-        }
+        else { timeline.status(); director.refresh(); if (view.draft?.id) syncWritingSizeWarning(find('[data-writing-size-warning]'), view.draft.writing, { defer: true }); }
     }
 
     function showWorks() {

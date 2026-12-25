@@ -49,13 +49,13 @@ test('branch and checkpoint limits leave the manuscript intact', () => {
     assert.deepEqual(writing, before);
 });
 
-test('a checkpoint that would exceed 15 MiB leaves the original under the limit and unchanged', () => {
+test('a checkpoint that would exceed 16 MiB leaves the original under the limit and unchanged', () => {
     const { writing } = newWork();
-    const text = '雾'.repeat(900000);
+    const text = '雾'.repeat(950000);
     writing.scenes = ['a', 'b', 'c'].map(id => ({ id, title: id, text }));
     writing.activeSceneId = 'c';
     const before = structuredClone(writing);
     assert.doesNotThrow(() => editTimeline(writing, { action: 'rename', name: '主线' }));
-    assert.throws(() => editTimeline(writing, { action: 'checkpoint', id: 'large', name: '存档' }), /15 MiB/);
+    assert.throws(() => editTimeline(writing, { action: 'checkpoint', id: 'large', name: '存档' }), /16 MiB/);
     assert.deepEqual(writing, before);
 });

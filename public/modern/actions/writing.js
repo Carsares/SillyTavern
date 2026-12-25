@@ -151,14 +151,40 @@ export function createWritingActions({ apiFetch }) {
     });
 
     async function works() {
-        const conversations = items(await request('/conversations'), 'conversations');
-        return conversations.filter(item => item?.id && item.settings?.writing?.version === 1).map(item => {
-            const { kind, scenes, activeSceneId } = item.settings.writing;
-            const scene = Array.isArray(scenes) && scenes.find(value => value?.id === activeSceneId);
-            return {
-                id: item.id, title: item.title, kind, createdAt: item.createdAt,
-                sceneCount: scenes?.length || 0, sceneTitle: scene?.title || '',
-            };
+        const conversations = items(await request('/conversations?view=summary'), 'conversations');
+        return conversations.flatMap(item => {
+            if (!item?.id) return [];
+            if (item.writingVersion === 1) {
+                return [{
+                    id: item.id,
+                    title: item.title,
+                    kind: item.writingKind,
+                    createdAt: item.createdAt,
+                    sceneCount: Number(item.sceneCount) || 0,
+                    sceneTitle: item.activeSceneTitle || '',
+                    bytes: Number(item.writingBytes) || 0,
+                }];
+            }
+            if (item.writing?.version === 1) {
+                return [{
+                    id: item.id,
+                    title: item.title,
+                    kind: item.writing.kind,
+                    createdAt: item.createdAt,
+                    sceneCount: Number(item.writing.sceneCount) || 0,
+                    sceneTitle: item.writing.activeSceneTitle || '',
+                    bytes: Number(item.writing.bytes) || 0,
+                }];
+            }
+            if (item.settings?.writing?.version === 1) {
+                const { kind, scenes, activeSceneId } = item.settings.writing;
+                const scene = Array.isArray(scenes) && scenes.find(value => value?.id === activeSceneId);
+                return [{
+                    id: item.id, title: item.title, kind, createdAt: item.createdAt,
+                    sceneCount: scenes?.length || 0, sceneTitle: scene?.title || '',
+                }];
+            }
+            return [];
         }).reverse();
     }
 
@@ -443,6 +469,7 @@ export function writingProblem(error) {
     let problem;
     try { problem = JSON.parse(error.body)?.error; } catch { /* 本地校验错误或网络中断。 */ }
     if (problem?.code === 'invalid-writing-bundle') return { message: problem.message || '作品包格式无效。' };
+    if (problem?.code === 'writing-size-limit') return { message: problem.message || '作品体积超过 16 MiB 上限，请先清理冗余版本、分支或检查点后再保存。' };
     if (problem?.code === 'conversation-busy') return { message: 'Agent 正在处理这个作品，请等本轮结束再保存。' };
     if (error.status === 409 && (!problem?.code || problem.code === 'revision-conflict')) {
         return { conflict: true, message: '版本冲突，服务器上的作品已有更新。本地草稿已保留。' };

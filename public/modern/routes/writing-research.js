@@ -294,6 +294,8 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const date = item.at && !adapt ? new Date(item.at) : null;
         field('at').value = date ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, -1) : '';
         field('visibility').value = item.visibleTo === null ? 'public' : item.visibleTo?.length ? 'selected' : 'author';
+        const retiredBox = field('retired');
+        if (retiredBox) retiredBox.checked = !adapt && item.retired === true;
         showActors(item.visibleTo || []);
         showChoices();
         part('editor').open = Boolean(item.id);
@@ -363,17 +365,20 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
                 reopenedNotice = '起效场景晚于原回收场景，已自动重开为待回收。';
             }
         }
+        const retired = Boolean(field('retired')?.checked);
         const fact = {
             id: editing || newId(), kind, text, source: value('source'), quote: value('quote'), url,
             at: at.toISOString(), fromSceneId, visibleTo,
             overrides: kind === 'adaptation' ? field('overrides').value : '',
             ...(category ? { category } : {}),
             ...(thread !== undefined ? { thread } : {}),
+            ...(retired ? { retired: true } : {}),
         };
         if (original) {
             Object.assign(original, fact);
             if (!category) delete original.category;
             if (thread === undefined) delete original.thread;
+            if (!retired) delete original.retired;
         } else ensureResearch().facts.push(fact);
         edit();
         const hidden = !groupFacts(work.writing, readFilter(), work.characters || []).some(item => item.facts.some(({ id }) => id === fact.id));

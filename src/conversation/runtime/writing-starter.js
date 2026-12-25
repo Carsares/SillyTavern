@@ -132,7 +132,10 @@ export function verifyStarter(rawText, starterCards = []) {
 
     let parsed;
     try {
-        parsed = extractSingleJsonObject(visible, { maxLength: STARTER_MAX_RAW_LENGTH });
+        parsed = extractSingleJsonObject(visible, {
+            maxLength: STARTER_MAX_RAW_LENGTH,
+            match: obj => Array.isArray(obj.hooks),
+        });
     } catch (error) {
         throw new ProtocolError(
             'starter-invalid',

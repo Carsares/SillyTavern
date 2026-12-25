@@ -146,7 +146,8 @@ function renderCellContent(cell) {
             const badge = fact.kind === 'adaptation'
                 ? (fact.conflict ? '改编·冲突' : '改编')
                 : '原作';
-            return `<li${fact.conflict ? ' data-matrix-conflict="true"' : ''}><strong>[${escapeHtml(badge)}]</strong> ${escapeHtml(fact.text)}</li>`;
+            const retiredTag = fact.retired ? ' <span class="writing-fact-retired" data-matrix-retired="true">已归档</span>' : '';
+            return `<li${fact.conflict ? ' data-matrix-conflict="true"' : ''}${fact.retired ? ' data-matrix-retired-item="true"' : ''}><strong>[${escapeHtml(badge)}]</strong>${retiredTag} ${escapeHtml(fact.text)}</li>`;
         }).join('')}</ul>`);
     }
     if (cell.memories.length) {

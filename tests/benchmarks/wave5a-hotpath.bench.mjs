@@ -229,18 +229,35 @@ function run50TurnsBackupBench(tempRoot, largeWriting) {
     }
 }
 
-function runThroughSceneForkBench() {
+function runThroughSceneForkBench(heavyWriting) {
     const singleWork = buildLargeWriting({ branchCount: 0, sceneCount: 50, charsPerScene: 3980, versionsPerScene: 5 });
     const singleWorkBytes = Buffer.byteLength(JSON.stringify(singleWork), 'utf8');
     const t0 = performance.now();
     const forked = editTimeline(singleWork, {
         action: 'fork',
         id: 'branch-fork-1',
-        name: '压测分支',
+        name: '压测分支 1',
         at: '2026-01-03T00:00:00.000Z',
     });
     const forkMs = performance.now() - t0;
     const afterForkBytes = Buffer.byteLength(JSON.stringify(forked), 'utf8');
+
+    let light3 = forked;
+    for (let i = 2; i <= 3; i++) {
+        light3 = editTimeline(light3, {
+            action: 'fork',
+            id: `branch-fork-${i}`,
+            name: `压测分支 ${i}`,
+            at: `2026-01-03T00:0${i}:00.000Z`,
+        });
+    }
+    const heavy3BranchBytes = Buffer.byteLength(JSON.stringify(heavyWriting), 'utf8');
+    const light3BranchBytes = Buffer.byteLength(JSON.stringify(light3), 'utf8');
+    const heavy3BranchMiB = toMiB(heavy3BranchBytes);
+    const light3BranchMiB = toMiB(light3BranchBytes);
+    if (light3BranchMiB > 5.5) {
+        throw new Error(`Expected light3BranchMiB <= 5.5 MiB, got ${light3BranchMiB} MiB`);
+    }
     return {
         forkMs: round(forkMs, 3),
         singleWorkBytes,
@@ -248,6 +265,11 @@ function runThroughSceneForkBench() {
         afterForkBytes,
         afterForkMiB: toMiB(afterForkBytes),
         growthRatio: round(afterForkBytes / singleWorkBytes, 3),
+        heavy3BranchBytes,
+        heavy3BranchMiB,
+        light3BranchBytes,
+        light3BranchMiB,
+        lightBranchCount: light3.timeline.branches.length,
     };
 }
 
@@ -316,7 +338,7 @@ try {
         },
         appendDelta: runAppendDeltaBench(tempRoot, largeWriting),
         turns50Backup: run50TurnsBackupBench(tempRoot, largeWriting),
-        throughSceneFork: runThroughSceneForkBench(),
+        throughSceneFork: runThroughSceneForkBench(largeWriting),
         conversationList: runConversationListBench(tempRoot, largeWriting),
     };
     const json = JSON.stringify(summary, null, 2);

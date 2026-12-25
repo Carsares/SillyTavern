@@ -621,9 +621,14 @@ test('previews a portable work on mobile and reopens a new copy with remapped pr
         expect(snapshot.research.facts).toMatchObject([{ text: surname, visibleTo: [newLin] }]);
         expect(JSON.stringify(snapshot.research.facts)).toContain('雨夜第一章');
         expect(snapshot.scenes[0]).toMatchObject({
-            text: opening, versions: [{ text: opening }], progress: { location: '午夜的灯塔' },
+            text: opening, progress: { location: '午夜的灯塔' },
             memory: { sourceText: opening, text: secret, visibleTo: [newShen] },
         });
+        if (snapshot === work) {
+            expect(snapshot.scenes[0].versions).toBeUndefined();
+        } else {
+            expect(snapshot.scenes[0].versions).toMatchObject([{ text: opening }]);
+        }
     }
     await reopen(page, copy.id);
     await expect(panel(page)).toContainText(surname);

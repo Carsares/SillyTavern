@@ -62,6 +62,7 @@ export function renderResearch() {
                 ${field('resolvedScene', '回收场景', 'select', '', 'data-research="resolved-scene-wrap" hidden')}
                 ${field('visibility', '知情范围', 'select', '<option value="author">仅作者和叙述者</option><option value="public">公开给所有角色</option><option value="selected">指定角色</option>')}
                 <fieldset class="writing-cast" data-research="actors" hidden></fieldset>
+                <label class="writing-check"><input type="checkbox" data-research-field="retired"> 已归档（退出默认热注入，仍保留在台账与知情矩阵）</label>
                 <small>秘密默认仅作者可见，公开前会再次确认。待确认只作为审稿疑点。加入或更新条目后，请保存作品。</small>
                 <p class="writing-director-hint is-warning" data-research="error" role="alert"></p>
                 <div class="row-actions">
@@ -175,9 +176,10 @@ export function renderFacts(writing, actors, readOnly = false, filter = {}) {
         const access = audience(visibleTo, names);
         const state = !applies(item) ? '本场未生效' : kind === 'pending' ? '仅审稿疑点' : adapted.has(id) ? '本场有改编' : '本场适用';
         const threadBadge = threadBadges.get(item.thread?.state);
+        const retiredBadge = item.retired ? ' <span class="writing-fact-retired" data-research-retired="true">已归档</span>' : '';
         const resolvedIdx = item.thread?.state === 'resolved' ? order.get(item.thread.resolvedSceneId) : undefined;
         return `<li>
-            <strong>${kinds.get(kind)} · ${state}${category ? ` · ${category}` : ''}${threadBadge ? ` · ${threadBadge}` : ''}</strong>
+            <strong>${kinds.get(kind)} · ${state}${category ? ` · ${category}` : ''}${threadBadge ? ` · ${threadBadge}` : ''}${retiredBadge}</strong>
             <p>${escapeHtml(item.text)}</p>
             <small>${escapeHtml(period)} · ${kind === 'pending' ? '确认后知情' : '知情'}：${escapeHtml(access)}${item.thread?.state === 'resolved' ? ` · 回收于：${escapeHtml(resolvedIdx === undefined ? '场景缺失' : sceneLabel(scenes[resolvedIdx], resolvedIdx))}` : ''}</small>
             ${adapted.has(id) ? '<small>已获知改编的角色以改编为准。</small>' : ''}

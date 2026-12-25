@@ -50,7 +50,7 @@ function fixture(t) {
         if (reply) return reply;
         if (url === path) return Response.json({ conversation, settings: conversation.settings, messages });
         if (url === createPath) return Response.json({ conversationId: conversation.id, conversation, notices: [] }, { status: 201 });
-        if (url === API_BASE + '/conversations') return Response.json([conversation]);
+        if (url === API_BASE + '/conversations' || url === API_BASE + '/conversations?view=summary') return Response.json([conversation]);
         if (url === API_BASE + '/resources?kind=connection') return Response.json([]);
         assert.equal(url, path + '/commands');
         assert.equal(init.method, 'POST');

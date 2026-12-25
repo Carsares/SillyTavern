@@ -62,6 +62,7 @@ function checkResearch(research, sceneOrder, characters, unchanged) {
         check(object(fact) && identifier(fact.id) && !kinds.has(fact.id), 'writing.research.facts.id');
         check(['canon', 'adaptation', 'pending'].includes(fact.kind), 'writing.research.facts.kind');
         check(!Object.hasOwn(fact, 'category') || FACT_CATEGORIES.includes(fact.category), 'writing.research.facts.category');
+        check(!Object.hasOwn(fact, 'retired') || typeof fact.retired === 'boolean', 'writing.research.facts.retired');
         kinds.set(fact.id, fact.kind);
         check(text(fact.text, 8000, true), 'writing.research.facts.text');
         check(text(fact.source, 512), 'writing.research.facts.source');

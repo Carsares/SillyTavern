@@ -1,3 +1,4 @@
+import { WRITING_MAX_BYTES, WRITING_WARN_BYTES } from '../../shared/conversation/schemas/index.js';
 import { isLegacyThread } from '../../shared/conversation/writing-voice.js';
 
 export function timelineOf(writing) {
@@ -17,15 +18,33 @@ export function sceneProgress(scene) {
     return scene.progress || { rotation: 0, location: '', relationships: '', notes: '' };
 }
 
-export function checkWritingSize(writing) {
-    if (new Blob([JSON.stringify(writing)]).size > 15 * 1024 * 1024) {
-        throw new Error('作品将超过 15 MiB，请先减少版本、分支或检查点，再进行此操作。');
-    }
+export function writingByteSize(writing) {
+    if (!writing) return 0;
+    return new Blob([JSON.stringify(writing)]).size;
+}
+
+export function writingSizeStatus(writing) {
+    const bytes = writingByteSize(writing);
+    const mib = bytes / (1024 * 1024);
+    return {
+        bytes,
+        mib,
+        warn: bytes >= WRITING_WARN_BYTES,
+        overLimit: bytes > WRITING_MAX_BYTES,
+    };
+}
+
+export function checkWritingSize(writing, previousBytes = 0) {
+    const nextBytes = writingByteSize(writing);
+    if (nextBytes <= WRITING_MAX_BYTES) return;
+    if (previousBytes > WRITING_MAX_BYTES && nextBytes <= previousBytes) return;
+    throw new Error('作品将超过 16 MiB，请先减少版本、分支或检查点，再进行此操作。');
 }
 
 export function checkSceneSize(writing, scene, updates, worldInfo = writing.worldInfo) {
+    const previousBytes = writingByteSize(writing);
     const scenes = writing.scenes.map(item => item === scene ? { ...item, ...updates } : item);
-    checkWritingSize({ ...writing, scenes, worldInfo });
+    checkWritingSize({ ...writing, scenes, worldInfo }, previousBytes);
 }
 
 const lineFields = new Set(['kind', 'brief', 'scenes', 'activeSceneId', 'review', 'research', 'worldInfo']);
@@ -59,7 +78,7 @@ function snapshot(writing, { light = false } = {}) {
 }
 
 function throughScene(writing) {
-    const data = snapshot(writing);
+    const data = snapshot(writing, { light: true });
     const index = data.scenes.findIndex(scene => scene.id === data.activeSceneId);
     data.worldInfo = structuredClone(sceneClock(writing));
     data.scenes.length = index + 1;
@@ -98,7 +117,8 @@ export function editTimeline(writing, { action, name, selected, id, at, light = 
         timeline.checkpoints = checkpoints.filter(item => item.branchId !== selected);
         return result;
     }
-    if (['checkpoint', 'restore', 'fork'].includes(action)) checkWritingSize(writing);
+    const previousBytes = writingByteSize(writing);
+    if (['checkpoint', 'restore', 'fork'].includes(action)) checkWritingSize(writing, previousBytes);
     if (action === 'rename') {
         if (!name) throw new Error('请填写当前线名称。');
         timeline.name = name;
@@ -119,6 +139,6 @@ export function editTimeline(writing, { action, name, selected, id, at, light = 
         for (const key of lineFields) delete result[key];
         Object.assign(result, data);
     }
-    checkWritingSize(result);
+    checkWritingSize(result, previousBytes);
     return result;
 }

@@ -1,4 +1,5 @@
 import { writingKinds } from '../actions/writing.js';
+import { writingSizeStatus } from '../actions/writing-timeline.js';
 import { getEffectiveConnection } from '../core/connection-labels.js';
 import { escapeHtml, formatDate, formatNumber, normalizeText } from '../core/utils.js';
 import { renderWorkflow } from './writing-workflow.js';
@@ -176,6 +177,46 @@ export function renderScenes({ scenes, activeSceneId }) {
     }).join('');
 }
 
+const sizeWarningTimers = new WeakMap();
+
+export function writingSizeWarningInfo(writing) {
+    const status = writingSizeStatus(writing);
+    if (!status.warn) return { hidden: true, overLimit: false, text: '' };
+    const size = status.mib.toFixed(1);
+    return {
+        hidden: false,
+        overLimit: status.overLimit,
+        text: status.overLimit
+            ? `当前作品体积 ${size} MiB（已超 16 MiB 上限，仅支持删减瘦身后保存）。`
+            : `当前作品体积 ${size} MiB（接近 16 MiB 上限，建议清理旧版本或使用轻分支）。`,
+    };
+}
+
+export function syncWritingSizeWarning(banner, writing, { defer = false } = {}) {
+    if (!banner) return;
+    const prev = sizeWarningTimers.get(banner);
+    if (prev !== undefined) {
+        clearTimeout(prev);
+        sizeWarningTimers.delete(banner);
+    }
+    const apply = () => {
+        const info = writingSizeWarningInfo(writing);
+        banner.hidden = info.hidden;
+        banner.classList?.toggle?.('is-over-limit', info.overLimit);
+        banner.textContent = info.text;
+    };
+    if (defer) {
+        const timer = setTimeout(() => {
+            sizeWarningTimers.delete(banner);
+            apply();
+        }, 250);
+        timer?.unref?.();
+        sizeWarningTimers.set(banner, timer);
+    } else {
+        apply();
+    }
+}
+
 export function renderEditor(work, notices) {
     const agent = `/modern/?view=agent&amp;cid=${encodeURIComponent(work.id)}`;
     return `
@@ -201,6 +242,7 @@ export function renderEditor(work, notices) {
             </div>
         </header>
         <div data-writing-feedback role="status"></div>
+        <div class="writing-size-warning" data-writing-size-warning role="status" hidden></div>
         <div class="writing-run">
             <div role="status" data-writing-progress></div>
             <div data-writing-budget hidden>上下文预算不足，部分资料未发送。

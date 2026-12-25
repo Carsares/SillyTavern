@@ -1,3 +1,4 @@
+import { isMemoryStale } from '../../shared/conversation/writing-memory.js';
 import { normalizeText } from '../core/utils.js';
 
 export const factCategories = new Map([
@@ -82,7 +83,7 @@ export function progressEntries({ scenes }, { query = '', category = '' } = {}) 
         if (memory?.text) {
             entries.push({
                 ...entry, key: `${index}:memory`, label: '场景记忆', category: 'event', text: memory.text,
-                visibleTo: memory.visibleTo, stale: memory.sourceText !== scene.text,
+                visibleTo: memory.visibleTo, stale: isMemoryStale(memory, scene.text),
             });
         }
         return entries;

@@ -326,6 +326,69 @@ function selectJsonCandidate(found, { preferLast, match }) {
 }
 
 /**
+ * Strictly linear O(n) single-fence unwrapper for `allowPreamble: false`.
+ * @param {string} cleaned
+ * @returns {string}
+ */
+function unwrapStrictFence(cleaned) {
+    if (!cleaned.startsWith('```') || !cleaned.endsWith('```') || cleaned.length < 6) {
+        return cleaned;
+    }
+    let i = 3;
+    if (cleaned.slice(i, i + 4).toLowerCase() === 'json') i += 4;
+    while (i < cleaned.length && (cleaned[i] === ' ' || cleaned[i] === '\t')) i++;
+    if (cleaned[i] === '\r') i++;
+    if (cleaned[i] !== '\n') return cleaned;
+    i++;
+    let end = cleaned.length - 3;
+    while (end > i && (cleaned[end - 1] === ' ' || cleaned[end - 1] === '\t')) end--;
+    if (end <= i || cleaned[end - 1] !== '\n') return cleaned;
+    end--;
+    if (end > i && cleaned[end - 1] === '\r') end--;
+    return cleaned.slice(i, end);
+}
+
+/**
+ * Strictly linear O(n) fenced code-block extractor using `indexOf('```')`.
+ * Zero regex backtracking even on unclosed fences with tens of thousands of spaces.
+ * @param {string} cleaned
+ * @returns {Array<{ start: number, end: number, isJson: boolean, body: string }>}
+ */
+function extractFencedBlocks(cleaned) {
+    const blocks = [];
+    const len = cleaned.length;
+    let pos = 0;
+    while (pos < len) {
+        const open = cleaned.indexOf('```', pos);
+        if (open === -1) break;
+        let i = open + 3;
+        const tagStart = i;
+        while (i < len) {
+            const ch = cleaned[i];
+            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '{' || ch === '}' || ch === '[') break;
+            if (ch === '`' && cleaned.startsWith('```', i)) break;
+            i++;
+        }
+        const tag = cleaned.slice(tagStart, i);
+        const isJson = tag.toLowerCase() === 'json';
+        while (i < len && (cleaned[i] === ' ' || cleaned[i] === '\t')) i++;
+        if (i < len && cleaned[i] === '\r') i++;
+        if (i < len && cleaned[i] === '\n') i++;
+
+        const close = cleaned.indexOf('```', i);
+        if (close === -1) break;
+        blocks.push({
+            start: open,
+            end: close + 3,
+            isJson,
+            body: cleaned.slice(i, close).trim(),
+        });
+        pos = close + 3;
+    }
+    return blocks;
+}
+
+/**
  * Strips leading `<think>...</think>`, prefers fenced JSON code blocks, then
  * extracts a balanced `{...}` object while rejecting duplicate object keys.
  *
@@ -346,8 +409,7 @@ export function extractSingleJsonObject(raw, {
     if (!cleaned) throw makeError('invalid-json', '模型返回为空。');
 
     if (!allowPreamble) {
-        const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```$/i.exec(cleaned);
-        const candidate = (fenced ? fenced[1] : cleaned).trim();
+        const candidate = unwrapStrictFence(cleaned).trim();
         if (!candidate.startsWith('{') || !candidate.endsWith('}')) {
             throw makeError('invalid-json', '模型返回的不是单个 JSON 对象。');
         }
@@ -361,17 +423,7 @@ export function extractSingleJsonObject(raw, {
     }
 
     // 1. Prefer fenced code blocks (preferring ```json blocks when present).
-    const fencedBlocks = [];
-    const fenceRe = /```(json)?[ \t]*(?:\r?\n)?([\s\S]*?)[ \t]*```/gi;
-    let fenceMatch;
-    while ((fenceMatch = fenceRe.exec(cleaned)) !== null) {
-        fencedBlocks.push({
-            start: fenceMatch.index,
-            end: fenceMatch.index + fenceMatch[0].length,
-            isJson: Boolean(fenceMatch[1]),
-            body: fenceMatch[2].trim(),
-        });
-    }
+    const fencedBlocks = extractFencedBlocks(cleaned);
 
     if (!preferLast) {
         const orderedFences = [

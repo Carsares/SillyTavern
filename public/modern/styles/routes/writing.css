@@ -1979,3 +1979,46 @@ html:has(.writing-editor) {
         align-items: center;
     }
 }
+
+.writing-size-warning {
+    margin: 8px 0;
+    padding: 8px 12px;
+    border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--border));
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+    color: var(--writing-warning-text, #92400e);
+    font-size: 13px;
+    font-weight: 600;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-size-warning.is-over-limit {
+    border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+    border-left-color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+    color: var(--danger);
+}
+
+[data-theme="dark"] .writing-size-warning {
+    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--warning) 58%, var(--border));
+}
+
+[data-theme="dark"] .writing-size-warning.is-over-limit {
+    background: color-mix(in srgb, var(--danger) 18%, var(--surface));
+    border-color: color-mix(in srgb, var(--danger) 62%, var(--border));
+}
+
+.writing-fact-retired {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    vertical-align: middle;
+}

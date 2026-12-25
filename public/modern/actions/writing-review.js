@@ -1,4 +1,5 @@
 import { extractSingleJsonObject, stripThinking } from '../../shared/conversation/writing-json.js';
+import { isMemoryStale } from '../../shared/conversation/writing-memory.js';
 import { reviewersError, runReviewPanel } from '../../shared/conversation/writing-panel.js';
 import { validTaste } from '../../shared/conversation/writing-taste.js';
 import { countVoiceChars } from '../../shared/conversation/writing-voice.js';
@@ -65,9 +66,11 @@ function checkSettings(value) {
     if (reviewers?.length && settings.instructions.length > 16000) throw new Error('审稿要求与步骤指令合计不能超过 16000 字。');
 }
 
-export function readJson(raw) {
+const isReviewReport = obj => typeof obj.status === 'string' && Array.isArray(obj.issues);
+
+export function readJson(raw, { match } = {}) {
     try {
-        return extractSingleJsonObject(raw, { allowPreamble: true, preferLast: true });
+        return extractSingleJsonObject(raw, { allowPreamble: true, preferLast: true, match });
     } catch (error) {
         if (error?.code === 'duplicate-key') {
             throw new Error('模型返回的 JSON 字段缺失、重复或多余。');
@@ -118,7 +121,7 @@ export function locate(text, issue) {
 export function readTaste(raw, text) {
     let parsed;
     try {
-        parsed = readJson(raw);
+        parsed = readJson(raw, { match: isReviewReport });
     } catch {
         return { items: [], dropped: 0 };
     }
@@ -161,7 +164,7 @@ export function buildReviewBasis(work, { instructions, checks, reviewers = undef
     const { research, timeline, scenes, activeSceneId, taste } = work.writing;
     const index = scenes.findIndex(scene => scene.id === activeSceneId);
     const history = scenes.slice(0, index + 1).map(({ id, text, progress, memory }) =>
-        [id, progress, memory?.text, memory?.visibleTo, memory?.sourceText === text]);
+        [id, progress, memory?.text, memory?.visibleTo, Boolean(memory && !isMemoryStale(memory, text))]);
     const others = reviewers?.map(({ connectionId, ...item }) => item);
     if (!usesTaste) {
         return JSON.stringify({ instructions, checks, reviewers: others, research, branch: timeline?.id, history });
@@ -171,7 +174,7 @@ export function buildReviewBasis(work, { instructions, checks, reviewers = undef
 }
 
 function readReport(raw, text) {
-    const report = readJson(raw);
+    const report = readJson(raw, { match: isReviewReport });
     if (typeof report.status !== 'string' || !['pass', 'fail', 'uncertain'].includes(report.status)
         || !Array.isArray(report.issues) || (report.status === 'pass') !== (report.issues.length === 0)) {
         throw new Error('审稿报告格式无效，请检查状态和问题列表。');

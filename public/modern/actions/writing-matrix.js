@@ -1,4 +1,5 @@
 import { extractSingleJsonObject } from '../../shared/conversation/writing-json.js';
+import { isMemoryStale } from '../../shared/conversation/writing-memory.js';
 import { THREAD_STATES } from '../../shared/conversation/writing-voice.js';
 import { sceneLabel } from './writing-ledger.js';
 
@@ -281,7 +282,7 @@ export function buildKnowledgeMatrix(writing, actors = []) {
                 }
             }
         }
-        if (memory.sourceText !== scene.text) {
+        if (isMemoryStale(memory, scene.text)) {
             staleMemories.push({
                 sceneId: scene.id,
                 sceneIndex,
@@ -378,6 +379,7 @@ export function buildKnowledgeMatrix(writing, actors = []) {
                     url: typeof fact.url === 'string' ? fact.url : '',
                     fromSceneId: typeof fact.fromSceneId === 'string' ? fact.fromSceneId : '',
                     overrides: typeof fact.overrides === 'string' ? fact.overrides : '',
+                    ...(fact.retired === true ? { retired: true } : {}),
                     conflict,
                     ...(conflict
                         ? {
@@ -613,7 +615,7 @@ export function runDeterministicContinuityAudit(writing, actors = []) {
     for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
         const scene = scenes[sceneIndex];
         const memory = scene.memory;
-        if (memory && typeof memory.text === 'string' && memory.text && memory.sourceText !== scene.text) {
+        if (memory && typeof memory.text === 'string' && memory.text && isMemoryStale(memory, scene.text)) {
             pushFinding({
                 id: `stale_memory:${scene.id}`,
                 type: 'stale_memory',

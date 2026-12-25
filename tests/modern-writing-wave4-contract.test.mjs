@@ -17,7 +17,7 @@ import encodePng from '../src/png/encode.js';
 const { countVoiceChars, isEmptyVoice, isLegacyChapterTitle, isLegacyThread, isLegacyVoice, portableVoice,
     validChapterTitle, validThread, validVoice, voiceError } = contract;
 const at = '2026-01-01T00:00:00Z';
-const LIMIT = 15 * 1024 * 1024;
+const LIMIT = 16 * 1024 * 1024;
 const members = new Set(['a', 'b']);
 const cast = [...members].map(id => ({ id }));
 const voiceOf = (patch = {}) => ({ anchor: { text: '雾先到，人后到。', public: false }, quirks: [{ actorId: 'a', text: '句尾爱带「罢」。' }], allow: ['罢了'], ...patch });
@@ -236,7 +236,7 @@ test('轻快照只在副本中去掉版本，新旧检查点都能恢复', () =>
     }
 });
 
-test('12 条线和 24 个检查点封顶，15 MiB 按 UTF-8 精确到字节，失败不动原稿', () => {
+test('12 条线和 24 个检查点封顶，16 MiB 按 UTF-8 精确到字节，失败不动原稿', () => {
     let full = writingOf();
     for (let i = 0; i < 24; i++) full = editTimeline(full, { action: 'checkpoint', id: 'p' + i, name: '存档', at, light: i % 2 === 0 });
     for (let i = 0; i < 11; i++) full = editTimeline(full, { action: 'fork', id: 'b' + i, name: '支线', at });
@@ -260,10 +260,10 @@ test('12 条线和 24 个检查点封顶，15 MiB 按 UTF-8 精确到字节，�
         assert.equal(bytes(editTimeline(base, edit)), LIMIT);
         base.pad += 'x';
         const before = structuredClone(base);
-        assert.throws(() => editTimeline(base, edit), /15 MiB/);
+        assert.throws(() => editTimeline(base, edit), /16 MiB/);
         assert.deepEqual(base, before);
     }
-    assert.throws(() => editTimeline(writing, { ...checkpoint, light: false }), /15 MiB/);
+    assert.throws(() => editTimeline(writing, { ...checkpoint, light: false }), /16 MiB/);
 });
 
 const header = Buffer.alloc(13);

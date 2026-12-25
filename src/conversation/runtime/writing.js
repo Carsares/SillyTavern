@@ -1,6 +1,7 @@
 import { assertValidConnection, resolveWritingConnection } from '../../../public/shared/conversation/writing-tiers.js';
 import { isLegacyVoice, VOICE_QUIRKS_MAX_INJECT_CHARS } from '../../../public/shared/conversation/writing-voice.js';
 import { validTaste } from '../../../public/shared/conversation/writing-taste.js';
+import { isMemoryStale } from '../../../public/shared/conversation/writing-memory.js';
 import { expandMacros } from '../../../public/shared/conversation/macros/index.js';
 import {
     STARTER_RESOURCE_CONFLICT_MESSAGE,
@@ -155,42 +156,63 @@ function castText(characters, actor, research, publicOnly) {
     }).join('\n\n');
 }
 
+export const PROGRESS_FIELD_MAX_CHARS = 800;
+const MEMORY_BLOCK_MAX_CHARS = 2000;
+
+function isColdFact(fact, kind) {
+    if (fact.retired === true) return true;
+    if (kind !== 'review' && (fact.thread?.state === 'resolved' || fact.thread?.state === 'abandoned')) return true;
+    return false;
+}
+
 function researchText({ research, scenes, activeSceneId }, characters, actor, kind) {
     const order = new Map(scenes.map((scene, index) => [scene.id, index]));
     const current = order.get(activeSceneId);
     const publicOnly = !actor && Boolean(research?.strict) && ['rewrite', 'plan'].includes(kind);
-    // Filter before resolving overrides. A later or private adaptation cannot
-    // even suppress the original for a character who has not learned it.
-    const facts = research.facts.filter(fact =>
+    // 1. Filter by scene order, pending gate, and visibility permission first.
+    const permittedFacts = research.facts.filter(fact =>
         (!fact.fromSceneId || order.get(fact.fromSceneId) <= current)
         && (fact.kind !== 'pending' || !actor && kind === 'review')
         && (actor ? fact.visibleTo === null || fact.visibleTo.includes(actor.id)
             : !publicOnly || fact.visibleTo === null));
-    const overridden = new Set(facts.map(fact => fact.overrides).filter(Boolean));
+    // 2. Compute overridden canons from ALL permittedFacts BEFORE cold/hot filtering
+    // so retiring or resolving an adaptation NEVER resurrects its overridden canon.
+    const overridden = new Set(permittedFacts.map(fact => fact.overrides).filter(Boolean));
+    // 3. Filter out cold facts (retired across all tasks; resolved/abandoned threads in creative tasks).
+    const hotFacts = permittedFacts.filter(fact => !isColdFact(fact, kind));
     if (actor) {
         // Titles, citations and internal IDs can themselves reveal an identity.
         return ['只按当前视点已知的事实行动，未经告知不得推断其他人物的真实身份。',
-            ...facts.filter(fact => !overridden.has(fact.id)).map(fact => `【${FACT_LABELS[fact.kind]}】${fact.text}`)].join('\n');
+            ...hotFacts.filter(fact => !overridden.has(fact.id)).map(fact => `【${FACT_LABELS[fact.kind]}】${fact.text}`)].join('\n');
     }
     if (publicOnly) {
-        const visible = facts.filter(fact => !overridden.has(fact.id));
+        const visible = hotFacts.filter(fact => !overridden.has(fact.id));
         return visible.length
             ? ['仅参考以下公开事实，不要推断或泄露未公开的幕后秘密。',
                 ...visible.map(fact => `【${FACT_LABELS[fact.kind]}】${fact.text}`)].join('\n')
             : '';
     }
 
+    // In narrator/review mode, drop a canon whose overriding adaptation(s) are all cold
+    // so retiring/resolving an adaptation never resurrects its overridden canon here either.
+    const hotOverridden = new Set(hotFacts.map(fact => fact.overrides).filter(Boolean));
+    const displayFacts = hotFacts.filter(fact => !overridden.has(fact.id) || hotOverridden.has(fact.id));
+
     const names = new Map(characters.map((card, index) => [card.id, `人物${index + 1}（${card.name}）`]));
-    const numbers = new Map(facts.map((fact, index) => [fact.id, index + 1]));
+    const numbers = new Map(displayFacts.map((fact, index) => [fact.id, index + 1]));
     const lines = [`当前为第${current + 1}场。请按知情范围和首次知情场景区分叙述者与人物所知。来源和引文仅供考据。`,
         '使用公开称呼，除非人物已获知真名。作者改编优先于原作，未获知改编的人物仍按其可见的原作行动。'];
-    for (const fact of facts) {
+    for (const fact of displayFacts) {
         const { id, text, fromSceneId, visibleTo, source, quote, url } = fact;
         const index = order.get(fromSceneId);
         const since = fromSceneId ? `第${index + 1}场「${scenes[index].title.slice(0, 256)}」起` : '全程';
         const scope = visibleTo === null ? '公开' : visibleTo.map(id => names.get(id)).join('、') || '仅作者和叙述者';
-        const target = numbers.get(fact.overrides);
-        const status = overridden.has(id) ? '（仅在改编适用范围内被覆盖）' : target ? `（覆盖原作第${target}条）` : '';
+        const target = fact.overrides ? numbers.get(fact.overrides) : undefined;
+        const status = overridden.has(id)
+            ? '（仅在改编适用范围内被覆盖）'
+            : fact.overrides
+                ? (target ? `（覆盖原作第${target}条）` : '（覆盖已归档原作设定）')
+                : '';
         lines.push([`第${numbers.get(id)}条【${FACT_LABELS[fact.kind]}】${status}${text}`, `知情范围：${scope}。首次知情：${since}。`,
             source && `来源：${source}`, quote && `引文：${quote}`, url && `网址：${url}`].filter(Boolean).join('\n'));
     }
@@ -204,36 +226,57 @@ export function memoryBlocks(scenes, current, characters, actor, block, { public
     let remaining = 6000;
     for (let index = current - 1; index >= 0; index--) {
         const { memory, progress, text } = scenes[index];
-        const lines = [];
+        const progressLines = [];
+        const memoryLines = [];
         let clipped = false;
         if (!actor && !publicOnly && index === current - 1 && progress) {
             const { location, relationships, notes } = progress;
-            clipped = [location, relationships, notes].some(value => value.length > 300);
-            if (location) lines.push('地点与时间：' + location.slice(0, 300));
-            if (relationships) lines.push('人物关系：' + relationships.slice(0, 300));
-            if (notes) lines.push('物件与备注：' + notes.slice(0, 300));
-            if (lines.length) lines.unshift('作者状态（仅供叙述和审修）');
+            for (const [label, value] of [
+                ['地点与时间：', location],
+                ['人物关系：', relationships],
+                ['物件与备注：', notes],
+            ]) {
+                if (!value) continue;
+                const chars = Array.from(value);
+                if (chars.length > PROGRESS_FIELD_MAX_CHARS) {
+                    clipped = true;
+                    progressLines.push(label + sliceCodePoints(value, PROGRESS_FIELD_MAX_CHARS));
+                } else {
+                    progressLines.push(label + value);
+                }
+            }
+            if (progressLines.length) progressLines.unshift('作者状态（仅供叙述和审修）');
         }
-        if (memory && memory.sourceText !== text) stats.stale++;
+        if (memory && isMemoryStale(memory, text)) stats.stale++;
         else if (memory && memory.visibleTo !== null && (actor ? !memory.visibleTo.includes(actor.id) : publicOnly)) stats.permissionFiltered++;
         else if (memory) {
             if (!actor && !publicOnly) {
                 const scope = memory.visibleTo === null ? '公开' : memory.visibleTo.map(id => names.get(id)).join('、') || '仅作者和叙述者';
-                lines.push('记忆知情范围：' + scope);
+                memoryLines.push('记忆知情范围：' + scope);
             }
-            lines.push(memory.text);
+            const memChars = Array.from(memory.text);
+            if (memChars.length > MEMORY_BLOCK_MAX_CHARS) {
+                clipped = true;
+                memoryLines.push(sliceCodePoints(memory.text, MEMORY_BLOCK_MAX_CHARS));
+            } else {
+                memoryLines.push(memory.text);
+            }
         }
-        if (!lines.length) continue;
+        if (!progressLines.length && !memoryLines.length) continue;
         if (blocks.length >= 8 || !remaining) {
             stats.capDropped++;
             continue;
         }
-        const full = [`第${index + 1}场记忆`, ...lines].join('\n');
-        const content = full.slice(0, Math.min(remaining, 2000));
-        blocks.push({ ...block, id: 'writing:memory:' + index, priority: -blocks.length, required: false, content, clipped: clipped || content.length < full.length });
+        const hasProgress = progressLines.length > 0;
+        const full = [`第${index + 1}场记忆`, ...progressLines, ...memoryLines].join('\n');
+        const cap = hasProgress ? remaining : Math.min(remaining, MEMORY_BLOCK_MAX_CHARS);
+        const fullChars = Array.from(full);
+        const content = fullChars.length > cap ? fullChars.slice(0, cap).join('') : full;
+        const wasClipped = clipped || content.length < full.length;
+        blocks.push({ ...block, id: 'writing:memory:' + index, priority: -blocks.length, required: false, content, clipped: wasClipped });
         stats.included++;
-        if (clipped || content.length < full.length) stats.clipped++;
-        remaining -= content.length;
+        if (wasClipped) stats.clipped++;
+        remaining = Math.max(0, remaining - Array.from(content).length);
     }
     return { blocks, stats };
 }

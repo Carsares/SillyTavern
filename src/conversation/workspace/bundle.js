@@ -9,7 +9,7 @@ import { check, checkWriting, checkWritingTitle, object, writingCharacters } fro
 
 const MAX_BYTES = WRITING_MAX_BYTES;
 const safeId = id => typeof id === 'string' && id.trim() && !['__proto__', 'prototype', 'constructor'].includes(id);
-const factFields = ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at', 'fromSceneId', 'visibleTo', 'overrides', 'thread'];
+const factFields = ['id', 'kind', 'category', 'text', 'source', 'quote', 'url', 'at', 'fromSceneId', 'visibleTo', 'overrides', 'thread', 'retired'];
 const sceneFields = ['id', 'title', 'text', 'worldInfo', 'progress', 'memory', 'versions', 'publicProjections', 'chapterTitle'];
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -220,6 +220,7 @@ function portableScene(scene) {
 
 function portableFact(fact) {
     const data = pick(fact, factFields);
+    if (data.retired !== true) delete data.retired;
     if (data.thread) data.thread = pick(data.thread, ['state', 'resolvedSceneId']);
     return data;
 }
