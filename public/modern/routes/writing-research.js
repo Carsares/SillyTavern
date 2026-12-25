@@ -120,6 +120,12 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const entries = progressEntries(work.writing, filter);
         part('progress-count').textContent = `场景进展汇总 · ${entries.length}`;
         part('progress').innerHTML = renderProgress(entries, actors);
+        const unresolvedBtn = find('[data-research-unresolved]');
+        if (unresolvedBtn) {
+            const active = filter.state === 'unresolved';
+            unresolvedBtn.setAttribute?.('aria-pressed', String(active));
+            unresolvedBtn.classList?.toggle?.('is-active', active);
+        }
         button('undo').hidden = !undoable();
     }
 
@@ -600,7 +606,13 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const item = facts().find(fact => fact.id === id);
         if (action === 'retry') return loadCharacters();
         if (action === 'locate') return locate(id);
-        if (action === 'filter-reset') {
+        if (action === 'filter-unresolved') {
+            const stateSelect = field('filter-state');
+            if (stateSelect) {
+                stateSelect.value = stateSelect.value === 'unresolved' ? '' : 'unresolved';
+            }
+            showFacts();
+        } else if (action === 'filter-reset') {
             for (const name of ['query', 'category', 'state', 'access']) field(`filter-${name}`).value = '';
             showFacts();
         } else if (action === 'undo' || action === 'collect') {

@@ -1,3 +1,5 @@
+@import './writing-wave5b.css';
+
 .writing-workspace {
     container: writing / inline-size;
     --writing-warning-text: #92400e;
@@ -7,7 +9,9 @@
     overflow-wrap: anywhere;
 }
 
-[data-theme="dark"] .writing-workspace {
+[data-theme="dark"] @import './writing-wave5b.css';
+
+.writing-workspace {
     --writing-warning-text: #f5c26b;
 }
 

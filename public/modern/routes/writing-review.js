@@ -2,16 +2,19 @@ import { resolveWritingConnection } from '../../shared/conversation/writing-tier
 import { reviewersError } from '../../shared/conversation/writing-panel.js';
 import { validTaste } from '../../shared/conversation/writing-taste.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
-import { buildReviewBasis, newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { buildReviewBasis, buildReviewTaskContent, newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { toControl } from '../actions/writing-rewrite.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
 import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
+import { createHunkController } from '../components/writing-hunk.js';
 import {
-    renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderTasteReport, renderVersions, reviewModels,
+    renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderReviewSummaryStrip, renderTasteReport, renderVersions, reviewModels,
 } from '../components/writing-review.js';
 import { renderPanel, renderQuestions } from '../components/writing-review-panel.js';
 import { escapeHtml } from '../core/utils.js';
+import { revealInsertion } from './writing-editor-helpers.js';
 import { bindQuestions, carryQuestion, createReviewers, openReviewers, readReviewers } from './writing-review-panel.js';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -38,7 +41,7 @@ function readSettings({ review }) {
 
 // 一个作品同时只有一次审修。run 保存起审时的原文和资料，采纳前不接触草稿。
 // phase：running 调用中，unknown 结果未确认，ready 已结束（complete 表示流程走完）。
-export function createReview({ find, api, view, locked, replaceText, changed, stateChanged }) {
+export function createReview({ find, api, view, locked, replaceText, changed, stateChanged, budget = null }) {
     const part = name => find(`[data-review="${name}"]`);
     const field = name => find(`[data-review-field="${name}"]`);
     const button = action => find(`[data-review-action="${action}"]`);
@@ -49,6 +52,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     let selected = null;
     let comparing = false;
     let compared = null;
+    let summaryItems = [];
 
     const reviewers = createReviewers({
         find, view,
@@ -62,6 +66,21 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     // 多位审稿人意见不一或待确认，只能由作者决定下一步。
     const disputed = () => Boolean(run?.panel && run.report?.status === 'uncertain');
     const currentScene = () => work.writing.scenes.find(scene => scene.id === work.writing.activeSceneId);
+    const hunk = createHunkController({
+        scope: 'review',
+        find,
+        getCurrentScene: () => work ? currentScene() : null,
+        canApply: () => Boolean(work && !active() && revised() && run?.complete && (run.report?.status === 'pass' || disputed()) && !locked()),
+        onApply(text) {
+            replaceText(text, '逐块审修采纳前');
+            clear('已应用逐块采纳，原文已留版，请检查后保存作品。');
+        },
+        onUndo(text) {
+            replaceText(text, '撤销逐块采纳前');
+            notice = '已撤销本次逐块采纳，请检查后保存作品。';
+            refresh();
+        },
+    });
 
     function reviewContext() {
         const { title, writing } = work;
@@ -174,6 +193,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const item = find(`[data-panel-issue="${key}"]`);
             if (item) item.disabled = Boolean(stale || blocked || missingModel('repair', settings));
         }
+        hunk.syncUndoVisibility();
         refreshVersions(busy);
     }
 
@@ -200,6 +220,63 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         stateChanged();
     }
 
+    function updateSummaryStrip() {
+        const strip = find('[data-review-summary-strip]');
+        if (!strip) return;
+        const report = !active() && run?.report;
+        const items = [];
+        const seen = new Set();
+        const pushItem = (tag, quote, fallback = '') => {
+            const q = typeof quote === 'string' ? quote.trim() : '';
+            const preview = (q || fallback || '').replace(/\s+/g, ' ').slice(0, 64);
+            const key = `${tag}:${q}:${preview}`;
+            if (!preview || seen.has(key)) return;
+            seen.add(key);
+            items.push({ tag, quote: q, preview });
+        };
+        if (report && report.status !== 'pass') {
+            for (const issue of report.issues || []) {
+                pushItem(report.status === 'uncertain' ? '待确认' : '审稿问题', issue.quote, issue.evidence);
+            }
+        }
+        if (report && disputed() && Array.isArray(run.panel?.reports)) {
+            for (const r of run.panel.reports) {
+                for (const issue of r.issues || []) {
+                    pushItem(`分歧·${r.name || '审稿人'}`, issue.quote, issue.evidence);
+                }
+            }
+        }
+        if (report && Array.isArray(run.questions)) {
+            for (const q of run.questions) {
+                pushItem('待核实', q.quote, q.text);
+            }
+        }
+        summaryItems = items;
+        if (!items.length) {
+            strip.innerHTML = '';
+            strip.hidden = true;
+            return;
+        }
+        strip.hidden = false;
+        strip.innerHTML = renderReviewSummaryStrip(items);
+    }
+
+    function locateQuote(index) {
+        const item = summaryItems[index];
+        if (!item?.quote || !work || !run) return;
+        const scene = currentScene();
+        if (!scene || scene.id !== run.sceneId) return;
+        const pos = scene.text.indexOf(item.quote);
+        if (pos < 0) return;
+        const editor = find('[data-writing-field="text"]');
+        if (!editor) return;
+        const start = toControl(scene.text, pos);
+        const end = toControl(scene.text, pos + item.quote.length);
+        editor.focus({ preventScroll: false });
+        editor.setSelectionRange(start, end);
+        revealInsertion(editor);
+    }
+
     function showRun() {
         const report = !active() && run?.report;
         // 只允许替换唯一定位的原句。
@@ -219,6 +296,12 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             + tasteHtml
             : !active() && revised() ? '<p class="writing-director-hint is-warning">这份修订没有完成复检，仅供查看，不能采纳。</p>' : '';
         part('candidate').innerHTML = !active() && revised() ? renderCandidate(run.original, run.text) : '';
+        if (!active() && revised()) {
+            hunk.setCandidate({ sceneId: run.sceneId, originalText: run.original, proposedText: run.text });
+        } else {
+            hunk.clearCandidate();
+        }
+        updateSummaryStrip();
         showSteps();
     }
 
@@ -263,6 +346,8 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
         const current = run;
         run = null;
+        summaryItems = [];
+        hunk.resetAll();
         if (!current) return;
         current.stopping = true;
         current.task?.stop();
@@ -285,6 +370,29 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         return Object.assign(new Error('已停止审稿。'), { stopped: true });
     }
 
+    function previewSpec() {
+        if (!work) return null;
+        const scene = currentScene();
+        if (!scene) return null;
+        const settings = readSettings(work.writing);
+        const usesTaste = work.writing.taste?.enabled === true && validTaste(work.writing.taste);
+        const content = buildReviewTaskContent({
+            kind: 'review',
+            text: scene.text,
+            context: reviewContext(),
+            settings,
+            taste: usesTaste,
+        });
+        const connectionId = settings.models.review || '';
+        return {
+            kind: 'review',
+            sceneId: scene.id,
+            ...(connectionId ? { connectionId } : {}),
+            ...(usesTaste ? { taste: true } : {}),
+            content,
+        };
+    }
+
     // 每一步都重新核对依据。结果未确认时停在这里等作者检查，整个流程不会重来。
     async function generate(current, { kind, content, connectionId, taste }) {
         if (run !== current || current.stopping) throw stoppedError();
@@ -296,9 +404,10 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const step = { kind, state: 'running', turn };
         current.steps.push(step);
         if (!turn) current.label = kind === 'review' && previous ? '复检' : stepLabels[kind];
+        const attach = budget?.getTurnAttachment('review', { kind, content, connectionId, sceneId: current.sceneId, taste }) || {};
         const task = api.createTask(
             current.draft,
-            { kind, content, connectionId, sceneId: current.sceneId, ...(taste === true ? { taste: true } : {}) },
+            { kind, content, connectionId, sceneId: current.sceneId, ...(taste === true ? { taste: true } : {}), ...attach },
             current.frozen,
         );
         current.task = task;
@@ -326,12 +435,18 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                     // 接口错误先转成中文说明，审稿流程不认识 HTTP 状态。
                     if (problem.stopped || run !== current) throw stoppedError();
                     if (!problem.unresolved) {
+                        const parsed = writingProblem(problem);
+                        if (problem?.code === 'plan-fingerprint-mismatch' || parsed.code === 'plan-fingerprint-mismatch') {
+                            const mismatch = new Error(parsed.message, { cause: problem });
+                            mismatch.code = 'plan-fingerprint-mismatch';
+                            throw mismatch;
+                        }
                         const isTruncated = Boolean(task.truncated || task.turn?.finishReason === 'length');
                         if (kind === 'polish' && isTruncated && (task.turn?.error?.code === 'writing-truncated'
                             || problem.message === '达到输出上限，正文被截断且没有可恢复的文字。')) {
                             throw new Error(POLISH_EMPTY_TRUNCATION_MESSAGE, { cause: problem });
                         }
-                        throw new Error(writingProblem(problem).message, { cause: problem });
+                        throw new Error(parsed.message, { cause: problem });
                     }
                     current.phase = 'unknown';
                     showError(`${writingProblem(problem).message} 本次结果尚未确认，请点「检查状态」，不会重复生成。`);
@@ -419,7 +534,10 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             const stopped = problem.stopped || current.stopping;
             const step = current.steps.at(-1);
             if (step && !problem.outdated && (!stopped || step.state === 'running')) step.state = stopped ? 'stopped' : 'failed';
-            if (stopped) notice = '已停止，原稿没有改动。';
+            if (problem?.code === 'plan-fingerprint-mismatch') {
+                showError(problem.message);
+                void budget?.handleDriftMismatch('review');
+            } else if (stopped) notice = '已停止，原稿没有改动。';
             else showError(`${writingProblem(problem).message} 原稿没有改动。`);
         } finally {
             if (run === current) {
@@ -495,6 +613,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         else if (action === 'add-reviewer' && !active()) reviewers.add();
         else if (action === 'remove-reviewer' && !active()) reviewers.remove(Number(target.dataset.reviewerIndex));
         else if (action === 'research') showError(carryQuestion(find, run?.questions[target.dataset.questionIndex]?.text));
+        else if (action === 'locate-quote') locateQuote(Number(target.dataset.quoteIndex));
         else if (action === 'stop') stop();
         else if (action === 'resume') resume();
         else if (action === 'discard' && !active()) clear(disputed() ? '已保留原稿，正文没有改动。' : revised() ? '已放弃修订，正文没有改动。' : '');
@@ -544,7 +663,9 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     }
 
     return {
-        setWork, refresh, showSettings, showConnections, showVersions, handleAction, handleField, dispose,
+        setWork, refresh, showSettings, showConnections, showVersions, handleAction, handleField, dispose, previewSpec,
+        handleHunkClick: event => hunk.handleClick(event),
+        handleHunkKeydown: event => hunk.handleKeydown(event),
         /** 正在等待模型。此时服务器不接受保存，也不能切换场景。 */
         get generating() { return run?.phase === 'running'; },
         get active() { return active(); },

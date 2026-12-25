@@ -158,10 +158,15 @@ export function renderNewWork(work, { pageHead }) {
 
 export function renderScenes({ scenes, activeSceneId }) {
     const renderSceneButton = (scene, index) => `
-        <button type="button" data-writing-scene="${escapeHtml(scene.id)}" aria-current="${activeSceneId === scene.id}" class="resource-row">
-            <span>${index + 1}</span>
-            <strong>${escapeHtml(scene.title || '未命名场景')}</strong>
-        </button>`;
+        <div class="writing-scene-row">
+            <button type="button" data-writing-scene="${escapeHtml(scene.id)}" aria-current="${activeSceneId === scene.id}" class="resource-row">
+                <span>${index + 1}</span>
+                <strong>${escapeHtml(scene.title || '未命名场景')}</strong>
+            </button>
+            <button type="button" class="writing-scene-peek-btn" data-peek-open="${escapeHtml(scene.id)}" title="只读对照" aria-label="只读对照第 ${index + 1} 场">
+                <i class="fa-solid fa-eye" aria-hidden="true"></i>
+            </button>
+        </div>`;
     const { hasChapters, groups } = groupScenesByChapter(scenes);
     if (!hasChapters) {
         return scenes.map((scene, index) => renderSceneButton(scene, index)).join('');
@@ -257,9 +262,12 @@ export function renderEditor(work, notices) {
             <section class="panel writing-toc">
                 <div class="panel-header">
                     <h2 class="panel-title">场景</h2>
-                    <button type="button" class="secondary-button compact-button" data-writing-action="add-scene">
-                        <i class="fa-solid fa-plus" aria-hidden="true"></i> 新增场景
-                    </button>
+                    <div class="writing-toc-actions">
+                        <button type="button" class="secondary-button compact-button" data-writing-cmdk-open title="快速跳转场景（⌘K / Ctrl+K）" aria-label="快速跳转场景">⌘K</button>
+                        <button type="button" class="secondary-button compact-button" data-writing-action="add-scene">
+                            <i class="fa-solid fa-plus" aria-hidden="true"></i> 新增场景
+                        </button>
+                    </div>
                 </div>
                 <label class="writing-check writing-toc-carry"><input type="checkbox" data-writing-field="carryProgress"><span>承接上一场状态</span></label>
                 <div class="writing-scenes" data-writing-scenes></div>
@@ -270,8 +278,10 @@ export function renderEditor(work, notices) {
                     <input class="text-input writing-chapter-input" type="text" data-writing-field="chapterTitle" aria-label="章标题（可选）" placeholder="章标题（章首可选）" maxlength="128">
                     <span class="writing-muted" data-writing-length></span>
                 </div>
+                <div data-writing-ghost-peek-slot hidden></div>
                 <textarea data-writing-field="text" aria-label="场景正文" placeholder="在这里写下这个场景…" spellcheck="false"></textarea>
             </section>
+            <div class="writing-peek-host" data-writing-peek-host hidden></div>
             <aside class="panel writing-settings" aria-label="创作工具">
                 <div class="segmented-control writing-tabs" role="tablist" aria-label="创作工具">
                     <button type="button" class="active" role="tab" id="writing-tab-sources" data-writing-tab="sources" aria-controls="writing-panel-sources" aria-selected="true">资料</button>
@@ -328,8 +338,18 @@ export function renderEditor(work, notices) {
                 <div role="tabpanel" id="writing-panel-workflow" aria-labelledby="writing-tab-workflow" hidden>${renderWorkflow()}</div>
                 <div role="tabpanel" id="writing-panel-research" aria-labelledby="writing-tab-research" hidden><div class="writing-carry-banner" data-writing-carry-research role="status" hidden></div>${renderResearch()}</div>
                 <div role="tabpanel" id="writing-panel-timeline" aria-labelledby="writing-tab-timeline" hidden></div>
+                <div class="writing-mobile-drawer-head" data-wave5b-tools-drawer-head hidden>
+                    <div class="writing-drawer-handle" aria-hidden="true"></div>
+                    <div class="writing-mobile-drawer-bar">
+                        <strong>创作工具</strong>
+                        <button type="button" class="secondary-button compact-button" data-wave5b-action="close-tools" aria-label="关闭创作工具抽屉">关闭</button>
+                    </div>
+                </div>
             </aside>
-        </div>`;
+        </div>
+        <div class="writing-wave5b-backdrop" data-wave5b-backdrop="tools" hidden></div>
+        <div data-wave5b-budget-host hidden></div>
+        <div data-wave5b-cmdk-host hidden></div>`;
 }
 
 export function renderConflict(remote, rebound = false) {

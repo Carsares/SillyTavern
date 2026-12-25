@@ -1,0 +1,937 @@
+/* Wave 5B Modular UI Styles: 5B-1 Fuel Bar & Preview Drawer, 5B-2 Hunk Adjudication, 5B-3 Ghost Peek / Peek Pane / Cmd+K / Review Summary, 5B-4 Mobile Bottom Drawer */
+
+/* Shared Overlay Backdrop & Drawer Handle */
+.writing-wave5b-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 48;
+    background: rgb(15 23 42 / 46%);
+    backdrop-filter: blur(2px);
+}
+
+[data-theme="dark"] .writing-wave5b-backdrop {
+    background: rgb(0 0 0 / 62%);
+}
+
+.writing-drawer-handle {
+    display: none;
+    width: 38px;
+    height: 4px;
+    margin: 6px auto 2px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    flex: none;
+}
+
+/* 5B-1: 24px Compact Fuel Bar */
+.writing-fuel-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-fuel-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    min-height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-muted);
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 24px;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color .15s ease, background-color .15s ease;
+}
+
+.writing-fuel-bar:hover {
+    border-color: var(--accent);
+    color: var(--text);
+}
+
+.writing-fuel-bar.is-warning {
+    border-color: color-mix(in srgb, var(--warning) 62%, var(--border));
+    background: color-mix(in srgb, var(--warning) 11%, var(--surface));
+    color: var(--writing-warning-text, #92400e);
+    font-weight: 600;
+}
+
+[data-theme="dark"] .writing-fuel-bar.is-warning {
+    background: color-mix(in srgb, var(--warning) 18%, var(--surface));
+    border-color: color-mix(in srgb, var(--warning) 65%, var(--border));
+    color: #f5c26b;
+}
+
+.writing-fuel-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.writing-fuel-gauge {
+    flex: none;
+    width: 56px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-strong);
+    overflow: hidden;
+}
+
+.writing-fuel-gauge.is-large {
+    width: 100%;
+    height: 8px;
+}
+
+.writing-fuel-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width .2s ease;
+}
+
+.writing-fuel-bar.is-warning .writing-fuel-fill,
+.writing-fuel-fill.is-warning {
+    background: var(--warning);
+}
+
+.writing-budget-drift,
+.writing-budget-notice {
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--warning) 58%, var(--border));
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+    color: var(--writing-warning-text, #92400e);
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-theme="dark"] .writing-budget-drift,
+[data-theme="dark"] .writing-budget-notice {
+    background: color-mix(in srgb, var(--warning) 18%, var(--surface));
+    color: #f5c26b;
+}
+
+/* 5B-1: Pre-Send Context Preview Drawer (Desktop Right Slide-Over, Mobile Bottom Sheet) */
+.writing-budget-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 52;
+    display: flex;
+    flex-direction: column;
+    width: min(460px, 94vw);
+    max-width: 100vw;
+    background: var(--surface);
+    color: var(--text);
+    border-left: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+}
+
+.writing-budget-drawer-head,
+.writing-budget-drawer-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+}
+
+.writing-budget-drawer-head h2 {
+    margin: 0;
+    font-size: 16px;
+}
+
+.writing-budget-drawer-foot {
+    border-bottom: 0;
+    border-top: 1px solid var(--border);
+    justify-content: flex-end;
+    flex-wrap: wrap;
+}
+
+.writing-budget-drawer-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 16px;
+    display: grid;
+    align-content: start;
+    gap: 14px;
+}
+
+.writing-budget-summary {
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+}
+
+.writing-budget-summary.is-warning {
+    border-color: color-mix(in srgb, var(--warning) 60%, var(--border));
+    background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
+
+[data-theme="dark"] .writing-budget-summary.is-warning {
+    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
+}
+
+.writing-budget-summary-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.writing-budget-omitted {
+    margin: 0;
+    font-size: 12px;
+    color: var(--writing-warning-text, #92400e);
+    font-weight: 600;
+}
+
+[data-theme="dark"] .writing-budget-omitted {
+    color: #f5c26b;
+}
+
+.writing-budget-section {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-budget-section h3 {
+    margin: 0;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-budget-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-budget-presets .is-active,
+[data-research-unresolved].is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-strong);
+    font-weight: 640;
+}
+
+.writing-budget-checks {
+    display: grid;
+    gap: 6px;
+}
+
+.writing-budget-check {
+    justify-content: space-between;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-muted);
+}
+
+.writing-budget-check span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.writing-budget-ledger {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.writing-budget-block {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-muted);
+    font-size: 12px;
+    min-width: 0;
+}
+
+.writing-budget-block-main,
+.writing-budget-block-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.writing-budget-cat,
+.writing-budget-lock,
+.writing-budget-status {
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.writing-budget-cat {
+    background: var(--surface-strong);
+    color: var(--text-muted);
+}
+
+.writing-budget-lock {
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+    color: var(--accent-strong);
+}
+
+.writing-budget-status.is-included {
+    background: color-mix(in srgb, var(--success) 14%, var(--surface));
+    color: var(--success);
+}
+
+.writing-budget-status.is-clipped {
+    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
+    color: var(--writing-warning-text, #92400e);
+}
+
+[data-theme="dark"] .writing-budget-status.is-clipped {
+    color: #f5c26b;
+}
+
+.writing-budget-status.is-muted {
+    background: var(--surface-strong);
+    color: var(--text-muted);
+}
+
+/* 5B-2: Independent Hunk Adjudication UI */
+.writing-hunk-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-hunk-panel.is-drawer {
+    position: fixed;
+    inset: auto 0 0 0;
+    z-index: 54;
+    max-height: 84dvh;
+    width: min(920px, 100vw);
+    margin-inline: auto;
+    border-radius: 14px 14px 0 0;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    overflow-y: auto;
+}
+
+.writing-hunk-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-hunk-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+}
+
+.writing-hunk-bulk {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-hunk-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    min-width: 0;
+}
+
+.writing-hunk-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    min-width: 0;
+}
+
+.writing-hunk-card.is-accept {
+    border-left: 3px solid var(--success);
+}
+
+.writing-hunk-card.is-keep {
+    border-left: 3px solid var(--border-strong);
+}
+
+.writing-hunk-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.writing-hunk-index {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-muted);
+}
+
+.writing-hunk-decisions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.writing-hunk-decisions button.is-selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-strong);
+    font-weight: 680;
+}
+
+.writing-hunk-context {
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: var(--surface-muted);
+    color: var(--text-muted);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Desktop >= 768px: 2-column side-by-side diff; Mobile <= 767px: stacked cards */
+.writing-hunk-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-hunk-col {
+    display: grid;
+    align-content: start;
+    gap: 4px;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    min-width: 0;
+}
+
+.writing-hunk-col.is-orig {
+    background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+    border-color: color-mix(in srgb, var(--danger) 28%, var(--border));
+}
+
+.writing-hunk-col.is-prop {
+    background: color-mix(in srgb, var(--success) 9%, var(--surface));
+    border-color: color-mix(in srgb, var(--success) 30%, var(--border));
+}
+
+[data-theme="dark"] .writing-hunk-col.is-orig {
+    background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+    border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+}
+
+[data-theme="dark"] .writing-hunk-col.is-prop {
+    background: color-mix(in srgb, var(--success) 15%, var(--surface));
+    border-color: color-mix(in srgb, var(--success) 40%, var(--border));
+}
+
+.writing-hunk-col-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-muted);
+}
+
+.writing-hunk-code {
+    margin: 0;
+    font: 13px/1.65 inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text);
+}
+
+.writing-hunk-empty {
+    font-size: 12px;
+    font-style: italic;
+    color: var(--text-muted);
+}
+
+.writing-hunk-undo-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+}
+
+/* 5B-3: TOC Actions, Scene Row Peek Button, Ghost Peek, Readonly Peek Pane, Cmd+K, Review Summary Strip */
+.writing-toc-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.writing-scene-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+
+.writing-scene-peek-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex: none;
+}
+
+.writing-scene-peek-btn:hover {
+    border-color: var(--border);
+    background: var(--surface-muted);
+    color: var(--accent-strong);
+}
+
+.writing-ghost-peek {
+    margin: 8px 18px 0;
+    padding: 6px 10px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    background: var(--surface-muted);
+    font-size: 12px;
+    color: var(--text-muted);
+    flex: none;
+}
+
+.writing-ghost-peek[open] > summary {
+    margin-bottom: 6px;
+}
+
+.writing-ghost-peek-body {
+    max-height: 120px;
+    overflow-y: auto;
+    color: var(--text);
+    opacity: .85;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Desktop Readonly Peek Side Comparison Pane */
+.writing-peek-host[hidden] {
+    display: none;
+}
+
+.writing-wave5b-backdrop.is-peek-mobile {
+    display: none;
+}
+
+.writing-editor.has-peek-pane {
+    grid-template-columns: minmax(260px, 28%) minmax(0, 1fr) minmax(260px, 32%);
+}
+
+.writing-editor.has-peek-pane .writing-peek-host {
+    grid-column: 3;
+    grid-row: 1 / 3;
+    min-width: 0;
+}
+
+.writing-peek-pane {
+    display: flex;
+    flex-direction: column;
+    max-height: max(240px, calc(100dvh - var(--modern-topbar-height, 66px) - var(--writing-head-visible, 72px) - 16px));
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-peek-head {
+    display: grid;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+.writing-peek-title-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-peek-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    align-items: center;
+}
+
+.writing-peek-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.writing-peek-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: var(--surface-muted);
+    font-size: 14px;
+    line-height: 1.8;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Cmd+K Quick Scene/Chapter Jump Dialog */
+.writing-cmdk-dialog {
+    position: fixed;
+    top: min(14vh, 110px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 56;
+    display: grid;
+    gap: 10px;
+    width: min(520px, calc(100vw - 24px));
+    max-height: min(72dvh, 520px);
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow);
+}
+
+.writing-cmdk-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.writing-cmdk-head h2 {
+    margin: 0;
+    font-size: 15px;
+}
+
+.writing-cmdk-list {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 44dvh;
+    overflow-y: auto;
+}
+
+.writing-cmdk-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+}
+
+.writing-cmdk-item:hover,
+.writing-cmdk-item.is-selected {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    color: var(--accent-strong);
+}
+
+.writing-cmdk-num {
+    min-width: 2ch;
+    text-align: center;
+    font: 12px var(--mono);
+    color: var(--text-muted);
+}
+
+.writing-cmdk-main {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+}
+
+.writing-cmdk-main strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.writing-cmdk-empty {
+    padding: 12px 8px;
+    text-align: center;
+}
+
+.writing-cmdk-foot {
+    font-size: 12px;
+}
+
+/* Review Top Unhandled Summary Strip */
+.writing-review-summary-strip {
+    display: grid;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid color-mix(in srgb, var(--warning) 48%, var(--border));
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-theme="dark"] .writing-review-summary-strip {
+    background: color-mix(in srgb, var(--warning) 14%, var(--surface));
+}
+
+.writing-review-summary-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 13px;
+}
+
+.writing-review-summary-list {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.writing-review-summary-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    min-width: 0;
+}
+
+.writing-review-summary-tag {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-strong);
+    color: var(--text);
+    font-weight: 600;
+    flex: none;
+}
+
+.writing-review-summary-quote {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted);
+}
+
+/* 5B-4: Mobile Bottom Drawer & Narrow-Screen Responsive Layout (<= 767px) */
+.writing-mobile-drawer-head {
+    display: none;
+}
+
+@media (max-width: 767px) {
+    .writing-drawer-handle {
+        display: block;
+    }
+
+    /* Hunk Adjudication: stacked cards on mobile (zero horizontal overflow) */
+    .writing-hunk-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .writing-ghost-peek {
+        margin: 6px 10px 0;
+    }
+
+    /* Pre-Send Context Preview Drawer as Bottom Sheet */
+    .writing-budget-drawer {
+        top: auto;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: 100%;
+        max-width: 100vw;
+        max-height: 82dvh;
+        border-left: 0;
+        border-top: 1px solid var(--border);
+        border-radius: 16px 16px 0 0;
+    }
+
+    .writing-budget-drawer-head {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+    }
+
+    /* Readonly Peek Pane as Bottom Sheet on Mobile */
+    .writing-editor.has-peek-pane {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .writing-editor.has-peek-pane .writing-peek-host {
+        grid-column: 1;
+        grid-row: auto;
+    }
+
+    .writing-wave5b-backdrop.is-peek-mobile {
+        display: block;
+    }
+
+    .writing-peek-pane {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 53;
+        width: 100%;
+        max-width: 100vw;
+        max-height: 82dvh;
+        border-radius: 16px 16px 0 0;
+        box-shadow: var(--shadow);
+    }
+
+    /* Mobile Tool Panel Bottom Drawer when toggled open via 创作工具 button */
+    .writing-settings.is-mobile-drawer-open {
+        display: flex;
+        flex-direction: column;
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 50;
+        width: 100%;
+        max-width: 100vw;
+        max-height: 82dvh;
+        margin: 0;
+        padding: 0 14px 18px;
+        border-radius: 16px 16px 0 0;
+        border: 1px solid var(--border);
+        border-bottom: 0;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+
+    .writing-settings.is-mobile-drawer-open .writing-mobile-drawer-head {
+        order: -1;
+        display: grid;
+        gap: 6px;
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        margin: 0 -14px 10px;
+        padding: 6px 14px 10px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+    }
+
+    .writing-mobile-drawer-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+    }
+
+    .writing-scenes .writing-scene-row {
+        flex: none;
+    }
+
+    .writing-scenes:has(.writing-chapter-group) .writing-scene-row {
+        width: 100%;
+    }
+}
+
+/* Keep writing-settings panels clean inside narrow container too */
+@container writing-tools (max-width: 520px) {
+    .writing-hunk-panel:not(.is-drawer) .writing-hunk-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 767px) {
+    @container writing-tools (max-width: 520px) {
+        .writing-hunk-panel:not(.is-drawer) .writing-hunk-grid {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+}

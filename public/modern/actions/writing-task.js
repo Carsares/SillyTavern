@@ -92,6 +92,8 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
         ...(spec.previousTurnId ? { previousTurnId: spec.previousTurnId } : {}),
         ...(spec.taste === true ? { taste: true } : {}),
         ...(kind === 'starter' && spec.resourceRevisions !== undefined ? { resourceRevisions: spec.resourceRevisions } : {}),
+        ...(spec.contextOverrides ? { contextOverrides: spec.contextOverrides } : {}),
+        ...(spec.expectedPlanFingerprint ? { expectedPlanFingerprint: spec.expectedPlanFingerprint } : {}),
     };
     const turnPath = id => `/turns/${encodeURIComponent(id)}`;
     let body = null;
@@ -136,7 +138,14 @@ export function createWritingTask({ request, readSnapshot, isCurrent }, workId, 
             // 明确拒绝表示没有开始生成，其余情况保留原请求供核对。
             if (error.status >= 400 && error.status < 500 && error.status !== 408) {
                 body = null;
-                const message = messages[errorCode(error)];
+                const code = errorCode(error);
+                if (code === 'plan-fingerprint-mismatch') {
+                    const mismatch = new Error('发送前上下文已变化，已刷新预检，请确认后再发送。');
+                    mismatch.code = 'plan-fingerprint-mismatch';
+                    mismatch.status = 409;
+                    throw mismatch;
+                }
+                const message = messages[code];
                 if (message) throw new Error(message);
             }
             throw error;

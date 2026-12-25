@@ -1,4 +1,5 @@
 import { escapeHtml, formatNumber } from '../core/utils.js';
+import { renderBudgetFuelBar } from './writing-budget.js';
 import { renderRewrite } from './writing-rewrite.js';
 import { renderStarterCardSlot } from './writing-starter.js';
 
@@ -46,6 +47,7 @@ export function renderDirector() {
             </label>
             ${renderRewrite()}
             <p class="writing-director-hint" data-director="hint"></p>
+            ${renderBudgetFuelBar('director')}
             <div class="writing-director-actions" data-director="actions">
                 <button type="button" class="primary-button" data-director-action="step">
                     <i class="fa-solid fa-forward-step" aria-hidden="true"></i> 推进一步
@@ -69,12 +71,14 @@ export function renderDirector() {
             <button type="button" class="secondary-button" data-director-action="undo" hidden>
                 <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> 撤销重写
             </button>
+            <div data-hunk-undo-slot="director" hidden></div>
             <section class="writing-result" data-director="result" aria-label="生成预览" hidden>
                 <div class="writing-result-text" data-director="preview" tabindex="0" role="group" aria-label="预览正文">
                     <div data-director="steps"></div>
                     <p data-director="live" hidden></p>
                 </div>
                 <div data-director="diff" hidden></div>
+                <div data-hunk-slot="director" hidden></div>
                 <p class="writing-director-hint is-warning" data-director="stale" role="status" hidden></p>
                 <div class="row-actions">
                     <button type="button" class="primary-button" data-director-action="adopt">

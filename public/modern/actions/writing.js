@@ -305,6 +305,17 @@ export function createWritingActions({ apiFetch }) {
         return { work: latest || { ...work, useWritingWorldInfo: Boolean(body.useWritingWorldInfo) }, notices: result.notices || [] };
     }
 
+    async function previewContext(id, { expectedContentRevision = undefined, content = '', writingTask } = {}) {
+        const body = {
+            schemaVersion: SCHEMA_VERSION,
+            type: 'auxiliary',
+            content,
+            writingTask,
+            ...(expectedContentRevision !== undefined ? { expectedContentRevision } : {}),
+        };
+        return request(`${path(id)}/writing-preview-context`, body);
+    }
+
     async function contexts(id, before = undefined) {
         const query = before === undefined ? '' : `&before=${encodeURIComponent(before)}`;
         const result = await request(`${path(id)}/writing-contexts?limit=30${query}`);
@@ -397,6 +408,7 @@ export function createWritingActions({ apiFetch }) {
     return {
         ...createExtractActions({ apiFetch }),
         apiFetch,
+        previewContext,
         previewRebind, confirmRebind, contexts, context, exportWork, importWork, works, connections, open, characters, starterSnapshot, preview, create, save, createTask, searchResearch, writeSearchKey,
     };
 }
@@ -468,6 +480,9 @@ function worldbookHint(field) {
 export function writingProblem(error) {
     let problem;
     try { problem = JSON.parse(error.body)?.error; } catch { /* 本地校验错误或网络中断。 */ }
+    if (error?.code === 'plan-fingerprint-mismatch' || problem?.code === 'plan-fingerprint-mismatch') {
+        return { code: 'plan-fingerprint-mismatch', message: '发送前上下文已变化，已刷新预检，请确认后再发送。' };
+    }
     if (problem?.code === 'invalid-writing-bundle') return { message: problem.message || '作品包格式无效。' };
     if (problem?.code === 'writing-size-limit') return { message: problem.message || '作品体积超过 16 MiB 上限，请先清理冗余版本、分支或检查点后再保存。' };
     if (problem?.code === 'conversation-busy') return { message: 'Agent 正在处理这个作品，请等本轮结束再保存。' };

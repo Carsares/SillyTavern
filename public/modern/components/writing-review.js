@@ -1,6 +1,7 @@
 import { reviewChecks } from '../actions/writing-review.js';
 import { diffText, versionLimit } from '../actions/writing-versions.js';
 import { escapeHtml, formatDate, formatNumber } from '../core/utils.js';
+import { renderBudgetFuelBar } from './writing-budget.js';
 import { renderDirectorConnections } from './writing-director.js';
 import { renderDeslopPanel } from './writing-deslop.js';
 import { renderTastePanel } from './writing-taste.js';
@@ -12,6 +13,7 @@ const stepStates = { running: '进行中', done: '完成', failed: '失败', sto
 export function renderReview() {
     return `
         <div class="writing-details">
+            <div class="writing-review-summary-strip" data-review-summary-strip role="region" aria-label="未处理审稿事项摘要" hidden></div>
             <fieldset class="writing-cast writing-audit-checks">
                 <legend>审稿维度</legend>
                 ${[...reviewChecks].map(([value, label]) => `
@@ -57,6 +59,7 @@ export function renderReview() {
                 </div>
             </details>
             <p class="writing-director-hint" data-review="hint"></p>
+            ${renderBudgetFuelBar('review')}
             <div class="writing-director-actions">
                 <button type="button" class="primary-button" data-review-action="repair">
                     <i class="fa-solid fa-list-check" aria-hidden="true"></i> 审稿并返修
@@ -75,9 +78,11 @@ export function renderReview() {
             <div data-review="error"></div>
             <button type="button" class="secondary-button" data-review-action="resume" hidden>检查状态</button>
             <div data-review="steps"></div>
+            <div data-hunk-undo-slot="review" hidden></div>
             <section class="writing-result" data-review="result" aria-label="审稿结果" hidden>
                 <div data-review="report"></div>
                 <div data-review="candidate"></div>
+                <div data-hunk-slot="review" hidden></div>
                 <p class="writing-director-hint is-warning" data-review="stale" role="status" hidden></p>
                 <div class="row-actions">
                     <button type="button" class="primary-button" data-review-action="adopt">
@@ -211,6 +216,23 @@ export function renderCandidate(original, text) {
             <summary>预览修订全文</summary>
             <div class="writing-result-text" tabindex="0" role="group" aria-label="修订全文"><p>${escapeHtml(text)}</p></div>
         </details>`;
+}
+
+export function renderReviewSummaryStrip(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    return `
+        <div class="writing-review-summary-head">
+            <strong>未处理审稿项（${formatNumber(items.length)}）</strong>
+            <span class="writing-muted">仅定位当前正文，不自动改动</span>
+        </div>
+        <ul class="writing-review-summary-list">
+            ${items.map((item, idx) => `
+                <li>
+                    <span class="writing-review-summary-tag">${escapeHtml(item.tag)}</span>
+                    <span class="writing-review-summary-quote">${escapeHtml(item.preview)}</span>
+                    ${item.quote ? `<button type="button" class="secondary-button compact-button" data-review-action="locate-quote" data-quote-index="${idx}">定位</button>` : ''}
+                </li>`).join('')}
+        </ul>`;
 }
 
 /** 新版本排在前面。值为版本在列表中的位置。 */

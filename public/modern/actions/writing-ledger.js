@@ -42,9 +42,17 @@ function hasAccess(visibleTo, filter) {
     return visibleTo === null || visibleTo.includes(filter.slice('actor:'.length));
 }
 
+export function isUnresolvedThreadFact(item) {
+    if (!item || item.retired === true) return false;
+    const threadState = item.thread?.state;
+    if (threadState === 'open') return true;
+    if (threadState === 'resolved' || threadState === 'abandoned') return false;
+    return item.kind === 'pending' || item.category === 'secret';
+}
+
 /**
  * 按条件筛选并分组，返回 [{ label, facts }]。
- * filter: query 多词同时匹配；category 分类或 none；state 为 active、later 或条目类型；
+ * filter: query 多词同时匹配；category 分类或 none；state 为 active、later、unresolved 或条目类型；
  * access 为 author、public 或 actor:角色ID（含公开条目）；group 为 timeline、category 或空（录入顺序）。
  */
 export function groupFacts(writing, filter = {}, actors = []) {
@@ -54,7 +62,10 @@ export function groupFacts(writing, filter = {}, actors = []) {
     const matches = matcher(query);
     const facts = (writing.research?.facts || []).filter(item => inCategory(item.category, category)
         && hasAccess(item.visibleTo, access)
-        && (!state || (state === 'active' ? applies(item) : state === 'later' ? !applies(item) : item.kind === state))
+        && (!state || (state === 'active' ? applies(item)
+            : state === 'later' ? !applies(item)
+                : state === 'unresolved' ? isUnresolvedThreadFact(item)
+                    : item.kind === state))
         && matches([item.text, item.source, item.quote, item.url, factCategories.get(item.category), ...(item.visibleTo || []).map(id => names.get(id))]));
     if (!facts.length) return [];
     if (!['timeline', 'category'].includes(group)) return [{ label: '', facts }];

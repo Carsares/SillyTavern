@@ -77,10 +77,10 @@ export function renderResearch() {
             <div class="writing-details">
                 ${field('filter-query', '搜索条目与进展', 'search', 'autocomplete="off" placeholder="内容、来源或人物，空格分隔多个词"')}
                 ${field('filter-category', '按分类筛选', 'select', [['', '全部分类'], ...factCategories, ['none', '未分类']].map(option).join(''))}
-                ${field('filter-state', '按状态筛选', 'select', [['', '全部状态'], ['active', '本场已生效'], ['later', '本场未生效'], ...kinds].map(option).join(''))}
+                ${field('filter-state', '按状态筛选', 'select', [['', '全部状态'], ['active', '本场已生效'], ['later', '本场未生效'], ['unresolved', '未回收伏笔'], ...kinds].map(option).join(''))}
                 ${field('filter-access', '按知情人筛选', 'select')}
                 ${field('filter-group', '排列方式', 'select', [['', '录入顺序'], ['timeline', '按时间线'], ['category', '按分类']].map(option).join(''))}
-                <div class="row-actions">${button('filter-reset', '清除筛选')}${button('undo', '撤销上次条目改动')}</div>
+                <div class="row-actions"><button type="button" class="secondary-button compact-button" data-research-action="filter-unresolved" data-research-unresolved aria-pressed="false">未回收伏笔</button>${button('filter-reset', '清除筛选')}${button('undo', '撤销上次条目改动')}</div>
             </div>
             <p class="writing-director-hint" data-research="status" role="status"></p>
             <ul class="writing-audit-issues" data-research="facts"></ul>
@@ -189,7 +189,7 @@ export function renderFacts(writing, actors, readOnly = false, filter = {}) {
                 ${button('edit', '编辑', id)}
                 ${kind === 'pending' ? button('confirm', '确认为原作', id) : ''}
                 ${kind === 'canon' ? button('adapt', '另存为改编', id) : ''}
-                ${start === undefined ? '' : button('locate', '定位场景', fromSceneId)}
+                ${start === undefined ? '' : `<button type="button" class="secondary-button compact-button" data-peek-open="${escapeHtml(fromSceneId)}" title="只读对照起效场景">对照场景</button>${button('locate', '定位场景', fromSceneId)}`}
                 ${button('delete', '删除', id)}
             </div>`}
         </li>`;

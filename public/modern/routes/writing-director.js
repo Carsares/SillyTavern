@@ -6,6 +6,7 @@ import { applyRewrite, readRewrite, readSelection, rewriteContent, toControl } f
 import { verifyRewriteTarget } from '../actions/writing-deslop.js';
 import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { renderActors, renderCast, renderDirectorConnections, renderSteps } from '../components/writing-director.js';
+import { createHunkController } from '../components/writing-hunk.js';
 import { renderRewriteDiff, renderRewritePreview } from '../components/writing-rewrite.js';
 import { escapeHtml, formatNumber } from '../core/utils.js';
 
@@ -13,7 +14,7 @@ import { escapeHtml, formatNumber } from '../core/utils.js';
 // phase：running 生成中，paused 等作者继续，unknown 结果未确认，ready 可采纳。
 // 人物自主的每一步先选人再演绎，选人结果记在 run.plan，不算步数，也不进入正文和计时。
 // replaceText 可选，提供时重写和撤销使用各自的版本名称。
-export function createDirector({ find, api, view, adopt, replaceText, locked, pendingChanged }) {
+export function createDirector({ find, api, view, adopt, replaceText, locked, pendingChanged, budget = null }) {
     const part = name => find(`[data-director="${name}"]`);
     const field = name => find(`[data-director-field="${name}"]`);
     const button = action => find(`[data-director-action="${action}"]`);
@@ -39,6 +40,23 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const scene = currentScene();
         return scene.id === undo.sceneId && scene.text === undo.after;
     };
+    const hunk = createHunkController({
+        scope: 'director',
+        find,
+        getCurrentScene: () => work ? currentScene() : null,
+        canApply: () => Boolean(work && run?.steps.length && !active() && !locked()),
+        onApply(text) {
+            if (replaceText) replaceText(text, '逐块导演采纳前');
+            else adopt(text, {});
+            clear('已应用逐块采纳，原文已留版，请检查后保存作品。');
+        },
+        onUndo(text) {
+            if (replaceText) replaceText(text, '撤销逐块采纳前');
+            else adopt(text, {});
+            notice = '已撤销本次逐块采纳，请检查后保存作品。';
+            refresh();
+        },
+    });
 
     function staleReason() {
         if (!run) return '';
@@ -194,6 +212,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         if (part('stale').textContent !== stale) part('stale').textContent = stale;
         button('adopt').disabled = Boolean(busy || stale || locked() || !run?.steps.length);
         button('discard').disabled = !discardable();
+        hunk.syncUndoVisibility();
     }
 
     // 整个字段放不下时从标签开始显示，按钮直接滚到控件本身。
@@ -224,6 +243,14 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         part('steps').innerHTML = rewritten ? renderRewritePreview(run.scene.text, run.range, rewritten) : renderSteps(run?.steps || []);
         part('diff').hidden = !rewritten;
         part('diff').innerHTML = rewritten ? renderRewriteDiff(run.original, rewritten) : '';
+        if (run?.steps.length && !active()) {
+            const proposed = rewritten
+                ? applyRewrite(run.scene.text, run.range, rewritten)
+                : appendDraft(run.scene.text, run.steps);
+            hunk.setCandidate({ sceneId: run.scene.id, originalText: run.scene.text, proposedText: proposed });
+        } else {
+            hunk.clearCandidate();
+        }
         refresh();
     }
 
@@ -280,6 +307,7 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         // 离开作品时停掉仍在进行的调用。迟到的结果因 run 已换而丢弃。
         run?.task?.stop();
         run = undo = pendingTarget = null;
+        hunk.resetAll();
         pendingChanged();
     }
 
@@ -316,6 +344,43 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         return characters?.find(item => item.id === id) || null;
     }
 
+    function previewSpec() {
+        if (!work) return null;
+        const { title, writing } = work;
+        const scene = currentScene();
+        if (!scene) return null;
+        const index = writing.scenes.findIndex(item => item.id === scene.id);
+        const previous = writing.scenes[index - 1];
+        const details = { title, kind: writing.kind, brief: writing.brief, research: writing.research };
+        const selectedActorMode = field('actor')?.value || '';
+        const knownCharacters = characters || work.characters || [];
+        let actor = null;
+        if (selectedActorMode === 'rotate' && cast.length) {
+            const id = cast[sceneProgress(scene).rotation % cast.length];
+            actor = knownCharacters.find(item => item.id === id) || null;
+        } else if (selectedActorMode && selectedActorMode !== 'auto') {
+            actor = knownCharacters.find(item => item.id === selectedActorMode) || null;
+        }
+        const wordsRaw = Number(field('words')?.value);
+        const words = Number.isInteger(wordsRaw) && wordsRaw >= 50 && wordsRaw <= 10000 ? wordsRaw : 500;
+        const directive = field('directive')?.value.trim() || '';
+        const ending = field('ending')?.value.trim() || '';
+        const strictMulti = Boolean(writing.research?.strict && actor && ['auto', 'rotate'].includes(selectedActorMode) && knownCharacters.length >= 2);
+        const content = directorContent({
+            mode: 'step', work: details, scene, previous, steps: [], actor,
+            action: undefined, directive, words, ending, step: 1, total: 1,
+            characters: knownCharacters, strictMulti,
+        });
+        const connectionId = field('connection')?.value || '';
+        return {
+            kind: 'direct',
+            sceneId: scene.id,
+            ...(actor ? { actorId: actor.id } : {}),
+            ...(connectionId ? { connectionId } : {}),
+            content,
+        };
+    }
+
     // 每一步开始时才读取表单，作者在上一步期间写下的意图会直接生效。
     function prepare(current) {
         if (staleReason()) {
@@ -325,7 +390,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
         const { scene } = current;
         const details = { title, kind: writing.kind, brief: writing.brief, research: writing.research };
         const createTask = spec => {
-            current.task = api.createTask(current.draft, { ...spec, sceneId: scene.id, connectionId: current.connectionId }, current.frozen);
+            const attach = budget?.getTurnAttachment('director', { ...spec, sceneId: scene.id, connectionId: current.connectionId }) || {};
+            current.task = api.createTask(current.draft, { ...spec, ...attach, sceneId: scene.id, connectionId: current.connectionId }, current.frozen);
         };
         current.planning = false;
         const selectedActorMode = field('actor').value;
@@ -488,7 +554,16 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
             notice = finishNotice(current);
         } catch (problem) {
             if (run !== current) return;
-            const { message } = writingProblem(problem);
+            const parsed = writingProblem(problem);
+            const { message } = parsed;
+            if (problem?.code === 'plan-fingerprint-mismatch' || parsed.code === 'plan-fingerprint-mismatch') {
+                current.task = null;
+                current.live = '';
+                current.phase = 'ready';
+                showError(message);
+                void budget?.handleDriftMismatch('director');
+                return;
+            }
             if (problem.unresolved) {
                 current.phase = 'unknown';
                 showError(`${message} 本次结果尚未确认，请点「检查状态」，不会重复生成。`);
@@ -504,7 +579,8 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
                 // 结果未确认时保留停止意图，核对到已完成的结果后也不再开始下一步。
                 if (current.phase === 'ready') current.stopping = false;
                 if (current.phase === 'ready' && !current.steps.length) run = null;
-                refresh();
+                if (current.phase === 'ready' && current.steps.length) showSteps();
+                else refresh();
                 if (current.phase === 'paused') revealPause();
             }
         }
@@ -677,7 +753,9 @@ export function createDirector({ find, api, view, adopt, replaceText, locked, pe
     }
 
     return {
-        open, setWork, refresh, showConnections, handleAction, handleChange, dispose, prepareTargetedRewrite,
+        open, setWork, refresh, showConnections, handleAction, handleChange, dispose, prepareTargetedRewrite, previewSpec,
+        handleHunkClick: event => hunk.handleClick(event),
+        handleHunkKeydown: event => hunk.handleKeydown(event),
         /** 正在等待模型。此时服务器不接受保存，也不能切换场景。 */
         get generating() { return run?.phase === 'running'; },
         /** 还有未完成的步骤或未处理的结果。 */

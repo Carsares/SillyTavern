@@ -23,6 +23,8 @@ import { createTimeline } from './writing-timeline.js';
 import { createWorkflow } from './writing-workflow.js';
 import { createTransfer } from './writing-transfer.js';
 import { createBridgeStarterController, createPostCreateQuirkController, createVoiceController } from './writing-voice.js';
+import { insertManuscript } from './writing-editor-helpers.js';
+import { createWave5b } from './writing-wave5b.js';
 
 const progress = {
     import: '正在导入作品…',
@@ -33,46 +35,6 @@ const progress = {
     compare: '正在读取服务器版本…',
 };
 const tabs = ['sources', 'director', 'review', 'workflow', 'research', 'timeline'];
-
-// execCommand 不会像键盘输入那样滚动到光标。文中插入时按相同的软换行宽度量到光标为止。
-function revealInsertion(editor) {
-    const end = editor.selectionEnd;
-    if (end === editor.textLength) {
-        editor.scrollTop = editor.scrollHeight;
-        return;
-    }
-    const measure = editor.cloneNode(false);
-    measure.removeAttribute('data-writing-field');
-    measure.style.cssText = 'position:absolute; visibility:hidden; height:0';
-    measure.style.width = getComputedStyle(editor).width;
-    measure.value = editor.value.slice(0, end);
-    editor.after(measure);
-    const height = measure.scrollHeight;
-    measure.remove();
-    editor.scrollTop = height - editor.clientHeight;
-}
-
-// Chromium 的 insertText 会逐段排版、派发 input。剪贴板的 insertFromPaste 已经整批处理。
-function insertManuscript(event) {
-    const { currentTarget: editor, data, inputType } = event;
-    if (inputType !== 'insertText' || !event.isTrusted || event.isComposing || !event.cancelable || event.defaultPrevented) return;
-    const minBreaks = 64;
-    if (!data || data.length < minBreaks || data.split('\n', minBreaks + 1).length <= minBreaks || data.includes('\0')) return;
-    const doc = editor.ownerDocument;
-    if (doc.activeElement !== editor || editor.readOnly || editor.matches(':disabled') || !navigator.userAgent.includes('Chrome/')) return;
-
-    // 用一次原生编辑保留撤销栈和选区。正文只传转义后的纯文本，末尾空行需占位才能在重做后继续输入。
-    const text = data.replace(/\r\n?/g, '\n');
-    const fragment = escapeHtml(text) + (text.endsWith('\n') ? '<br>' : '');
-    try {
-        if (!doc.execCommand?.('insertHTML', false, fragment)) return;
-    } catch {
-        // 浏览器禁用该命令时保留默认输入。
-        return;
-    }
-    event.preventDefault();
-    revealInsertion(editor);
-}
 
 export function createWritingRoute(ctx) {
     let session;
@@ -122,6 +84,14 @@ function createWorkspace(ctx, ownerDocument) {
     const monitor = writingProgress({ find, view, api: ctx.writing });
     const api = { ...ctx.writing, createTask: monitor.createTask };
     let tierUndo;
+    let director;
+    let review;
+    const wave5b = createWave5b({
+        find, api, view,
+        getDirector: () => director,
+        getReview: () => review,
+        chooseScene: btn => chooseScene(btn),
+    });
     // 考据、提取和导演状态变化都从 director.refresh() 出发，各工具的按钮和离开提示一起更新。
     const research = createResearch({
         find, api, view, changed, pendingChanged: () => director.refresh(), locked: () => taskReason('research'),
@@ -145,8 +115,8 @@ function createWorkspace(ctx, ownerDocument) {
             changed();
         },
     });
-    const director = createDirector({
-        find, api, view, adopt: adoptText, replaceText, locked: () => taskReason('director'),
+    director = createDirector({
+        find, api, view, adopt: adoptText, replaceText, locked: () => taskReason('director'), budget: wave5b.budget,
         pendingChanged() {
             guardUnload();
             review.refresh();
@@ -158,8 +128,8 @@ function createWorkspace(ctx, ownerDocument) {
             deslop.refresh();
         },
     });
-    const review = createReview({
-        find, api, view, replaceText, changed, locked: () => taskReason('review'),
+    review = createReview({
+        find, api, view, replaceText, changed, locked: () => taskReason('review'), budget: wave5b.budget,
         stateChanged: () => director.refresh(),
     });
     const workflow = createWorkflow({
@@ -544,6 +514,7 @@ function createWorkspace(ctx, ownerDocument) {
         setDirty(true);
         view.preview = null;
         if (!view.conflict) view.error = '';
+        wave5b.onDraftChanged();
         if (refresh) updateFeedback();
         else { timeline.status(); director.refresh(); if (view.draft?.id) syncWritingSizeWarning(find('[data-writing-size-warning]'), view.draft.writing, { defer: true }); }
     }
@@ -594,6 +565,7 @@ function createWorkspace(ctx, ownerDocument) {
         contexts.reset();
         monitor.reset();
         matrix.reset();
+        wave5b.reset();
         clearCarryBanners();
         tierUndo = null;
         extract.reset();
@@ -715,6 +687,7 @@ function createWorkspace(ctx, ownerDocument) {
         showLength();
         matrix.refresh();
         starterCard.refresh();
+        wave5b.onSceneShown();
     }
 
     // 换绑成功后换成服务器上的新版本，留在原来的编辑位置。
@@ -862,6 +835,7 @@ function createWorkspace(ctx, ownerDocument) {
         contexts.reset();
         monitor.reset();
         matrix.reset();
+        wave5b.reset();
         clearCarryBanners();
         tierUndo = null;
         // 提取结果与正文版本无关，同一作品重新绘制后继续使用。
@@ -895,6 +869,7 @@ function createWorkspace(ctx, ownerDocument) {
         review.setWork(work);
         director.setWork(work);
         starterCard.setWork(work);
+        wave5b.setWork(work);
         workflow.render();
         extract.render();
         matrix.open();
@@ -1048,6 +1023,8 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     async function handleClick(event) {
+        const w5 = root.contains(event.target) ? wave5b.handleClick(event) : false;
+        if (w5) return typeof w5.then === 'function' ? await w5 : true;
         const target = event.target.closest('button');
         if (!target || !root.contains(target)) return false;
         const { writingAction: action, writingOpen, writingScene, writingMore, writingRemove, writingTab, directorAction, reviewAction } = target.dataset;
@@ -1156,6 +1133,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleInput({ target }) {
+        if (wave5b.handleInput(target)) return true;
         if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         if (target.dataset.voiceField === 'anchor-text' || target.dataset.voiceQuirk) return voice.handleInput(target);
         if (target.dataset.tasteField === 'text') return taste.handleInput(target);
@@ -1200,6 +1178,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleChange({ target }) {
+        if (wave5b.handleChange(target)) return true;
         if (target.dataset.writingFile) return transfer.readFile(target);
         if (target.dataset?.bridgeFile !== undefined) return bridge.handleFile(target);
         if (target.dataset?.bridgeOption) return bridge.handleOptionChange(target);
@@ -1254,6 +1233,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     function handleKeydown(event) {
+        if (wave5b.handleKeydown(event)) return true;
         const tab = event.target.dataset?.writingTab;
         if (tab && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
             event.preventDefault();
@@ -1289,6 +1269,7 @@ function createWorkspace(ctx, ownerDocument) {
         tierUndo = null;
         extract.reset();
         matrix.dispose();
+        wave5b.dispose();
         clearCarryBanners();
         review.dispose();
         director.dispose();
