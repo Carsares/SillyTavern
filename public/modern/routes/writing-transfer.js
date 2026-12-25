@@ -1,3 +1,4 @@
+import { isLegacyTaste, DEFAULT_TASTE_PROFILE } from '../../shared/conversation/writing-taste.js';
 import { isLegacyVoice } from '../../shared/conversation/writing-voice.js';
 import { formatExportManuscript } from '../actions/writing-chapter.js';
 import { exportWorkflow, importWorkflow, newWorkflow } from '../actions/writing-workflow.js';
@@ -118,6 +119,9 @@ export function createTransfer({ ctx, view, find, showWork, workflow }) {
                 if (view.dirty || view.conflict) throw new Error('请先保存作品再导出。');
                 if (writing.voice && !isLegacyVoice(writing.voice) && writing.voice.anchor.text.trim() && !writing.voice.anchor.public) {
                     if (!window.confirm('当前作品包含仅作者可见的私有文风样段，导出的作品 JSON 将包含该样段正文，确定继续导出吗？')) return;
+                }
+                if (writing.taste && !isLegacyTaste(writing.taste) && writing.taste.text.trim() && writing.taste.text !== DEFAULT_TASTE_PROFILE) {
+                    if (!window.confirm('当前作品包含自定义个人口味标尺，导出的作品 JSON 将包含该标尺正文，确定继续导出吗？')) return;
                 }
                 target.disabled = true;
                 const data = await api.exportWork(draft);

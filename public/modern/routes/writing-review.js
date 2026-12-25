@@ -1,13 +1,14 @@
 import { resolveWritingConnection } from '../../shared/conversation/writing-tiers.js';
 import { reviewersError } from '../../shared/conversation/writing-panel.js';
+import { validTaste } from '../../shared/conversation/writing-taste.js';
 import { writingKinds, writingProblem } from '../actions/writing.js';
-import { newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
+import { buildReviewBasis, newReviewSettings, reviewChecks, runReview } from '../actions/writing-review.js';
 import { reviewQuestions } from '../actions/writing-review-panel.js';
 import { freezeWritingRun, PROSE_TRUNCATION_WARNING, STRUCTURED_TRUNCATION_MESSAGE } from '../actions/writing-task.js';
 import { checkSceneSize } from '../actions/writing-timeline.js';
 import { readVersions, recordVersion, versionLimit } from '../actions/writing-versions.js';
 import {
-    renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderVersions, reviewModels,
+    renderCandidate, renderDiff, renderReport, renderReviewConnections, renderReviewSteps, renderTasteReport, renderVersions, reviewModels,
 } from '../components/writing-review.js';
 import { renderPanel, renderQuestions } from '../components/writing-review-panel.js';
 import { escapeHtml } from '../core/utils.js';
@@ -76,13 +77,8 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     }
 
     // 单独比对审稿依据，不把控制项拼进正文或作品资料。更换模型不影响已有结果。
-    function reviewBasis({ instructions, checks, reviewers = undefined }) {
-        const { research, timeline, scenes, activeSceneId } = work.writing;
-        const index = scenes.findIndex(scene => scene.id === activeSceneId);
-        const history = scenes.slice(0, index + 1).map(({ id, text, progress, memory }) =>
-            [id, progress, memory?.text, memory?.visibleTo, memory?.sourceText === text]);
-        const others = reviewers?.map(({ connectionId, ...item }) => item);
-        return JSON.stringify({ instructions, checks, reviewers: others, research, branch: timeline?.id, history });
+    function reviewBasis(settings, usesTaste = false) {
+        return buildReviewBasis(work, settings, usesTaste);
     }
 
     function staleReason(settings = readSettings(work.writing)) {
@@ -92,7 +88,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (scene.id !== run.sceneId) return `场景已切换，这份结果属于「${run.sceneTitle || '未命名场景'}」，不能在此采纳。`;
         if (scene.text !== run.original) return `正文已在审稿后修改，${outdated}`;
         if (reviewContext() !== run.context) return `作品资料已在审稿后变动，${outdated}`;
-        if (reviewBasis(settings) !== run.basis) return `审稿要求、维度或考据已变动，或分支、记忆、状态已变动，${outdated}`;
+        if (reviewBasis(settings, run.usesTaste) !== run.basis) return `审稿要求、维度或考据已变动，或分支、记忆、状态已变动，${outdated}`;
         if (view.conflict) return '服务器上的作品已有更新，请先处理版本冲突。';
         return '';
     }
@@ -215,8 +211,12 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                 status === 'fail' ? issues.flatMap((issue, index) => unique(issue) ? [`${reviewer}:${index}`] : []) : []) : []);
             run.questions = report ? reviewQuestions(report, run.panel?.reports) : [];
         }
+        const tasteHtml = report && run.usesTaste
+            ? renderTasteReport({ items: run.taste, dropped: run.tasteDropped, omitted: run.tasteOmitted })
+            : '';
         part('report').innerHTML = report ? (run.panel ? renderPanel(report, run.panel, run.fixable, run.usable) : renderReport(report, run.fixable))
             + renderQuestions(run.questions, 'data-review-action')
+            + tasteHtml
             : !active() && revised() ? '<p class="writing-director-hint is-warning">这份修订没有完成复检，仅供查看，不能采纳。</p>' : '';
         part('candidate').innerHTML = !active() && revised() ? renderCandidate(run.original, run.text) : '';
         showSteps();
@@ -286,7 +286,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
     }
 
     // 每一步都重新核对依据。结果未确认时停在这里等作者检查，整个流程不会重来。
-    async function generate(current, { kind, content, connectionId }) {
+    async function generate(current, { kind, content, connectionId, taste }) {
         if (run !== current || current.stopping) throw stoppedError();
         const stale = staleReason();
         if (stale) throw Object.assign(new Error('审稿依据已变动，后续步骤没有继续。'), { outdated: true });
@@ -296,7 +296,11 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         const step = { kind, state: 'running', turn };
         current.steps.push(step);
         if (!turn) current.label = kind === 'review' && previous ? '复检' : stepLabels[kind];
-        const task = api.createTask(current.draft, { kind, content, connectionId, sceneId: current.sceneId }, current.frozen);
+        const task = api.createTask(
+            current.draft,
+            { kind, content, connectionId, sceneId: current.sceneId, ...(taste === true ? { taste: true } : {}) },
+            current.frozen,
+        );
         current.task = task;
         try {
             while (true) {
@@ -311,6 +315,10 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
                             throw new Error(text && text.trim() ? PROSE_TRUNCATION_WARNING : POLISH_EMPTY_TRUNCATION_MESSAGE);
                         }
                         throw new Error(STRUCTURED_TRUNCATION_MESSAGE);
+                    }
+                    if (taste === true && Array.isArray(task.turn?.writingContext?.omitted)
+                        && task.turn.writingContext.omitted.some(item => item?.source === 'taste')) {
+                        current.tasteOmitted = true;
                     }
                     step.state = 'done';
                     return text;
@@ -357,10 +365,12 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         if (recheck && (scene.id !== run.sceneId || scene.text !== run.original)) return;
         const kept = issue || recheck ? run : null;
         const text = kept ? kept.text : scene.text;
+        const usesTaste = mode === 'review' && !issue && work.writing.taste?.enabled === true && validTaste(work.writing.taste);
         const current = {
             frozen: freezeWritingRun(work, view.connections), draft: structuredClone(work),
             phase: 'running', mode, label: '准备', sceneId: scene.id, sceneTitle: scene.title,
-            original: scene.text, context: reviewContext(), basis: reviewBasis(settings), text, report: kept?.report || null,
+            usesTaste, taste: [], tasteDropped: 0, tasteOmitted: false,
+            original: scene.text, context: reviewContext(), basis: reviewBasis(settings, usesTaste), text, report: kept?.report || null,
             panel: kept?.panel || null, repaired: kept?.repaired || [], questions: [], usable: new Set(), fixable: [], steps: [], task: null, wake: null, stopping: false, complete: false,
         };
         run = current;
@@ -372,6 +382,7 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
         try {
             const result = await runReview({
                 mode, text, context: current.context, settings, issue: issue && { ...issue }, repaired: current.repaired,
+                taste: usesTaste,
                 generate: spec => generate(current, spec),
                 onReviewer({ report }) {
                     if (run !== current || current.stopping) return;
@@ -394,7 +405,14 @@ export function createReview({ find, api, view, locked, replaceText, changed, st
             });
             if (run !== current) return;
             if (current.stopping) throw stoppedError();
-            Object.assign(current, { text: result.text, report: result.report, repaired: result.repaired || [], complete: true });
+            Object.assign(current, {
+                text: result.text,
+                report: result.report,
+                repaired: result.repaired || [],
+                taste: result.taste || [],
+                tasteDropped: result.tasteDropped || 0,
+                complete: true,
+            });
             notice = finishNotice(current, result.rounds);
         } catch (problem) {
             if (run !== current) return;

@@ -1,9 +1,11 @@
 import { escapeHtml, formatNumber } from '../core/utils.js';
 import { renderRewrite } from './writing-rewrite.js';
+import { renderStarterCardSlot } from './writing-starter.js';
 
 export function renderDirector() {
     return `
         <div class="writing-details">
+            ${renderStarterCardSlot()}
             <label class="field-label">
                 <span>导演指令</span>
                 <textarea class="text-input" rows="4" data-director-field="directive" aria-label="导演指令" aria-describedby="writing-director-tip" placeholder="接下来发生什么？例如：让她发现信是假的，但先不说破。"></textarea>

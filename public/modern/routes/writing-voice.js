@@ -467,6 +467,12 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
         return { characterFilename, selectedSamples: samples };
     }
 
+    function getSelectedGreeting() {
+        if (!starter || selectedValue === '') return '';
+        const selected = starter.greetings.find(item => String(item.index) === String(selectedValue));
+        return selected?.text || '';
+    }
+
     function reset() {
         cancelInFlight();
         generation += 1;
@@ -488,6 +494,7 @@ export function createBridgeStarterController({ find, view, apiFetch, applyToNew
         handleInput,
         handleClick,
         getPendingQuirks,
+        getSelectedGreeting,
         reset,
         dispose: reset,
     };

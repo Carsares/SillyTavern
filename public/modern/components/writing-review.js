@@ -3,6 +3,7 @@ import { diffText, versionLimit } from '../actions/writing-versions.js';
 import { escapeHtml, formatDate, formatNumber } from '../core/utils.js';
 import { renderDirectorConnections } from './writing-director.js';
 import { renderDeslopPanel } from './writing-deslop.js';
+import { renderTastePanel } from './writing-taste.js';
 
 export const reviewModels = [['review', '审稿与复检'], ['revise', '局部返修'], ['polish', '润色']];
 const statuses = { pass: '通过', fail: '需修改', uncertain: '待作者确认' };
@@ -32,6 +33,7 @@ export function renderReview() {
                     <p class="writing-muted">流程步骤指定的模型不会覆盖审稿人自己选择的模型。</p>
                 </div>
             </details>
+            ${renderTastePanel()}
             <details class="writing-audit-more">
                 <summary>返修、润色与模型 <span class="writing-muted" data-review="summary"></span></summary>
                 <div class="writing-details">
@@ -146,6 +148,23 @@ export function renderReport({ status, issues }, fixable = []) {
     return `
         ${renderReportTitle('审稿报告', status)}
         ${renderIssues(issues, index => status === 'fail' && fixable[index] ? `<button type="button" class="secondary-button compact-button" data-review-action="fix" data-review-issue="${index}" aria-label="返修第 ${index + 1} 条">返修此条</button>` : '')}`;
+}
+
+/** 独立只读块展示主观口味参考，绝不提供自动返修按钮。 */
+export function renderTasteReport({ items = [], dropped = 0, omitted = false } = {}) {
+    if (!items.length && !dropped && !omitted) return '';
+    return `
+        <section class="writing-details writing-taste-report" data-review="taste-report" aria-label="口味参考（不影响审稿结论）">
+            <h3 class="writing-audit-title">口味参考（不影响审稿结论）</h3>
+            ${omitted ? '<p class="writing-director-hint is-warning" data-review="taste-omitted" role="status">口味标尺因上下文预算未发送</p>' : ''}
+            ${dropped > 0 ? `<p class="writing-muted" data-review="taste-dropped">已忽略 ${formatNumber(dropped)} 条无法唯一定位或格式不符的口味建议。</p>` : ''}
+            ${items.length ? `<ol class="writing-audit-issues writing-taste-items">${items.map(item => `
+                <li>
+                    <blockquote>${escapeHtml(item.quote)}</blockquote>
+                    <p><strong>原则</strong>　${escapeHtml(item.principle)}</p>
+                    <p><strong>建议</strong>　${escapeHtml(item.suggestion)}</p>
+                </li>`).join('')}</ol>` : ''}
+        </section>`;
 }
 
 const contextLength = 60;

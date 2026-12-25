@@ -1743,3 +1743,199 @@ html:has(.writing-editor) {
 .writing-settings .writing-branch-compare-list {
     grid-template-columns: minmax(0, 1fr) !important;
 }
+
+/* Wave 4C: Personal Taste Panel, Taste Report & One-Click Starter Card */
+[data-taste="panel"] {
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-taste="body"] {
+    min-width: 0;
+    max-width: 100%;
+}
+
+[data-taste="body"]:empty {
+    display: none;
+}
+
+[data-taste="panel"] .row-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.writing-taste-report {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px dashed var(--border);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-taste-items li {
+    background: var(--surface-muted);
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-taste-items blockquote,
+.writing-taste-items p {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-starter-card[hidden],
+[data-starter-card="body"]:empty {
+    display: none;
+}
+
+.writing-starter-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-starter-card-head button {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+}
+
+.writing-starter-card-box {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.writing-starter-card-box .row-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.writing-starter-card-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    min-width: 0;
+}
+
+.writing-starter-card-list li {
+    display: grid;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card-snippet {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    white-space: pre-wrap;
+    max-height: 160px;
+    overflow: auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card-excluded {
+    display: grid;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-muted);
+    font-size: 12px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card-section {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    min-width: 0;
+    max-width: 100%;
+}
+
+.writing-starter-card-heading {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 680;
+    color: var(--text);
+}
+
+.writing-starter-card-confirm {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border));
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+    color: var(--text);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+[data-theme="dark"] .writing-starter-card-confirm {
+    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--warning) 60%, var(--border));
+}
+
+.writing-starter-card-box blockquote,
+.writing-starter-card-box pre,
+.writing-starter-card-box p {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.writing-starter-card-box .writing-audit-issues li {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}

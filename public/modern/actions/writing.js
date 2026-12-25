@@ -183,6 +183,29 @@ export function createWritingActions({ apiFetch }) {
         return (await open(id)).characters;
     }
 
+    // 供起稿卡发送前预览只读拉取已保存作品与绑定角色卡基础字段，不触发模型调用。
+    async function starterSnapshot(id) {
+        const snapshot = await request(path(id));
+        const work = readWork(snapshot?.conversation, id);
+        const { characterId, groupId } = snapshot.conversation.settings;
+        const resources = snapshot.resources || [];
+        const ids = resources.find(item => item.kind === 'group' && item.id === groupId)?.data?.members
+            || (characterId ? [characterId] : []);
+        const chars = (Array.isArray(ids) ? ids : []).flatMap(charId => {
+            const item = resources.find(value => value.kind === 'character' && value.id === charId && !value.missing);
+            if (!item) return [];
+            const data = item.data || {};
+            return [{
+                id: item.id,
+                name: item.name,
+                description: typeof data.description === 'string' ? data.description : '',
+                personality: typeof data.personality === 'string' ? data.personality : '',
+                scenario: typeof data.scenario === 'string' ? data.scenario : '',
+            }];
+        });
+        return { work, characters: chars };
+    }
+
     // 只对已保存且未被他处改动的作品发起，提交版本取自刚核对的快照。
     function createTask(draft, spec, frozen) {
         const { id, baseline } = draft;
@@ -339,7 +362,7 @@ export function createWritingActions({ apiFetch }) {
     return {
         ...createExtractActions({ apiFetch }),
         apiFetch,
-        previewRebind, confirmRebind, contexts, context, exportWork, importWork, works, connections, open, characters, preview, create, save, createTask, searchResearch, writeSearchKey,
+        previewRebind, confirmRebind, contexts, context, exportWork, importWork, works, connections, open, characters, starterSnapshot, preview, create, save, createTask, searchResearch, writeSearchKey,
     };
 }
 

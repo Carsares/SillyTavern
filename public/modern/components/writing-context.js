@@ -3,9 +3,10 @@ import { escapeHtml, formatDate, formatNumber } from '../core/utils.js';
 const kinds = new Map([
     ['direct', '推进'], ['compose', '成篇'], ['review', '审稿'], ['revise', '返修'], ['polish', '润色'],
     ['summarize', '摘要'], ['extract', '提取'], ['rewrite', '重写选区'], ['plan', '调度'], ['research', '考据建议'],
+    ['starter', '起稿卡'],
 ]);
 const sources = new Map([
-    ['cast', '阵容'], ['voice', '文风与语癖'], ['character', '视角角色卡'], ['world', '世界书'], ['research', '考据'],
+    ['cast', '阵容'], ['voice', '文风与语癖'], ['taste', '个人口味标尺'], ['character', '视角角色卡'], ['world', '世界书'], ['research', '考据'],
     ['memory', '场景记忆'], ['draft', '正文与本次指令'], ['instruction', '生成指令'],
 ]);
 const roles = new Map([['system', '系统'], ['user', '用户'], ['assistant', '助手']]);

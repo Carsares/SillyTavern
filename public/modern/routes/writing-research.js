@@ -93,6 +93,8 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         branchId = '';
         results = [];
         editing = '';
+        editingLegacyThread = undefined;
+        threadTouched = false;
         loading = false;
         undo = null;
         hints.reset();
@@ -325,7 +327,7 @@ export function createResearch({ find, api, view, changed, pendingChanged, locke
         const url = value('url');
         const at = value('at') ? new Date(value('at')) : new Date();
         const visibleTo = value('visibility') === 'public' ? null : value('visibility') === 'selected' ? selectedActors() : [];
-        const preserveThread = editingLegacyThread !== undefined && !threadTouched;
+        const preserveThread = Boolean(editing) && editingLegacyThread !== undefined && !threadTouched;
         const threadState = field('threadState')?.value || '';
         const resolvedSceneId = field('resolvedScene')?.value || '';
         const error = part('error');

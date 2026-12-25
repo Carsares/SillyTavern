@@ -17,6 +17,8 @@ import { createRebind } from './writing-rebind.js';
 import { createResearch } from './writing-research.js';
 import { createReview } from './writing-review.js';
 import { createSourcePicker } from './writing-sources.js';
+import { createStarterCard } from './writing-starter.js';
+import { createTasteController } from './writing-taste.js';
 import { createTimeline } from './writing-timeline.js';
 import { createWorkflow } from './writing-workflow.js';
 import { createTransfer } from './writing-transfer.js';
@@ -129,7 +131,7 @@ function createWorkspace(ctx, ownerDocument) {
         locked: () => Boolean(taskReason('timeline')),
         canSwitch() {
             if (taskBlocks('切换分支', 'active')) return false;
-            return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending || matrix.pending)
+            return !(timeline.pending || director.pending || review.pending || research.pending || rebind.pending || matrix.pending || starterCard.pending)
                 || window.confirm('切换将清除未确认的记忆、考据表单与建议、素材调整和临时生成结果，确定继续吗？');
         },
         switchWork(work) {
@@ -144,6 +146,7 @@ function createWorkspace(ctx, ownerDocument) {
         pendingChanged() {
             guardUnload();
             review.refresh();
+            starterCard.refresh();
             workflow.status();
             research.status();
             extract.refresh();
@@ -185,7 +188,7 @@ function createWorkspace(ctx, ownerDocument) {
         blocked: () => view.conflict ? '请先处理版本冲突。'
             : view.busy ? '请等待当前操作完成。'
                 : taskReason('') || (extract.importing ? '素材正在导入，请稍候。'
-                    : timeline.pending || director.pending || review.pending || research.pending || matrix.pending ? '请先确认或放弃未处理的结果和表单。'
+                    : timeline.pending || director.pending || review.pending || research.pending || matrix.pending || starterCard.pending ? '请先确认或放弃未处理的结果和表单。'
                         : view.dirty ? '有未保存的修改，请先保存作品。' : ''),
         showWork: adoptBinding,
     });
@@ -205,8 +208,33 @@ function createWorkspace(ctx, ownerDocument) {
         changed,
         refresh: () => {
             deslop.refresh();
+            starterCard.refresh();
             updateFeedback();
         },
+    });
+    const taste = createTasteController({
+        find,
+        view,
+        changed,
+        refresh: () => {
+            review.refresh();
+            updateFeedback();
+        },
+    });
+    const starterCard = createStarterCard({
+        find,
+        api,
+        view,
+        replaceText,
+        changed,
+        locked: () => taskReason('starterCard'),
+        directorBusy: () => director.active,
+        voiceHasInvalidInput: () => voice.hasInvalidInput(),
+        onVoiceUpdated: () => {
+            voice.refresh();
+            deslop.refresh();
+        },
+        stateChanged: () => director.refresh(),
     });
     const starter = createBridgeStarterController({
         find,
@@ -307,7 +335,7 @@ function createWorkspace(ctx, ownerDocument) {
     function guardUnload() {
         rebind.status();
         showCandidate();
-        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending || matrix.pending || bridge.pending;
+        const needed = workflow.active || view.dirty || timeline.pending || director.pending || review.pending || research.pending || rebind.pending || extract.pending || matrix.pending || bridge.pending || starterCard.pending;
         if (unloadGuarded === needed) return;
         unloadGuarded = needed;
         if (needed) window.addEventListener('beforeunload', beforeUnload);
@@ -430,12 +458,14 @@ function createWorkspace(ctx, ownerDocument) {
             { name: 'research', tool: research, title: '考据建议还在生成', place: '考据', reason: '考据建议还在生成，请先停止或等待完成。' },
             { name: 'extract', tool: extract, title: '素材提取还未结束', place: '资料 → 素材工坊', reason: '素材提取还未结束，请先在「资料 → 素材工坊」中停止或等待完成。' },
             { name: 'matrix', tool: matrix, title: '跨场体检还在进行', place: '资料 → 知情矩阵与跨场体检', reason: '跨场体检还在进行，请等待完成或先停止。' },
+            { name: 'starterCard', tool: starterCard, title: '起稿卡还在生成', place: '导演', reason: '起稿卡还在生成，请等待完成或先停止。' },
         ];
     }
 
     /** @param {string} self @returns {string} 其他工具占用时的原因 */
     function taskReason(self) {
         if (voice.hasInvalidInput()) return '请先修正文风参考样段或角色语癖中的超长内容或非法字符，再保存或生成。';
+        if (taste.hasInvalidInput()) return '请先修正个人口味标尺中的超长内容或非法字符，再保存或生成。';
         if (postQuirk.busy) return '正在写入角色语癖，请稍候。';
         return tasks().find(({ name, tool }) => name !== self && tool.active)?.reason || '';
     }
@@ -550,7 +580,9 @@ function createWorkspace(ctx, ownerDocument) {
         transfer.reset();
         bridge.reset();
         voice.reset();
+        taste.reset();
         starter.reset();
+        starterCard.dispose();
         postQuirk.reset();
         deslop.reset();
         workflow.dispose();
@@ -635,6 +667,7 @@ function createWorkspace(ctx, ownerDocument) {
         showConnectionNote();
         timeline.showConnections();
         director.showConnections();
+        starterCard.showConnections();
         review.showConnections();
         workflow.showConnections();
         research.showConnections();
@@ -679,6 +712,7 @@ function createWorkspace(ctx, ownerDocument) {
         timeline.showScene(activeScene);
         showLength();
         matrix.refresh();
+        starterCard.refresh();
     }
 
     // 换绑成功后换成服务器上的新版本，留在原来的编辑位置。
@@ -719,7 +753,7 @@ function createWorkspace(ctx, ownerDocument) {
                 timeline.pending && '未确认的记忆',
                 view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
                 rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
-                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检',
+                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检', starterCard.pending && '未处理的起稿卡',
             ].filter(Boolean).join('、');
             if (losing && !window.confirm(`当前作品还有${losing}，确定放弃并新建作品吗？`)) return false;
         }
@@ -814,7 +848,9 @@ function createWorkspace(ctx, ownerDocument) {
         transfer.reset();
         bridge.reset();
         voice.reset();
+        taste.reset();
         starter.reset();
+        starterCard.dispose();
         postQuirk.reset();
         deslop.reset();
         workflow.dispose();
@@ -856,11 +892,13 @@ function createWorkspace(ctx, ownerDocument) {
         }
         review.setWork(work);
         director.setWork(work);
+        starterCard.setWork(work);
         workflow.render();
         extract.render();
         matrix.open();
         if (work.id) {
             voice.open();
+            taste.open();
             deslop.open();
         } else if (work.starterCharacterFilename) {
             void starter.load(work.starterCharacterFilename);
@@ -905,7 +943,7 @@ function createWorkspace(ctx, ownerDocument) {
     }
 
     async function submit(action) {
-        if (voice.hasInvalidInput() || postQuirk.busy) {
+        if (voice.hasInvalidInput() || taste.hasInvalidInput() || postQuirk.busy) {
             view.error = taskReason('');
             updateFeedback();
             return;
@@ -924,6 +962,7 @@ function createWorkspace(ctx, ownerDocument) {
         }
         // 发送时冻结一份，保存期间继续编辑的内容仍留在原控件和草稿内。
         const pendingQuirks = action === 'create' ? starter.getPendingQuirks() : null;
+        const importedGreeting = action === 'create' ? starter.getSelectedGreeting() : '';
         const sent = structuredClone(draft);
         delete sent.starterCharacterFilename;
         await run(action, async (submitted, generation) => {
@@ -935,6 +974,7 @@ function createWorkspace(ctx, ownerDocument) {
                 const { work, notices } = await api.create(sent);
                 if (generation !== workspaceGeneration) return;
                 showWork(work, notices);
+                if (importedGreeting) starterCard.setSessionImportedGreeting(importedGreeting);
                 if (pendingQuirks?.selectedSamples?.length) {
                     void postQuirk.prepare({
                         workId: work.id,
@@ -950,6 +990,7 @@ function createWorkspace(ctx, ownerDocument) {
                 draft.savedConnectionId = saved.connectionId;
                 if (edits === submitted) setDirty(false);
                 deslop.refresh();
+                starterCard.refresh();
             }
         });
     }
@@ -991,7 +1032,9 @@ function createWorkspace(ctx, ownerDocument) {
         research.refresh();
         matrix.refresh();
         voice.refresh();
+        taste.refresh();
         deslop.refresh();
+        starterCard.refresh();
         if (draft.savedConnectionId === draft.connectionId) draft.connectionId = remote.connectionId;
         draft.savedConnectionId = remote.connectionId;
         Object.assign(view, { conflict: false, remote: null, error: '' });
@@ -1021,6 +1064,10 @@ function createWorkspace(ctx, ownerDocument) {
             await matrix.handleAction(target.dataset.matrixAction, target);
         } else if (target.dataset.voiceAction || target.dataset.voiceRemoveAllow !== undefined) {
             voice.handleClick(target);
+        } else if (target.dataset.tasteAction) {
+            taste.handleClick(target);
+        } else if (target.dataset.starterCardAction) {
+            await starterCard.handleAction(target.dataset.starterCardAction, target);
         } else if (target.dataset.starterAction) {
             starter.handleClick(target);
         } else if (target.dataset.postQuirkAction) {
@@ -1082,7 +1129,7 @@ function createWorkspace(ctx, ownerDocument) {
                 timeline.pending && '未确认的记忆',
                 view.dirty && '未保存的内容', research.pending && '未处理的考据内容',
                 rebind.pending && '未确认的素材调整', director.pending && '未采纳的生成结果', review.pending && '未处理的审稿结果',
-                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检',
+                extract.pending && '未处理的提取素材', matrix.pending && '未完成的跨场体检', starterCard.pending && '未处理的起稿卡',
             ].filter(Boolean).join('、');
             if (losing && !window.confirm(`作品还有${losing}，确定放弃并返回列表吗？`)) return;
             showList();
@@ -1109,6 +1156,7 @@ function createWorkspace(ctx, ownerDocument) {
     function handleInput({ target }) {
         if (target.dataset?.bridgeDecisionName !== undefined) return bridge.handleDecisionNameInput(target);
         if (target.dataset.voiceField === 'anchor-text' || target.dataset.voiceQuirk) return voice.handleInput(target);
+        if (target.dataset.tasteField === 'text') return taste.handleInput(target);
         if (target.dataset.starterField === 'user-name') return starter.handleInput(target);
         const { writingSearch, writingField: name } = target.dataset;
         if (target.dataset.extractField) return extract.handleInput(target);
@@ -1158,6 +1206,10 @@ function createWorkspace(ctx, ownerDocument) {
         const { writingField, writingSource, directorField, directorCast, reviewField } = target.dataset;
         if (!view.draft) return false;
         if (['anchor-public', 'anchorPublic'].includes(target.dataset.voiceField)) return voice.handleInput(target);
+        if (target.dataset.tasteField === 'enabled') return taste.handleInput(target);
+        if (target.dataset.starterCardBeat !== undefined || target.dataset.starterCardQuirk !== undefined) {
+            return starterCard.handleChange(target);
+        }
         if (['greeting', 'fill-title', 'fill-brief'].includes(target.dataset.starterField) || target.dataset.starterSample !== undefined) {
             return starter.handleInput(target);
         }
@@ -1183,6 +1235,7 @@ function createWorkspace(ctx, ownerDocument) {
             showConnectionNote();
             timeline.showConnections();
             director.showConnections();
+            starterCard.showConnections();
             review.showConnections();
             research.showConnections();
             extract.showConnections();
@@ -1220,9 +1273,11 @@ function createWorkspace(ctx, ownerDocument) {
         transfer.reset();
         bridge.dispose();
         starter.dispose();
+        starterCard.dispose();
         postQuirk.dispose();
         deslop.dispose();
         voice.reset();
+        taste.reset();
         workflow.dispose();
         timeline.reset();
         research.reset();
